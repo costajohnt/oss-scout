@@ -1184,7 +1184,10 @@ export class IssueDiscovery {
       // Orgs phase: preferred organizations (broad-style search with org:
       // qualifiers). Runs before starred so org results get first claim on the
       // remaining budget — the user asked for these orgs explicitly.
-      if ((isFullMode || allCandidates.length < maxResults) && orgsPhaseEnabled) {
+      if (
+        (isFullMode || allCandidates.length < maxResults) &&
+        orgsPhaseEnabled
+      ) {
         await applyInterPhaseDelay();
         const beforeOrgs = allCandidates.length;
         await runStrategy.orgs(phaseBudget(maxResults - allCandidates.length));
@@ -1206,7 +1209,9 @@ export class IssueDiscovery {
         await applyInterPhaseDelay();
         if (starredToSearch.length > 0) {
           const beforeStarred = allCandidates.length;
-          await runStrategy.starred(phaseBudget(maxResults - allCandidates.length));
+          await runStrategy.starred(
+            phaseBudget(maxResults - allCandidates.length),
+          );
           if (isFullMode) {
             info(
               MODULE,
@@ -1229,7 +1234,11 @@ export class IssueDiscovery {
           : 0;
 
       const viableBeforeBroad = viableCandidateCount();
-      if (!isFullMode && viableBeforeBroad >= maxResults && enabledStrategies.has("broad")) {
+      if (
+        !isFullMode &&
+        viableBeforeBroad >= maxResults &&
+        enabledStrategies.has("broad")
+      ) {
         // Log the gate skip (#266): without this line a gated-off phase is
         // indistinguishable in the log from one that silently failed.
         info(
@@ -1263,7 +1272,11 @@ export class IssueDiscovery {
                   c.issue.repo.split("/")[0]?.toLowerCase() ?? "",
                 ),
             ).length;
-        if (!isFullMode && skipThreshold > 0 && newRepoCandidateCount >= skipThreshold) {
+        if (
+          !isFullMode &&
+          skipThreshold > 0 &&
+          newRepoCandidateCount >= skipThreshold
+        ) {
           info(
             MODULE,
             `Skipping broad search: already found ${newRepoCandidateCount} viable candidate(s) from new repos (threshold: ${skipThreshold})`,
