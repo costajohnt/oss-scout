@@ -1120,10 +1120,9 @@ export class IssueDiscovery {
         ? [
             canRun.merged && enabledStrategies.has("merged"),
             orgsPhaseEnabled,
-            canRun.starred &&
-              enabledStrategies.has("starred") &&
-              starredRepos.length > 0 &&
-              searchBudget >= CRITICAL_BUDGET_THRESHOLD,
+            // canRun.starred already requires a non-empty starred window
+            // and REST quota, the same conditions the starred phase checks.
+            canRun.starred && enabledStrategies.has("starred"),
             enabledStrategies.has("broad"),
             enabledStrategies.has("maintained"),
           ].filter(Boolean).length

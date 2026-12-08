@@ -2419,6 +2419,21 @@ describe("IssueDiscovery", () => {
       expect(candidates).toHaveLength(25);
     });
 
+    it("does not count a starred phase whose repo window is empty in --full mode", async () => {
+      const budgets = mockPhaseBudgets();
+
+      // The only starred repo is also a merged-PR repo, so the starred window
+      // is empty and the phase never runs; its share must not be held back.
+      const { candidates, strategiesUsed } = await makeDiscovery({
+        getReposWithMergedPRs: vi.fn(() => ["org/contributed"]),
+        getStarredRepos: vi.fn(() => ["org/contributed"]),
+      }).searchIssues({ maxResults: 10, strategies: fourPhases, full: true });
+
+      expect(strategiesUsed).toEqual(["merged", "broad", "maintained"]);
+      expect(budgets).toEqual({ merged: 4, broad: 3, maintained: 3 });
+      expect(candidates).toHaveLength(10);
+    });
+
     it("keeps the shared budget and skip gates when --full is off", async () => {
       const budgets = mockPhaseBudgets();
 
