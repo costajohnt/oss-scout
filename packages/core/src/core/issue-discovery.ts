@@ -734,6 +734,14 @@ export class IssueDiscovery {
        * the run-every-phase behavior.
        */
       strategyRotationOffset?: number;
+      /**
+       * When true the caller is running every enabled phase in one shot
+       * (`--full` flag, #377). Every enabled phase runs and gets a fair share
+       * of `maxResults` plus any slots earlier phases left unused, so an early
+       * phase can no longer consume the whole budget and silently starve later
+       * ones. Per-phase budget and yield are logged so starvation is visible.
+       */
+      full?: boolean;
     } = {},
   ): Promise<{
     candidates: IssueCandidate[];
@@ -1095,12 +1103,62 @@ export class IssueDiscovery {
         if (viableCandidateCount() > 0) break;
       }
     } else {
-      // All enabled phases in fixed order, each gated on whether results are
-      // still needed.
+      // All enabled phases in fixed order.
+      const orgsPhaseEnabled = canRun.orgs && enabledStrategies.has("orgs");
+
+      // --full mode (#377): every enabled phase runs, and none is skipped
+      // because earlier phases already filled the budget. Phases split
+      // maxResults evenly in the fixed order below: the k-th phase to run may
+      // fill the results up to ceil(maxResults * k / runnablePhaseCount), so
+      // its budget is its fair share plus whatever earlier phases left unused.
+      // A phase that comes up short passes its slots on to the next one, and
+      // the total can still reach maxResults. Each phase asks for at least one
+      // candidate so it still queries when maxResults is below the phase
+      // count. Per-phase budget and yield are logged so a starved phase shows.
+      const isFullMode = options.full === true;
+      const runnablePhaseCount = isFullMode
+        ? [
+            canRun.merged && enabledStrategies.has("merged"),
+            orgsPhaseEnabled,
+            // canRun.starred already requires a non-empty starred window
+            // and REST quota, the same conditions the starred phase checks.
+            canRun.starred && enabledStrategies.has("starred"),
+            enabledStrategies.has("broad"),
+            enabledStrategies.has("maintained"),
+          ].filter(Boolean).length
+        : 0;
+      const perPhaseQuota = isFullMode
+        ? Math.ceil(maxResults / Math.max(1, runnablePhaseCount))
+        : 0;
+      if (isFullMode) {
+        info(
+          MODULE,
+          `--full mode: ${runnablePhaseCount} phase(s) enabled, per-phase quota ${perPhaseQuota} (maxResults ${maxResults})`,
+        );
+      }
+
+      let fullPhasesStarted = 0;
+      const runFullPhase = async (
+        strategy: Exclude<SearchStrategy, "all">,
+      ): Promise<void> => {
+        fullPhasesStarted++;
+        const budget = Math.max(
+          1,
+          Math.ceil(
+            (maxResults * fullPhasesStarted) / Math.max(1, runnablePhaseCount),
+          ) - allCandidates.length,
+        );
+        const before = allCandidates.length;
+        await runStrategy[strategy](budget);
+        info(
+          MODULE,
+          `--full ${strategy}: yielded ${allCandidates.length - before} of budget ${budget}`,
+        );
+      };
+
       // Only cap Phase 0 when a later phase can actually consume the reserved
       // budget — otherwise (no starred repos, broad/maintained disabled) the
       // reservation would just shrink the result set with nothing to fill it.
-      const orgsPhaseEnabled = canRun.orgs && enabledStrategies.has("orgs");
       const otherStrategiesCanRun =
         orgsPhaseEnabled ||
         (canRun.starred && enabledStrategies.has("starred")) ||
@@ -1121,29 +1179,44 @@ export class IssueDiscovery {
               ),
             )
           : maxResults;
-        await runStrategy.merged(
-          Math.min(maxResults - allCandidates.length, phase0Cap),
-        );
+        if (isFullMode) {
+          await runFullPhase("merged");
+        } else {
+          await runStrategy.merged(
+            Math.min(maxResults - allCandidates.length, phase0Cap),
+          );
+        }
       }
 
       // Orgs phase: preferred organizations (broad-style search with org:
       // qualifiers). Runs before starred so org results get first claim on the
       // remaining budget — the user asked for these orgs explicitly.
-      if (allCandidates.length < maxResults && orgsPhaseEnabled) {
+      if (
+        (isFullMode || allCandidates.length < maxResults) &&
+        orgsPhaseEnabled
+      ) {
         await applyInterPhaseDelay();
-        await runStrategy.orgs(maxResults - allCandidates.length);
+        if (isFullMode) {
+          await runFullPhase("orgs");
+        } else {
+          await runStrategy.orgs(maxResults - allCandidates.length);
+        }
       }
 
       // Phase 1: Starred repos
       if (
-        allCandidates.length < maxResults &&
+        (isFullMode || allCandidates.length < maxResults) &&
         starredRepos.length > 0 &&
         searchBudget >= CRITICAL_BUDGET_THRESHOLD &&
         enabledStrategies.has("starred")
       ) {
         await applyInterPhaseDelay();
         if (starredToSearch.length > 0) {
-          await runStrategy.starred(maxResults - allCandidates.length);
+          if (isFullMode) {
+            await runFullPhase("starred");
+          } else {
+            await runStrategy.starred(maxResults - allCandidates.length);
+          }
         }
       }
 
@@ -1160,7 +1233,11 @@ export class IssueDiscovery {
           : 0;
 
       const viableBeforeBroad = viableCandidateCount();
-      if (viableBeforeBroad >= maxResults && enabledStrategies.has("broad")) {
+      if (
+        !isFullMode &&
+        viableBeforeBroad >= maxResults &&
+        enabledStrategies.has("broad")
+      ) {
         // Log the gate skip (#266): without this line a gated-off phase is
         // indistinguishable in the log from one that silently failed.
         info(
@@ -1168,28 +1245,37 @@ export class IssueDiscovery {
           `Skipping broad search: ${viableBeforeBroad} viable candidate(s) already meet maxResults (${maxResults})`,
         );
       } else if (enabledStrategies.has("broad")) {
-        // Skip broad search only if we already have enough VIABLE candidates
-        // from NEW repos. Phases 0/1 only ever search the user's affinity +
-        // starred repos, so counting their candidates here would gate off the
-        // broad phase — the one phase that surfaces repos the user hasn't
-        // touched. Counting only viable new-repo candidates keeps "sufficient
-        // results" meaning "enough NEW work" — not "we re-found issues in the
-        // same repos" and not "we found issues the vetter already ruled out"
-        // (#265). Preferred-org candidates are affinity results too — the user
-        // named those orgs — so they must not gate off the broad phase either.
+        // In normal mode: skip broad search only if we already have enough
+        // VIABLE candidates from NEW repos. Phases 0/1 only ever search the
+        // user's affinity + starred repos, so counting their candidates here
+        // would gate off the broad phase — the one phase that surfaces repos
+        // the user hasn't touched. Counting only viable new-repo candidates
+        // keeps "sufficient results" meaning "enough NEW work" — not "we
+        // re-found issues in the same repos" and not "we found issues the
+        // vetter already ruled out" (#265). Preferred-org candidates are
+        // affinity results too — the user named those orgs — so they must not
+        // gate off the broad phase either.
+        // In full mode: broad always runs with its share of the budget; skip
+        // gates are bypassed so every enabled phase queries (#377).
         const preferredOrgSet = new Set(
           preferredOrgs.map((o) => o.toLowerCase()),
         );
-        const newRepoCandidateCount = allCandidates.filter(
-          (c) =>
-            c.recommendation !== "skip" &&
-            !phase0RepoSet.has(c.issue.repo) &&
-            !starredRepoSet.has(c.issue.repo) &&
-            !preferredOrgSet.has(
-              c.issue.repo.split("/")[0]?.toLowerCase() ?? "",
-            ),
-        ).length;
-        if (skipThreshold > 0 && newRepoCandidateCount >= skipThreshold) {
+        const newRepoCandidateCount = isFullMode
+          ? 0
+          : allCandidates.filter(
+              (c) =>
+                c.recommendation !== "skip" &&
+                !phase0RepoSet.has(c.issue.repo) &&
+                !starredRepoSet.has(c.issue.repo) &&
+                !preferredOrgSet.has(
+                  c.issue.repo.split("/")[0]?.toLowerCase() ?? "",
+                ),
+            ).length;
+        if (
+          !isFullMode &&
+          skipThreshold > 0 &&
+          newRepoCandidateCount >= skipThreshold
+        ) {
           info(
             MODULE,
             `Skipping broad search: already found ${newRepoCandidateCount} viable candidate(s) from new repos (threshold: ${skipThreshold})`,
@@ -1214,13 +1300,19 @@ export class IssueDiscovery {
 
           // Viable shortfall, not raw length: skip candidates already in
           // allCandidates must not shrink what phase 2 is asked to find (#265).
-          await runStrategy.broad(maxResults - viableBeforeBroad);
+          // In full mode the phase takes its share instead (#377).
+          if (isFullMode) {
+            await runFullPhase("broad");
+          } else {
+            await runStrategy.broad(maxResults - viableBeforeBroad);
+          }
         }
       }
 
       // Phase 3: Actively maintained repos
       const viableBeforeMaintained = viableCandidateCount();
       if (
+        !isFullMode &&
         viableBeforeMaintained >= maxResults &&
         enabledStrategies.has("maintained")
       ) {
@@ -1231,7 +1323,11 @@ export class IssueDiscovery {
         );
       } else if (enabledStrategies.has("maintained")) {
         await applyInterPhaseDelay();
-        await runStrategy.maintained(maxResults - viableBeforeMaintained);
+        if (isFullMode) {
+          await runFullPhase("maintained");
+        } else {
+          await runStrategy.maintained(maxResults - viableBeforeMaintained);
+        }
       }
     }
 

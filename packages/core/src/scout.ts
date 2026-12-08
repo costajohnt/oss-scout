@@ -324,6 +324,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         strategyRotationOffset: options?.full
           ? undefined
           : (rotation.strategyOffset ?? 0),
+        // Thread the full flag so the discovery layer can apply per-phase
+        // quotas and prevent early phases from starving later ones (#377).
+        full: options?.full,
       }));
     } catch (err) {
       // A zero-candidate search throws ValidationError (see issue-discovery.ts)
