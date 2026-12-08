@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.3](https://github.com/costajohnt/oss-scout/compare/core-v1.14.2...core-v1.14.3) (2026-12-08)
+
+
+### Bug Fixes
+
+* **discovery:** give each phase its own budget in --full mode ([#390](https://github.com/costajohnt/oss-scout/issues/390)) ([e83a5cc](https://github.com/costajohnt/oss-scout/commit/e83a5cc9bb10f740e5c8220429edb9c8b54f130c))
+
 ## [1.14.2](https://github.com/costajohnt/oss-scout/compare/core-v1.14.1...core-v1.14.2) (2026-11-13)
 
 

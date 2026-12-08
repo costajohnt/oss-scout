@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.13.3](https://github.com/costajohnt/oss-scout/compare/mcp-server-v0.13.2...mcp-server-v0.13.3) (2026-12-08)
+
+
+### Bug Fixes
+
+* **deps:** clear high/critical audit findings ([#392](https://github.com/costajohnt/oss-scout/issues/392)) ([738df99](https://github.com/costajohnt/oss-scout/commit/738df995c82b3d3febc51aa0b1bc41c0d48044c3))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @oss-scout/core bumped to 1.14.3
+
 ## [0.13.2](https://github.com/costajohnt/oss-scout/compare/mcp-server-v0.13.1...mcp-server-v0.13.2) (2026-11-13)
 
 
