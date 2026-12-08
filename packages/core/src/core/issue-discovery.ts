@@ -736,10 +736,10 @@ export class IssueDiscovery {
       strategyRotationOffset?: number;
       /**
        * When true the caller is running every enabled phase in one shot
-       * (`--full` flag, #377). Each enabled phase receives its own quota
-       * (`ceil(maxResults / runnablePhaseCount)`) so an early phase can no
-       * longer consume the whole budget and silently starve later ones.
-       * Per-phase quota and yield are logged so starvation becomes visible.
+       * (`--full` flag, #377). Every enabled phase runs and gets a fair share
+       * of `maxResults` plus any slots earlier phases left unused, so an early
+       * phase can no longer consume the whole budget and silently starve later
+       * ones. Per-phase budget and yield are logged so starvation is visible.
        */
       full?: boolean;
     } = {},
@@ -1106,13 +1106,15 @@ export class IssueDiscovery {
       // All enabled phases in fixed order.
       const orgsPhaseEnabled = canRun.orgs && enabledStrategies.has("orgs");
 
-      // --full mode (#377): give every enabled phase its own quota so an early
-      // phase can no longer consume the whole budget and silently starve later
-      // ones.  Count phases that can actually run, then distribute the budget
-      // equally (ceiling division).  Each phase receives `perPhaseQuota` slots
-      // regardless of how many candidates earlier phases found; the final
-      // sort+slice to `maxResults` trims any over-fetch.  Per-phase quota and
-      // yield are logged so a starved phase is immediately visible.
+      // --full mode (#377): every enabled phase runs, and none is skipped
+      // because earlier phases already filled the budget. Phases split
+      // maxResults evenly in the fixed order below: the k-th phase to run may
+      // fill the results up to ceil(maxResults * k / runnablePhaseCount), so
+      // its budget is its fair share plus whatever earlier phases left unused.
+      // A phase that comes up short passes its slots on to the next one, and
+      // the total can still reach maxResults. Each phase asks for at least one
+      // candidate so it still queries when maxResults is below the phase
+      // count. Per-phase budget and yield are logged so a starved phase shows.
       const isFullMode = options.full === true;
       const runnablePhaseCount = isFullMode
         ? [
@@ -1136,12 +1138,24 @@ export class IssueDiscovery {
         );
       }
 
-      // Returns the budget to pass to a phase.  In full mode every phase gets
-      // its own quota; leftover from short phases is redistributed naturally
-      // because later phases can claim whatever slots still remain up to their
-      // quota.  In normal mode phases share the remaining budget.
-      const phaseBudget = (remaining: number): number =>
-        isFullMode ? perPhaseQuota : remaining;
+      let fullPhasesStarted = 0;
+      const runFullPhase = async (
+        strategy: Exclude<SearchStrategy, "all">,
+      ): Promise<void> => {
+        fullPhasesStarted++;
+        const budget = Math.max(
+          1,
+          Math.ceil(
+            (maxResults * fullPhasesStarted) / Math.max(1, runnablePhaseCount),
+          ) - allCandidates.length,
+        );
+        const before = allCandidates.length;
+        await runStrategy[strategy](budget);
+        info(
+          MODULE,
+          `--full ${strategy}: yielded ${allCandidates.length - before} of budget ${budget}`,
+        );
+      };
 
       // Only cap Phase 0 when a later phase can actually consume the reserved
       // budget — otherwise (no starred repos, broad/maintained disabled) the
@@ -1153,30 +1167,24 @@ export class IssueDiscovery {
         enabledStrategies.has("maintained");
 
       if (canRun.merged && enabledStrategies.has("merged")) {
-        // In normal mode cap Phase 0's share so it can't consume the whole
-        // budget and starve the starred/broad phases (which only run while
-        // results are needed).  At least one slot stays reserved: rounding 80%
-        // up would otherwise hand Phase 0 the whole budget for maxResults < 5.
-        // In full mode the per-phase quota already enforces the fair share.
-        const phase0Cap = isFullMode
-          ? perPhaseQuota
-          : otherStrategiesCanRun
-            ? Math.max(
-                1,
-                Math.min(
-                  Math.ceil(maxResults * PHASE0_MAX_SHARE),
-                  maxResults - 1,
-                ),
-              )
-            : maxResults;
-        const beforeMerged = allCandidates.length;
-        await runStrategy.merged(
-          Math.min(maxResults - allCandidates.length, phase0Cap),
-        );
+        // Cap Phase 0's share so it can't consume the whole budget and starve
+        // the starred/broad phases (which only run while results are needed).
+        // At least one slot stays reserved: rounding 80% up would otherwise
+        // hand Phase 0 the whole budget for maxResults under 5.
+        const phase0Cap = otherStrategiesCanRun
+          ? Math.max(
+              1,
+              Math.min(
+                Math.ceil(maxResults * PHASE0_MAX_SHARE),
+                maxResults - 1,
+              ),
+            )
+          : maxResults;
         if (isFullMode) {
-          info(
-            MODULE,
-            `--full merged: yielded ${allCandidates.length - beforeMerged} of quota ${perPhaseQuota}`,
+          await runFullPhase("merged");
+        } else {
+          await runStrategy.merged(
+            Math.min(maxResults - allCandidates.length, phase0Cap),
           );
         }
       }
@@ -1189,13 +1197,10 @@ export class IssueDiscovery {
         orgsPhaseEnabled
       ) {
         await applyInterPhaseDelay();
-        const beforeOrgs = allCandidates.length;
-        await runStrategy.orgs(phaseBudget(maxResults - allCandidates.length));
         if (isFullMode) {
-          info(
-            MODULE,
-            `--full orgs: yielded ${allCandidates.length - beforeOrgs} of quota ${perPhaseQuota}`,
-          );
+          await runFullPhase("orgs");
+        } else {
+          await runStrategy.orgs(maxResults - allCandidates.length);
         }
       }
 
@@ -1208,15 +1213,10 @@ export class IssueDiscovery {
       ) {
         await applyInterPhaseDelay();
         if (starredToSearch.length > 0) {
-          const beforeStarred = allCandidates.length;
-          await runStrategy.starred(
-            phaseBudget(maxResults - allCandidates.length),
-          );
           if (isFullMode) {
-            info(
-              MODULE,
-              `--full starred: yielded ${allCandidates.length - beforeStarred} of quota ${perPhaseQuota}`,
-            );
+            await runFullPhase("starred");
+          } else {
+            await runStrategy.starred(maxResults - allCandidates.length);
           }
         }
       }
@@ -1256,8 +1256,8 @@ export class IssueDiscovery {
         // vetter already ruled out" (#265). Preferred-org candidates are
         // affinity results too — the user named those orgs — so they must not
         // gate off the broad phase either.
-        // In full mode: broad always runs with its own quota; skip gates are
-        // bypassed so every enabled phase queries (#377).
+        // In full mode: broad always runs with its share of the budget; skip
+        // gates are bypassed so every enabled phase queries (#377).
         const preferredOrgSet = new Set(
           preferredOrgs.map((o) => o.toLowerCase()),
         );
@@ -1301,16 +1301,11 @@ export class IssueDiscovery {
 
           // Viable shortfall, not raw length: skip candidates already in
           // allCandidates must not shrink what phase 2 is asked to find (#265).
-          // In full mode use the per-phase quota instead (#377).
-          const beforeBroad = allCandidates.length;
-          await runStrategy.broad(
-            isFullMode ? perPhaseQuota : maxResults - viableBeforeBroad,
-          );
+          // In full mode the phase takes its share instead (#377).
           if (isFullMode) {
-            info(
-              MODULE,
-              `--full broad: yielded ${allCandidates.length - beforeBroad} of quota ${perPhaseQuota}`,
-            );
+            await runFullPhase("broad");
+          } else {
+            await runStrategy.broad(maxResults - viableBeforeBroad);
           }
         }
       }
@@ -1329,15 +1324,10 @@ export class IssueDiscovery {
         );
       } else if (enabledStrategies.has("maintained")) {
         await applyInterPhaseDelay();
-        const beforeMaintained = allCandidates.length;
-        await runStrategy.maintained(
-          isFullMode ? perPhaseQuota : maxResults - viableBeforeMaintained,
-        );
         if (isFullMode) {
-          info(
-            MODULE,
-            `--full maintained: yielded ${allCandidates.length - beforeMaintained} of quota ${perPhaseQuota}`,
-          );
+          await runFullPhase("maintained");
+        } else {
+          await runStrategy.maintained(maxResults - viableBeforeMaintained);
         }
       }
     }

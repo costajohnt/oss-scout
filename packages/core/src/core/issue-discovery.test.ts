@@ -165,7 +165,7 @@ import { info } from "./logger.js";
 import { applyPerRepoCap, isNonActionableIssue } from "./issue-filtering.js";
 import { sleep, daysBetween } from "./utils.js";
 import type { ScoutStateReader } from "./issue-vetting.js";
-import type { ScoutPreferences } from "./schemas.js";
+import type { ScoutPreferences, SearchStrategy } from "./schemas.js";
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -2283,6 +2283,154 @@ describe("IssueDiscovery", () => {
 
       // Maintained still skips in normal mode (viable count = 2 >= maxResults = 2).
       expect(strategiesUsed).not.toContain("maintained");
+    });
+
+    // Records the budget each phase is asked for and answers with up to
+    // `yields[phase]` candidates (default: the whole budget).
+    function mockPhaseBudgets(yields: Record<string, number> = {}) {
+      const budgets: Record<string, number> = {};
+      const answer = (phase: string, wanted: number): IssueCandidate[] => {
+        budgets[phase] = wanted;
+        const priority =
+          phase === "merged"
+            ? "merged_pr"
+            : phase === "starred"
+              ? "starred"
+              : "normal";
+        return Array.from(
+          { length: Math.min(wanted, yields[phase] ?? wanted) },
+          (_, i) => makeCandidate(`${phase}/repo-${i}`, priority),
+        );
+      };
+      const labelToPhase: Record<string, string> = {
+        "Orgs phase": "orgs",
+        "Phase 2 [general]": "broad",
+        "Phase 3": "maintained",
+      };
+      mockFetchWarmRepoCandidates.mockImplementation(
+        async (_o: unknown, _v: unknown, _r: unknown, wanted: number) => ({
+          candidates: answer("merged", wanted),
+          allReposFailed: false,
+          rateLimitHit: false,
+          vetError: null,
+        }),
+      );
+      mockFetchIssuesFromKnownRepos.mockImplementation(
+        async (
+          _o: unknown,
+          _v: unknown,
+          _r: unknown,
+          _l: unknown,
+          wanted: number,
+        ) => ({
+          candidates: answer("starred", wanted),
+          allReposFailed: false,
+          rateLimitHit: false,
+        }),
+      );
+      mockFilterVetAndScore.mockImplementation(
+        async (
+          _v: unknown,
+          _items: unknown,
+          _f: unknown,
+          _ex: unknown,
+          wanted: number,
+          _m: unknown,
+          label: string,
+        ) => ({
+          candidates: answer(labelToPhase[label] ?? label, wanted),
+          allVetFailed: false,
+          rateLimitHit: false,
+        }),
+      );
+      return budgets;
+    }
+
+    const fourPhases: SearchStrategy[] = [
+      "merged",
+      "starred",
+      "broad",
+      "maintained",
+    ];
+    const phaseState = {
+      getReposWithMergedPRs: vi.fn(() => ["org/contributed"]),
+      getStarredRepos: vi.fn(() => ["org/starred-repo"]),
+    };
+
+    it("passes each phase its fair share of maxResults in --full mode", async () => {
+      const budgets = mockPhaseBudgets();
+
+      const { candidates } = await makeDiscovery(phaseState).searchIssues({
+        maxResults: 10,
+        strategies: fourPhases,
+        full: true,
+      });
+
+      // 10 split over 4 phases: cumulative caps 3, 5, 8, 10.
+      expect(budgets).toEqual({
+        merged: 3,
+        starred: 2,
+        broad: 3,
+        maintained: 2,
+      });
+      expect(candidates).toHaveLength(10);
+    });
+
+    it("carries unused slots from a short phase to the next one in --full mode", async () => {
+      const budgets = mockPhaseBudgets({ merged: 1 });
+
+      const { candidates } = await makeDiscovery(phaseState).searchIssues({
+        maxResults: 10,
+        strategies: fourPhases,
+        full: true,
+      });
+
+      // merged found 1 of 3, so starred gets its 2 plus the 2 left over.
+      expect(budgets).toEqual({
+        merged: 3,
+        starred: 4,
+        broad: 3,
+        maintained: 2,
+      });
+      expect(candidates).toHaveLength(10);
+    });
+
+    it("still reaches maxResults when an empty orgs phase leaves its share (#377 repro)", async () => {
+      const budgets = mockPhaseBudgets({ orgs: 0 });
+
+      const { candidates, strategiesUsed } = await makeDiscovery(phaseState, {
+        preferredOrgs: ["someorg"],
+      }).searchIssues({ maxResults: 25, full: true });
+
+      expect(budgets).toEqual({
+        merged: 5,
+        orgs: 5,
+        starred: 10,
+        broad: 5,
+        maintained: 5,
+      });
+      expect(strategiesUsed).toEqual([
+        "merged",
+        "orgs",
+        "starred",
+        "broad",
+        "maintained",
+      ]);
+      expect(candidates).toHaveLength(25);
+    });
+
+    it("keeps the shared budget and skip gates when --full is off", async () => {
+      const budgets = mockPhaseBudgets();
+
+      const { candidates, strategiesUsed } = await makeDiscovery(
+        phaseState,
+      ).searchIssues({ maxResults: 10, strategies: fourPhases });
+
+      // merged is capped at 80%, starred takes the rest, broad and
+      // maintained are gated off because the budget is already full.
+      expect(budgets).toEqual({ merged: 8, starred: 2 });
+      expect(strategiesUsed).toEqual(["merged", "starred"]);
+      expect(candidates).toHaveLength(10);
     });
   });
 
