@@ -165,7 +165,7 @@ import { info } from "./logger.js";
 import { applyPerRepoCap, isNonActionableIssue } from "./issue-filtering.js";
 import { sleep, daysBetween } from "./utils.js";
 import type { ScoutStateReader } from "./issue-vetting.js";
-import type { ScoutPreferences } from "./schemas.js";
+import type { ScoutPreferences, SearchStrategy } from "./schemas.js";
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -2142,6 +2142,310 @@ describe("IssueDiscovery", () => {
 
       expect(candidates).toHaveLength(3);
       expect(candidates.every((c) => c.recommendation !== "skip")).toBe(true);
+    });
+  });
+
+  describe("searchIssues — --full mode per-phase budget (#377)", () => {
+    // In --full mode every enabled phase must run even when earlier phases
+    // already filled the shared maxResults budget.  Without per-phase quotas
+    // the merged+starred phases can consume all slots and the maintained phase
+    // is silently dropped.
+
+    it("gives each enabled phase its own quota so the maintained phase runs (#377)", async () => {
+      // Setup: merged fills phase0Cap (1 of 2), starred fills remaining slot (1).
+      // Without per-phase quota the maintained gate fires:
+      //   viableBeforeMaintained (2) >= maxResults (2) → maintained skips.
+      // With per-phase quota: each of 3 phases gets ceil(2/3)=1 slot;
+      // merged and starred each return 1 candidate, but maintained still runs
+      // because the full-mode gate is replaced by its own independent quota.
+      mockFetchWarmRepoCandidates.mockImplementation(
+        async (
+          _octokit: unknown,
+          _vetter: unknown,
+          _repos: unknown,
+          reqMax: number,
+        ) => ({
+          candidates: Array.from({ length: reqMax }, (_, i) =>
+            makeCandidate(`org/merged-${i}`, "merged_pr"),
+          ),
+          allReposFailed: false,
+          rateLimitHit: false,
+          vetError: null,
+        }),
+      );
+      mockFetchIssuesFromKnownRepos.mockResolvedValue({
+        candidates: [makeCandidate("org/starred-repo", "starred")],
+        allReposFailed: false,
+        rateLimitHit: false,
+      });
+      // maintained phase calls filterVetAndScore — return one candidate so the
+      // phase shows up in strategiesUsed and the mock-call count is verifiable.
+      mockFetchIssuesFromMaintainedRepos.mockResolvedValue([
+        {
+          html_url: "https://github.com/org/maintained-repo/issues/1",
+          repository_url: "https://api.github.com/repos/org/maintained-repo",
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ]);
+      mockFilterVetAndScore.mockResolvedValue({
+        candidates: [makeCandidate("org/maintained-repo", "normal")],
+        allVetFailed: false,
+        rateLimitHit: false,
+      });
+
+      const discovery = makeDiscovery({
+        getReposWithMergedPRs: vi.fn(() => ["org/contributed"]),
+        getStarredRepos: vi.fn(() => ["org/starred-repo"]),
+      });
+
+      const { strategiesUsed } = await discovery.searchIssues({
+        maxResults: 2,
+        strategies: ["merged", "starred", "maintained"],
+        full: true,
+        interPhaseDelayMs: 0,
+        broadPhaseDelayMs: 0,
+      });
+
+      // All three phases must have run.
+      expect(strategiesUsed).toContain("merged");
+      expect(strategiesUsed).toContain("starred");
+      expect(strategiesUsed).toContain("maintained");
+    });
+
+    it("per-phase quota is logged at the start of a --full run (#377)", async () => {
+      mockFetchWarmRepoCandidates.mockResolvedValue({
+        candidates: [makeCandidate("org/merged-0", "merged_pr")],
+        allReposFailed: false,
+        rateLimitHit: false,
+        vetError: null,
+      });
+      mockFetchIssuesFromKnownRepos.mockResolvedValue({
+        candidates: [makeCandidate("org/starred-repo", "starred")],
+        allReposFailed: false,
+        rateLimitHit: false,
+      });
+
+      const discovery = makeDiscovery({
+        getReposWithMergedPRs: vi.fn(() => ["org/contributed"]),
+        getStarredRepos: vi.fn(() => ["org/starred-repo"]),
+      });
+
+      await discovery.searchIssues({
+        maxResults: 4,
+        strategies: ["merged", "starred"],
+        full: true,
+        interPhaseDelayMs: 0,
+        broadPhaseDelayMs: 0,
+      });
+
+      // A line naming the per-phase quota should appear in the info log.
+      expect(vi.mocked(info)).toHaveBeenCalledWith(
+        "issue-discovery",
+        expect.stringMatching(/--full mode.*quota/i),
+      );
+    });
+
+    it("non-full run is unaffected: maintained still skips when viable count meets maxResults", async () => {
+      // Control: without full=true the existing gate behaviour is preserved.
+      mockFetchWarmRepoCandidates.mockImplementation(
+        async (
+          _octokit: unknown,
+          _vetter: unknown,
+          _repos: unknown,
+          reqMax: number,
+        ) => ({
+          candidates: Array.from({ length: reqMax }, (_, i) =>
+            makeCandidate(`org/merged-${i}`, "merged_pr"),
+          ),
+          allReposFailed: false,
+          rateLimitHit: false,
+          vetError: null,
+        }),
+      );
+      mockFetchIssuesFromKnownRepos.mockResolvedValue({
+        candidates: [makeCandidate("org/starred-repo", "starred")],
+        allReposFailed: false,
+        rateLimitHit: false,
+      });
+
+      const discovery = makeDiscovery({
+        getReposWithMergedPRs: vi.fn(() => ["org/contributed"]),
+        getStarredRepos: vi.fn(() => ["org/starred-repo"]),
+      });
+
+      const { strategiesUsed } = await discovery.searchIssues({
+        maxResults: 2,
+        strategies: ["merged", "starred", "maintained"],
+        // full is absent — normal rotation-off mode
+        interPhaseDelayMs: 0,
+        broadPhaseDelayMs: 0,
+      });
+
+      // Maintained still skips in normal mode (viable count = 2 >= maxResults = 2).
+      expect(strategiesUsed).not.toContain("maintained");
+    });
+
+    // Records the budget each phase is asked for and answers with up to
+    // `yields[phase]` candidates (default: the whole budget).
+    function mockPhaseBudgets(yields: Record<string, number> = {}) {
+      const budgets: Record<string, number> = {};
+      const answer = (phase: string, wanted: number): IssueCandidate[] => {
+        budgets[phase] = wanted;
+        const priority =
+          phase === "merged"
+            ? "merged_pr"
+            : phase === "starred"
+              ? "starred"
+              : "normal";
+        return Array.from(
+          { length: Math.min(wanted, yields[phase] ?? wanted) },
+          (_, i) => makeCandidate(`${phase}/repo-${i}`, priority),
+        );
+      };
+      const labelToPhase: Record<string, string> = {
+        "Orgs phase": "orgs",
+        "Phase 2 [general]": "broad",
+        "Phase 3": "maintained",
+      };
+      mockFetchWarmRepoCandidates.mockImplementation(
+        async (_o: unknown, _v: unknown, _r: unknown, wanted: number) => ({
+          candidates: answer("merged", wanted),
+          allReposFailed: false,
+          rateLimitHit: false,
+          vetError: null,
+        }),
+      );
+      mockFetchIssuesFromKnownRepos.mockImplementation(
+        async (
+          _o: unknown,
+          _v: unknown,
+          _r: unknown,
+          _l: unknown,
+          wanted: number,
+        ) => ({
+          candidates: answer("starred", wanted),
+          allReposFailed: false,
+          rateLimitHit: false,
+        }),
+      );
+      mockFilterVetAndScore.mockImplementation(
+        async (
+          _v: unknown,
+          _items: unknown,
+          _f: unknown,
+          _ex: unknown,
+          wanted: number,
+          _m: unknown,
+          label: string,
+        ) => ({
+          candidates: answer(labelToPhase[label] ?? label, wanted),
+          allVetFailed: false,
+          rateLimitHit: false,
+        }),
+      );
+      return budgets;
+    }
+
+    const fourPhases: SearchStrategy[] = [
+      "merged",
+      "starred",
+      "broad",
+      "maintained",
+    ];
+    const phaseState = {
+      getReposWithMergedPRs: vi.fn(() => ["org/contributed"]),
+      getStarredRepos: vi.fn(() => ["org/starred-repo"]),
+    };
+
+    it("passes each phase its fair share of maxResults in --full mode", async () => {
+      const budgets = mockPhaseBudgets();
+
+      const { candidates } = await makeDiscovery(phaseState).searchIssues({
+        maxResults: 10,
+        strategies: fourPhases,
+        full: true,
+      });
+
+      // 10 split over 4 phases: cumulative caps 3, 5, 8, 10.
+      expect(budgets).toEqual({
+        merged: 3,
+        starred: 2,
+        broad: 3,
+        maintained: 2,
+      });
+      expect(candidates).toHaveLength(10);
+    });
+
+    it("carries unused slots from a short phase to the next one in --full mode", async () => {
+      const budgets = mockPhaseBudgets({ merged: 1 });
+
+      const { candidates } = await makeDiscovery(phaseState).searchIssues({
+        maxResults: 10,
+        strategies: fourPhases,
+        full: true,
+      });
+
+      // merged found 1 of 3, so starred gets its 2 plus the 2 left over.
+      expect(budgets).toEqual({
+        merged: 3,
+        starred: 4,
+        broad: 3,
+        maintained: 2,
+      });
+      expect(candidates).toHaveLength(10);
+    });
+
+    it("still reaches maxResults when an empty orgs phase leaves its share (#377 repro)", async () => {
+      const budgets = mockPhaseBudgets({ orgs: 0 });
+
+      const { candidates, strategiesUsed } = await makeDiscovery(phaseState, {
+        preferredOrgs: ["someorg"],
+      }).searchIssues({ maxResults: 25, full: true });
+
+      expect(budgets).toEqual({
+        merged: 5,
+        orgs: 5,
+        starred: 10,
+        broad: 5,
+        maintained: 5,
+      });
+      expect(strategiesUsed).toEqual([
+        "merged",
+        "orgs",
+        "starred",
+        "broad",
+        "maintained",
+      ]);
+      expect(candidates).toHaveLength(25);
+    });
+
+    it("does not count a starred phase whose repo window is empty in --full mode", async () => {
+      const budgets = mockPhaseBudgets();
+
+      // The only starred repo is also a merged-PR repo, so the starred window
+      // is empty and the phase never runs; its share must not be held back.
+      const { candidates, strategiesUsed } = await makeDiscovery({
+        getReposWithMergedPRs: vi.fn(() => ["org/contributed"]),
+        getStarredRepos: vi.fn(() => ["org/contributed"]),
+      }).searchIssues({ maxResults: 10, strategies: fourPhases, full: true });
+
+      expect(strategiesUsed).toEqual(["merged", "broad", "maintained"]);
+      expect(budgets).toEqual({ merged: 4, broad: 3, maintained: 3 });
+      expect(candidates).toHaveLength(10);
+    });
+
+    it("keeps the shared budget and skip gates when --full is off", async () => {
+      const budgets = mockPhaseBudgets();
+
+      const { candidates, strategiesUsed } = await makeDiscovery(
+        phaseState,
+      ).searchIssues({ maxResults: 10, strategies: fourPhases });
+
+      // merged is capped at 80%, starred takes the rest, broad and
+      // maintained are gated off because the budget is already full.
+      expect(budgets).toEqual({ merged: 8, starred: 2 });
+      expect(strategiesUsed).toEqual(["merged", "starred"]);
+      expect(candidates).toHaveLength(10);
     });
   });
 
