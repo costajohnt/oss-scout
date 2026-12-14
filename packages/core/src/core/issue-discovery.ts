@@ -488,8 +488,7 @@ async function runPhase3(
   // (whose length shifts with the candidates each run has found so far) can
   // skip a repo for many runs (#324).
   const eligibleSeeds = seedRepos.filter(
-    (r) =>
-      !phase0RepoSet.has(r) && !starredRepoSet.has(r) && !seenRepos.has(r),
+    (r) => !phase0RepoSet.has(r) && !starredRepoSet.has(r) && !seenRepos.has(r),
   );
   const eligibleStarred = rotatingWindow(
     starredRepos,
