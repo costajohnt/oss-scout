@@ -57,6 +57,7 @@ packages/core/src/
 │   ├── preference-fields.ts # Shared config-set field map (CLI + MCP)
 │   ├── search-phases.ts  # Search helpers, caching, batched search
 │   ├── warm-repos.ts     # Merged phase: list, rank, vet issues across all warm repos
+│   ├── maintained-seeds.ts # Maintained phase seeds from merged-PR orgs, health-gated (7d cache)
 │   ├── search-budget.ts  # Rate limit management (30 req/min sliding window)
 │   ├── issue-graphql.ts  # GraphQL broad search + batched merged-PR prefetch
 │   ├── repo-health.ts    # Project health checks, CONTRIBUTING.md parsing
