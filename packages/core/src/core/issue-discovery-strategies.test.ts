@@ -58,6 +58,12 @@ vi.mock("./warm-repos.js", () => ({
   }),
 }));
 
+vi.mock("./maintained-seeds.js", () => ({
+  fetchOrgSeedRepos: vi.fn().mockResolvedValue([]),
+  fetchDependencySeedRepos: vi.fn().mockResolvedValue([]),
+  fetchActivitySeedRepos: vi.fn().mockResolvedValue([]),
+}));
+
 vi.mock("./issue-vetting.js", () => {
   return {
     IssueVetter: class MockIssueVetter {
