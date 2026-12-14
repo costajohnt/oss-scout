@@ -7,8 +7,12 @@
  * graph SBOM. A third is recently active repos per configured language, from
  * GitHub's repository search (the OSS Insight trends API is gone).
  *
- * shortcut: the time-to-first-response / bounty-race signals from #379 are
- * not implemented yet, add them here when a seed source needs them.
+ * The gate also drops repos whose maintainers went quiet, whose external PRs
+ * are mostly bot or bounty races, and whose median first human response on
+ * external PRs is slow.
+ *
+ * shortcut: the remaining #379 work (more seed sources, per-signal weighting
+ * instead of hard drops) is not implemented, add it when a source needs it.
  */
 
 import type { Octokit } from "@octokit/rest";
@@ -33,6 +37,13 @@ export const SEED_MIN_REPO_AGE_DAYS = 30;
 /** Window and floor for the external non-bot merge ratio. */
 export const SEED_MERGE_WINDOW_DAYS = 90;
 export const SEED_MIN_EXTERNAL_MERGE_RATIO = 0.2;
+/** No merge at all in this many days means the maintainer went quiet. */
+export const SEED_INACTIVITY_DAYS = 30;
+/** Share of external PRs in the merge window that are bot or bounty races. */
+export const SEED_MAX_RACE_SHARE = 0.4;
+/** Recent external PRs sampled, and the ceiling on their median first response. */
+export const SEED_FIRST_RESPONSE_SAMPLE = 5;
+export const SEED_MAX_FIRST_RESPONSE_DAYS = 14;
 /** User repos whose SBOM is read per run, and dependency seeds kept. */
 export const SEED_MAX_DEP_SOURCE_REPOS = 5;
 export const SEED_MAX_DEP_SEEDS = 10;
@@ -44,17 +55,40 @@ const SEED_ACTIVITY_PUSHED_DAYS = 7;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const INSIDER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const RACE_MARKER_RE = /bounty|algora|opire|\/claim|resolves via agent/i;
+/** Dependency and housekeeping bots: routine, not an agent race. */
+const ROUTINE_BOT_RE =
+  /^(dependabot|renovate|pre-commit-ci|github-actions|greenkeeper|snyk-bot|allcontributors|release-please)/i;
+
+type SeedUser = { login?: string; type?: string } | null | undefined;
 
 export interface SeedPR {
+  number?: number;
+  title?: string;
+  created_at?: string;
   merged_at?: string | null;
   closed_at?: string | null;
   author_association?: string;
-  user?: { login?: string; type?: string } | null;
+  user?: SeedUser;
+  labels?: { name?: string }[];
 }
 
 export interface SeedHealth {
   passes: boolean;
   reason: string;
+}
+
+const isBot = (user: SeedUser) =>
+  user?.type === "Bot" || (user?.login ?? "").endsWith("[bot]");
+
+/** Non-insider PRs closed inside the merge window, bots included. */
+function windowedOutsidePRs(closedPRs: SeedPR[], now: Date): SeedPR[] {
+  const since = now.getTime() - SEED_MERGE_WINDOW_DAYS * DAY_MS;
+  return closedPRs.filter(
+    (pr) =>
+      (pr.closed_at ? new Date(pr.closed_at).getTime() : 0) >= since &&
+      !INSIDER_ASSOCIATIONS.has(pr.author_association ?? ""),
+  );
 }
 
 /** Pure health verdict for one repo from its creation date and closed PRs. */
@@ -69,22 +103,40 @@ export function evaluateSeedHealth(
   if (ageDays < SEED_MIN_REPO_AGE_DAYS) {
     return { passes: false, reason: `repo is ${Math.floor(ageDays)}d old` };
   }
-  const since = now.getTime() - SEED_MERGE_WINDOW_DAYS * DAY_MS;
-  const external = closedPRs.filter((pr) => {
-    const closed = pr.closed_at ? new Date(pr.closed_at).getTime() : 0;
-    const login = pr.user?.login ?? "";
-    return (
-      closed >= since &&
-      !INSIDER_ASSOCIATIONS.has(pr.author_association ?? "") &&
-      pr.user?.type !== "Bot" &&
-      !login.endsWith("[bot]")
-    );
-  });
+  const activeSince = now.getTime() - SEED_INACTIVITY_DAYS * DAY_MS;
+  if (
+    !closedPRs.some(
+      (pr) => pr.merged_at && new Date(pr.merged_at).getTime() >= activeSince,
+    )
+  ) {
+    return {
+      passes: false,
+      reason: `maintainer inactive: no merges in ${SEED_INACTIVITY_DAYS}d`,
+    };
+  }
+  const outside = windowedOutsidePRs(closedPRs, now);
+  const external = outside.filter((pr) => !isBot(pr.user));
   const merged = external.filter((pr) => pr.merged_at).length;
   if (merged === 0) {
     return {
       passes: false,
       reason: `no external merges in ${SEED_MERGE_WINDOW_DAYS}d`,
+    };
+  }
+  const raced = outside.filter(
+    (pr) =>
+      (isBot(pr.user) && !ROUTINE_BOT_RE.test(pr.user?.login ?? "")) ||
+      RACE_MARKER_RE.test(
+        [pr.title ?? "", ...(pr.labels ?? []).map((l) => l.name ?? "")].join(
+          "\n",
+        ),
+      ),
+  ).length;
+  const raceShare = raced / outside.length;
+  if (raceShare >= SEED_MAX_RACE_SHARE) {
+    return {
+      passes: false,
+      reason: `bot/bounty race: ${Math.round(raceShare * 100)}% of external PRs`,
     };
   }
   const ratio = merged / external.length;
@@ -98,6 +150,59 @@ export function evaluateSeedHealth(
     passes: true,
     reason: `${merged}/${external.length} external merged`,
   };
+}
+
+/**
+ * Median days from opening to the first non-bot review or comment by someone
+ * other than the author, or to the merge (a maintainer merging without a
+ * word still responded), over the most recent external PRs; a PR with no
+ * response counts as Infinity.
+ */
+async function medianFirstResponseDays(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  closedPRs: SeedPR[],
+): Promise<number> {
+  const sample = windowedOutsidePRs(closedPRs, new Date())
+    .filter((pr) => !isBot(pr.user) && pr.number && pr.created_at)
+    .sort((a, b) => (b.closed_at ?? "").localeCompare(a.closed_at ?? ""))
+    .slice(0, SEED_FIRST_RESPONSE_SAMPLE);
+  if (sample.length === 0) return 0;
+  const days = await Promise.all(
+    sample.map(async (pr) => {
+      const [reviews, comments] = await Promise.all([
+        octokit.pulls.listReviews({
+          owner,
+          repo,
+          pull_number: pr.number!,
+          per_page: 30,
+        }),
+        octokit.issues.listComments({
+          owner,
+          repo,
+          issue_number: pr.number!,
+          per_page: 30,
+        }),
+      ]);
+      const responses = [
+        ...reviews.data.map((r) => ({ user: r.user, at: r.submitted_at })),
+        ...comments.data.map((c) => ({ user: c.user, at: c.created_at })),
+      ]
+        .filter(
+          (r) =>
+            r.at && r.user && !isBot(r.user) && r.user.login !== pr.user?.login,
+        )
+        .map((r) => new Date(r.at!).getTime());
+      if (pr.merged_at) responses.push(new Date(pr.merged_at).getTime());
+      return responses.length
+        ? (Math.min(...responses) - new Date(pr.created_at!).getTime()) / DAY_MS
+        : Infinity;
+    }),
+  );
+  days.sort((a, b) => (a === b ? 0 : a - b));
+  const mid = days.length >> 1;
+  return days.length % 2 ? days[mid]! : (days[mid - 1]! + days[mid]!) / 2;
 }
 
 /** Health gate for one seed repo, cached for {@link SEED_HEALTH_TTL_MS}. */
@@ -120,7 +225,27 @@ export async function passesSeedHealthGate(
     direction: "desc",
     per_page: 50,
   });
-  const verdict = evaluateSeedHealth(createdAt, data as SeedPR[]);
+  const prs = data as SeedPR[];
+  let verdict = evaluateSeedHealth(createdAt, prs);
+  if (verdict.passes) {
+    try {
+      const median = await medianFirstResponseDays(octokit, owner!, repo!, prs);
+      if (median > SEED_MAX_FIRST_RESPONSE_DAYS) {
+        verdict = {
+          passes: false,
+          reason: `median first response ${Number.isFinite(median) ? `${median.toFixed(1)}d` : "never"}`,
+        };
+      }
+    } catch (error) {
+      // Only auth errors propagate; a rate limit, 404 or other failure here
+      // skips this signal rather than dropping a repo the cheap checks passed.
+      if (getHttpStatusCode(error) === 401) throw error;
+      debug(
+        MODULE,
+        `${fullName}: first-response skipped: ${errorMessage(error)}`,
+      );
+    }
+  }
   debug(
     MODULE,
     `${fullName}: ${verdict.passes ? "pass" : "drop"} (${verdict.reason})`,
