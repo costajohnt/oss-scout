@@ -3,7 +3,9 @@ import type { Octokit } from "@octokit/rest";
 import type { HttpCache } from "./http-cache.js";
 import {
   evaluateSeedHealth,
+  fetchDependencySeedRepos,
   fetchOrgSeedRepos,
+  githubRepoFromSbomPackage,
   passesSeedHealthGate,
   type SeedPR,
 } from "./maintained-seeds.js";
@@ -145,6 +147,153 @@ describe("fetchOrgSeedRepos", () => {
 
     await expect(
       fetchOrgSeedRepos(octokit, ["acme/x"], new Set(), 0, memoryCache()),
+    ).rejects.toThrow("Bad credentials");
+  });
+});
+
+describe("githubRepoFromSbomPackage", () => {
+  it("maps github download locations and pkg:github purls only", () => {
+    expect(
+      githubRepoFromSbomPackage({
+        downloadLocation: "git+https://github.com/acme/lib.git",
+      }),
+    ).toBe("acme/lib");
+    expect(
+      githubRepoFromSbomPackage({
+        downloadLocation: "NOASSERTION",
+        externalRefs: [
+          {
+            referenceType: "purl",
+            referenceLocator: "pkg:github/actions/checkout@v4",
+          },
+        ],
+      }),
+    ).toBe("actions/checkout");
+    expect(
+      githubRepoFromSbomPackage({
+        downloadLocation: "NOASSERTION",
+        externalRefs: [
+          { referenceType: "purl", referenceLocator: "pkg:npm/lodash@4" },
+        ],
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("fetchDependencySeedRepos", () => {
+  const sbom = (...urls: string[]) => ({
+    data: {
+      sbom: {
+        packages: urls.map((downloadLocation) => ({ downloadLocation })),
+      },
+    },
+  });
+  const repoData = (
+    full_name: string,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    data: {
+      full_name,
+      archived: false,
+      fork: false,
+      private: false,
+      stargazers_count: 500,
+      created_at: "2020-01-01T00:00:00Z",
+      ...extra,
+    },
+  });
+
+  function mockOctokit(sboms: Record<string, unknown>) {
+    const listForAuthenticatedUser = vi.fn(async () => ({
+      data: [
+        { full_name: "me/app", archived: false },
+        { full_name: "me/cli", archived: false },
+        { full_name: "me/gone", archived: false },
+      ],
+    }));
+    const request = vi.fn(
+      async (
+        _route: string,
+        { owner, repo }: { owner: string; repo: string },
+      ) => {
+        const r = sboms[`${owner}/${repo}`];
+        if (r instanceof Error) throw r;
+        return r;
+      },
+    );
+    const get = vi.fn(
+      async ({ owner, repo }: { owner: string; repo: string }) =>
+        repoData(
+          `${owner}/${repo}`,
+          repo === "tiny" ? { stargazers_count: 1 } : {},
+        ),
+    );
+    const list = vi.fn(async ({ repo }: { repo: string }) => ({
+      data: repo === "dead" ? [] : [recentPR()],
+    }));
+    const octokit = {
+      request,
+      repos: { listForAuthenticatedUser, get },
+      pulls: { list },
+    } as unknown as Octokit;
+    return { octokit, request, get };
+  }
+
+  it("keeps healthy dependency repos, deduped against exclusions and own repos", async () => {
+    const { octokit, get } = mockOctokit({
+      "me/app": sbom(
+        "https://github.com/dep/good",
+        "https://github.com/dep/known",
+        "https://github.com/me/cli",
+        "NOASSERTION",
+      ),
+      "me/cli": sbom(
+        "https://github.com/Dep/Good",
+        "https://github.com/dep/tiny",
+        "https://github.com/dep/dead",
+      ),
+      "me/gone": httpError("Not Found", 404),
+    });
+
+    const seeds = await fetchDependencySeedRepos(
+      octokit,
+      new Set(["dep/known"]),
+      50,
+      memoryCache(),
+    );
+
+    expect(seeds).toEqual(["dep/good"]);
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it("caches SBOM reads, including a missing dependency graph", async () => {
+    const { octokit, request } = mockOctokit({
+      "me/app": sbom("https://github.com/dep/good"),
+      "me/cli": httpError("Forbidden", 403),
+      "me/gone": httpError("Not Found", 404),
+    });
+    const cache = memoryCache();
+
+    await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
+    await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
+
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns nothing on a rate limit and propagates auth errors", async () => {
+    const limited = mockOctokit({
+      "me/app": httpError("API rate limit exceeded", 429),
+    });
+    await expect(
+      fetchDependencySeedRepos(limited.octokit, new Set(), 0, memoryCache()),
+    ).resolves.toEqual([]);
+
+    const authError = httpError("Bad credentials", 401);
+    const octokit = {
+      repos: { listForAuthenticatedUser: vi.fn().mockRejectedValue(authError) },
+    } as unknown as Octokit;
+    await expect(
+      fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache()),
     ).rejects.toThrow("Bad credentials");
   });
 });
