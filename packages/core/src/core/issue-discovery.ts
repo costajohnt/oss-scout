@@ -59,7 +59,10 @@ import {
 } from "./search-phases.js";
 import { fetchWarmRepoCandidates } from "./warm-repos.js";
 import { sweepStarredRepos } from "./starred-sweep.js";
-import { fetchOrgSeedRepos } from "./maintained-seeds.js";
+import {
+  fetchDependencySeedRepos,
+  fetchOrgSeedRepos,
+} from "./maintained-seeds.js";
 import {
   annotateBoost,
   applyDiversityRatio,
@@ -1128,6 +1131,21 @@ export class IssueDiscovery {
         strategiesUsed.push("broad");
       },
       maintained: async (wanted) => {
+        const seedExclude = new Set(
+          [...phase0RepoSet, ...starredRepoSet].map((r) => r.toLowerCase()),
+        );
+        const orgSeeds = await fetchOrgSeedRepos(
+          this.octokit,
+          mergedPRRepos,
+          seedExclude,
+          minStars,
+        );
+        for (const r of orgSeeds) seedExclude.add(r.toLowerCase());
+        const depSeeds = await fetchDependencySeedRepos(
+          this.octokit,
+          seedExclude,
+          minStars,
+        );
         recordPhaseResult(
           "3",
           await runPhase3(
@@ -1144,16 +1162,7 @@ export class IssueDiscovery {
             filterIssues,
             tracker,
             repoRotation.maintained ?? 0,
-            await fetchOrgSeedRepos(
-              this.octokit,
-              mergedPRRepos,
-              new Set(
-                [...phase0RepoSet, ...starredRepoSet].map((r) =>
-                  r.toLowerCase(),
-                ),
-              ),
-              minStars,
-            ),
+            [...orgSeeds, ...depSeeds],
           ),
         );
         strategiesUsed.push("maintained");
