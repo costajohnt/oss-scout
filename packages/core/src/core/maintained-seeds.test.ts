@@ -1,11 +1,13 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import type { Octokit } from "@octokit/rest";
 import type { HttpCache } from "./http-cache.js";
 import {
   evaluateSeedHealth,
   fetchDependencySeedRepos,
   fetchOrgSeedRepos,
+  githubRepoFromNpmRepository,
   githubRepoFromSbomPackage,
+  npmNameFromSbomPackage,
   passesSeedHealthGate,
   type SeedPR,
 } from "./maintained-seeds.js";
@@ -295,5 +297,148 @@ describe("fetchDependencySeedRepos", () => {
     await expect(
       fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache()),
     ).rejects.toThrow("Bad credentials");
+  });
+
+  describe("npm dependencies", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const purlSbom = (...purls: string[]) => ({
+      data: {
+        sbom: {
+          packages: purls.map((referenceLocator) => ({
+            downloadLocation: "NOASSERTION",
+            externalRefs: [{ referenceType: "purl", referenceLocator }],
+          })),
+        },
+      },
+    });
+    const registry: Record<string, unknown> = {
+      "https://registry.npmjs.org/@scope%2fpkg/latest": {
+        repository: { url: "git+https://github.com/scope/pkg.git" },
+      },
+      "https://registry.npmjs.org/lodash/latest": {
+        repository: "git://github.com/lodash/lodash.git",
+      },
+      "https://registry.npmjs.org/gl/latest": {
+        repository: { url: "https://gitlab.com/gl/gl.git" },
+      },
+      "https://registry.npmjs.org/own/latest": {
+        repository: "git@github.com:me/cli.git",
+      },
+    };
+    function stubRegistry() {
+      const fetchMock = vi.fn(async (url: string) => {
+        const body = registry[url];
+        return {
+          ok: body !== undefined,
+          status: body === undefined ? 404 : 200,
+          json: async () => body,
+        };
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+    const sboms = {
+      "me/app": purlSbom(
+        "pkg:github/me/app",
+        "pkg:githubactions/actions/checkout@4",
+        "pkg:npm/%40scope/pkg@1.2.3",
+        "pkg:npm/lodash@4.17.21",
+        "pkg:npm/gl@1.0.0",
+        "pkg:npm/missing@1.0.0",
+        "pkg:npm/own@1.0.0",
+      ),
+      "me/cli": httpError("Not Found", 404),
+      "me/gone": httpError("Not Found", 404),
+    };
+
+    it("resolves npm purls through the registry, skipping self, actions, non-GitHub repos and 404s", async () => {
+      const fetchMock = stubRegistry();
+      const { octokit, get } = mockOctokit(sboms);
+
+      const seeds = await fetchDependencySeedRepos(
+        octokit,
+        new Set(),
+        0,
+        memoryCache(),
+      );
+
+      expect(seeds).toEqual(["scope/pkg", "lodash/lodash"]);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        "https://registry.npmjs.org/@scope%2fpkg/latest",
+        "https://registry.npmjs.org/lodash/latest",
+        "https://registry.npmjs.org/gl/latest",
+        "https://registry.npmjs.org/missing/latest",
+        "https://registry.npmjs.org/own/latest",
+      ]);
+    });
+
+    it("caches registry answers, misses included", async () => {
+      const fetchMock = stubRegistry();
+      const { octokit } = mockOctokit(sboms);
+      const cache = memoryCache();
+
+      await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
+      await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
+
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    });
+
+    it("degrades quietly when the registry is unreachable", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockRejectedValue(new Error("ECONNRESET")),
+      );
+      const { octokit } = mockOctokit(sboms);
+
+      await expect(
+        fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache()),
+      ).resolves.toEqual([]);
+    });
+  });
+});
+
+describe("npmNameFromSbomPackage", () => {
+  const pkg = (referenceLocator: string) => ({
+    externalRefs: [{ referenceType: "purl", referenceLocator }],
+  });
+
+  it("decodes scopes and drops versions", () => {
+    expect(npmNameFromSbomPackage(pkg("pkg:npm/%40types/node@20.1.0"))).toBe(
+      "@types/node",
+    );
+    expect(npmNameFromSbomPackage(pkg("pkg:npm/commander@12.0.0"))).toBe(
+      "commander",
+    );
+    expect(npmNameFromSbomPackage(pkg("pkg:npm/zod"))).toBe("zod");
+  });
+
+  it("ignores non-npm purls, including GitHub Actions", () => {
+    expect(
+      npmNameFromSbomPackage(pkg("pkg:githubactions/actions/checkout@4")),
+    ).toBeNull();
+    expect(npmNameFromSbomPackage(pkg("pkg:github/acme/lib"))).toBeNull();
+  });
+});
+
+describe("githubRepoFromNpmRepository", () => {
+  it("normalises GitHub URL forms and rejects other hosts", () => {
+    expect(
+      githubRepoFromNpmRepository({ url: "git+https://github.com/a/b.git" }),
+    ).toBe("a/b");
+    expect(githubRepoFromNpmRepository("git://github.com/a/b.git")).toBe("a/b");
+    expect(
+      githubRepoFromNpmRepository("git+ssh://git@github.com/a/b.git"),
+    ).toBe("a/b");
+    expect(githubRepoFromNpmRepository("git@github.com:a/b.git")).toBe("a/b");
+    expect(githubRepoFromNpmRepository("github:a/b")).toBe("a/b");
+    expect(githubRepoFromNpmRepository("a/b")).toBe("a/b");
+    expect(
+      githubRepoFromNpmRepository({ url: "https://gitlab.com/a/b.git" }),
+    ).toBeNull();
+    expect(githubRepoFromNpmRepository(undefined)).toBeNull();
   });
 });
