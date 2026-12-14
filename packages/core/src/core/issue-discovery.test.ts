@@ -154,6 +154,12 @@ vi.mock("./search-phases.js", () => ({
   },
 }));
 
+const mockFetchOrgSeedRepos = vi.fn().mockResolvedValue([] as string[]);
+
+vi.mock("./maintained-seeds.js", () => ({
+  fetchOrgSeedRepos: (...args: unknown[]) => mockFetchOrgSeedRepos(...args),
+}));
+
 vi.mock("./warm-repos.js", () => ({
   fetchWarmRepoCandidates: (...args: unknown[]) =>
     mockFetchWarmRepoCandidates(...args),
@@ -309,6 +315,7 @@ describe("IssueDiscovery", () => {
       items: [],
     });
     mockFetchIssuesFromMaintainedRepos.mockResolvedValue([]);
+    mockFetchOrgSeedRepos.mockResolvedValue([]);
 
     vi.mocked(checkRateLimit).mockResolvedValue({
       remaining: 30,
@@ -865,6 +872,32 @@ describe("IssueDiscovery", () => {
       expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
         ...starred.slice(15),
         ...starred.slice(0, 10),
+      ]);
+    });
+
+    it("Phase 3: org seed repos go ahead of the starred window (#379)", async () => {
+      mockFetchOrgSeedRepos.mockResolvedValue([
+        "org/seed",
+        "org/starred-0",
+        "org/merged-repo",
+      ]);
+      const discovery = makeDiscovery({
+        getReposWithMergedPRs: vi.fn(() => ["org/merged-repo"]),
+        getStarredRepos: vi.fn(() => ["org/starred-0"]),
+      });
+
+      await expect(
+        discovery.searchIssues({ maxResults: 5, strategies: ["maintained"] }),
+      ).rejects.toThrow("No issue candidates found");
+
+      expect(mockFetchOrgSeedRepos.mock.calls[0]![1]).toEqual([
+        "org/merged-repo",
+      ]);
+      // Seeds already covered by the starred list are not listed twice.
+      expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
+        "org/seed",
+        "org/merged-repo",
+        "org/starred-0",
       ]);
     });
 
