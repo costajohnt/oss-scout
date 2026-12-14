@@ -9,11 +9,7 @@
  */
 
 import type { Octokit } from "@octokit/rest";
-import {
-  errorMessage,
-  getHttpStatusCode,
-  isRateLimitError,
-} from "./errors.js";
+import { errorMessage, getHttpStatusCode, isRateLimitError } from "./errors.js";
 import type { GitHubSearchItem } from "./issue-filtering.js";
 import { warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
