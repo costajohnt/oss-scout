@@ -1,0 +1,115 @@
+import { describe, it, expect, vi } from "vitest";
+import type { Octokit } from "@octokit/rest";
+import type { SearchBudgetTracker } from "./search-budget.js";
+import type { GitHubSearchItem } from "./issue-filtering.js";
+import { sweepStarredRepos, hasNoiseLabel } from "./starred-sweep.js";
+
+vi.mock("./logger.js", () => ({ warn: vi.fn() }));
+
+const octokit = {} as Octokit;
+const tracker = {} as SearchBudgetTracker;
+const NOW = new Date("2026-12-14T00:00:00.000Z");
+
+function item(
+  repo: string,
+  n: number,
+  created: string,
+  labels: string[] = [],
+): GitHubSearchItem {
+  return {
+    html_url: `https://github.com/${repo}/issues/${n}`,
+    repository_url: `https://api.github.com/repos/${repo}`,
+    updated_at: created,
+    created_at: created,
+    labels: labels.map((name) => ({ name })),
+  };
+}
+
+describe("sweepStarredRepos", () => {
+  it("batches 5 repos per query with no label filter and the oldest cursor", async () => {
+    const repos = ["a/1", "a/2", "a/3", "a/4", "a/5", "a/6"];
+    const search = vi.fn().mockResolvedValue({ total_count: 0, items: [] });
+    await sweepStarredRepos(
+      octokit,
+      repos,
+      { "a/2": "2026-12-01T00:00:00.000Z", "a/1": "2026-12-10T00:00:00.000Z" },
+      NOW,
+      tracker,
+      search,
+    );
+    expect(search).toHaveBeenCalledTimes(2);
+    const q1 = search.mock.calls[0]![1].q as string;
+    expect(q1).toContain("repo:a/1 repo:a/2 repo:a/3 repo:a/4 repo:a/5");
+    expect(q1).toContain("no:assignee");
+    expect(q1).toContain("comments:<=12");
+    expect(q1).not.toContain("label:");
+    // a/3..a/5 have no cursor, so the 30-day lookback is the oldest.
+    expect(q1).toContain("created:>2026-11-14T00:00:00.000Z");
+    expect(search.mock.calls[1]![1].q).toContain("repo:a/6");
+  });
+
+  it("drops noise labels and items older than their repo's cursor, advances cursors", async () => {
+    const search = vi.fn().mockResolvedValue({
+      total_count: 3,
+      items: [
+        item("a/1", 1, "2026-12-05T00:00:00Z"), // before a/1's cursor
+        item("a/2", 2, "2026-12-05T00:00:00Z"),
+        item("a/2", 3, "2026-12-06T00:00:00Z", ["Duplicate"]),
+      ],
+    });
+    const res = await sweepStarredRepos(
+      octokit,
+      ["a/1", "a/2"],
+      { "a/1": "2026-12-10T00:00:00.000Z", "a/2": "2026-12-01T00:00:00.000Z" },
+      NOW,
+      tracker,
+      search,
+    );
+    expect(res.items.map((i) => i.html_url)).toEqual([
+      "https://github.com/a/2/issues/2",
+    ]);
+    expect(res.cursors).toEqual({
+      "a/1": NOW.toISOString(),
+      "a/2": NOW.toISOString(),
+    });
+  });
+
+  it("advances a truncated batch only to the newest issue seen", async () => {
+    const search = vi.fn().mockResolvedValue({
+      total_count: 500,
+      items: [item("a/1", 1, "2026-12-02T00:00:00Z")],
+    });
+    const res = await sweepStarredRepos(
+      octokit,
+      ["a/1"],
+      { "a/1": "2026-12-01T00:00:00.000Z" },
+      NOW,
+      tracker,
+      search,
+    );
+    expect(res.cursors["a/1"]).toBe("2026-12-02T00:00:00.000Z");
+  });
+
+  it("keeps cursors of a failed batch and reports all-failed", async () => {
+    const search = vi.fn().mockRejectedValue(new Error("502"));
+    const cursors = { "a/1": "2026-12-01T00:00:00.000Z" };
+    const res = await sweepStarredRepos(
+      octokit,
+      ["a/1"],
+      cursors,
+      NOW,
+      tracker,
+      search,
+    );
+    expect(res.cursors).toEqual(cursors);
+    expect(res.allFailed).toBe(true);
+    expect(res.items).toEqual([]);
+  });
+});
+
+describe("hasNoiseLabel", () => {
+  it("matches noise labels case-insensitively", () => {
+    expect(hasNoiseLabel(item("a/1", 1, "", ["Needs-Info"]))).toBe(true);
+    expect(hasNoiseLabel(item("a/1", 1, "", ["bug"]))).toBe(false);
+  });
+});

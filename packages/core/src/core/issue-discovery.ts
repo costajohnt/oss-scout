@@ -58,6 +58,7 @@ import {
   resetGraphQLSearchQueryCount,
 } from "./search-phases.js";
 import { fetchWarmRepoCandidates } from "./warm-repos.js";
+import { sweepStarredRepos } from "./starred-sweep.js";
 import { fetchOrgSeedRepos } from "./maintained-seeds.js";
 import {
   annotateBoost,
@@ -678,6 +679,59 @@ export class IssueDiscovery {
   }
 
   /**
+   * Per-repo sweep cursors after the last searchIssues() that ran the starred
+   * sweep (#378); null when it did not run. Set even when the search throws.
+   */
+  starredSweepCursors: Record<string, string> | null = null;
+
+  /** The unlabeled starred sweep (#378): list, prefilter, vet. */
+  private async runStarredSweep(
+    repos: string[],
+    cursors: Record<string, string>,
+    wanted: number,
+    filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
+  ): Promise<PhaseResult> {
+    info(
+      MODULE,
+      `Starred sweep: ${repos.length} starred repos, no label filter`,
+    );
+    const sweep = await sweepStarredRepos(
+      this.octokit,
+      repos,
+      cursors,
+      new Date(),
+      this.budgetTracker,
+    );
+    // shortcut: cursors advance for every swept issue, but only the first
+    // wanted * 2 survivors are vetted; the rest are not revisited. Persist the
+    // unvetted overflow if sweeps routinely exceed the vet budget.
+    this.starredSweepCursors = sweep.cursors;
+    const toVet = filterIssues(sweep.items).slice(0, wanted * 2);
+    info(
+      MODULE,
+      `Starred sweep: ${sweep.items.length} raw, ${toVet.length} to vet`,
+    );
+    if (toVet.length === 0) {
+      return {
+        candidates: [],
+        error: sweep.allFailed ? "All starred sweep batches failed" : null,
+        rateLimitHit: sweep.rateLimitHit,
+      };
+    }
+    const { candidates, allFailed, rateLimitHit } =
+      await this.vetter.vetIssuesParallel(
+        toVet.map((i) => i.html_url),
+        wanted,
+        "starred",
+      );
+    return {
+      candidates,
+      error: allFailed ? "all vetting failed" : null,
+      rateLimitHit: rateLimitHit || sweep.rateLimitHit,
+    };
+  }
+
+  /**
    * Search for issues matching our criteria.
    * Searches in priority order: merged-PR repos first (no label filter), then starred
    * repos, then general search, then actively maintained repos.
@@ -749,6 +803,12 @@ export class IssueDiscovery {
        * ones. Per-phase budget and yield are logged so starvation is visible.
        */
       full?: boolean;
+      /**
+       * Run the unlabeled incremental starred sweep (#378) after the labeled
+       * starred pass. `cursors` maps repo to the ISO time of its last
+       * successful sweep; the updated map lands in `starredSweepCursors`.
+       */
+      starredSweep?: { cursors: Record<string, string> };
     } = {},
   ): Promise<{
     candidates: IssueCandidate[];
@@ -819,6 +879,7 @@ export class IssueDiscovery {
 
     // Pre-flight rate limit check
     this.rateLimitWarning = null;
+    this.starredSweepCursors = null;
     // Fresh GraphQL broad-search counter for this run so the summary reports
     // only this search's GraphQL query spend.
     resetGraphQLSearchQueryCount();
@@ -1015,6 +1076,7 @@ export class IssueDiscovery {
         strategiesUsed.push("orgs");
       },
       starred: async (wanted) => {
+        const before = allCandidates.length;
         recordPhaseResult(
           "1",
           await runPhase1(
@@ -1026,6 +1088,19 @@ export class IssueDiscovery {
             filterIssues,
           ),
         );
+        // The labeled pass is the cheap fast path; the sweep is the coverage
+        // mechanism over every starred repo (#378).
+        if (options.starredSweep && allCandidates.length - before < wanted) {
+          recordPhaseResult(
+            "1sweep",
+            await this.runStarredSweep(
+              starredRepos.filter((r) => !phase0RepoSet.has(r)),
+              options.starredSweep.cursors,
+              wanted - (allCandidates.length - before),
+              filterIssues,
+            ),
+          );
+        }
         // Recorded only when the phase actually queried (#130)
         strategiesUsed.push("starred");
       },
@@ -1369,6 +1444,9 @@ export class IssueDiscovery {
           : null,
         phaseErrors["1"]
           ? `Phase 1 (starred repos): ${phaseErrors["1"]}`
+          : null,
+        phaseErrors["1sweep"]
+          ? `Starred sweep: ${phaseErrors["1sweep"]}`
           : null,
         phaseErrors["2"] ? `Phase 2 (general): ${phaseErrors["2"]}` : null,
         phaseErrors["3"]
