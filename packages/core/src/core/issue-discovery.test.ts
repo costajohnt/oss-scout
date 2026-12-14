@@ -155,9 +155,12 @@ vi.mock("./search-phases.js", () => ({
 }));
 
 const mockFetchOrgSeedRepos = vi.fn().mockResolvedValue([] as string[]);
+const mockFetchDependencySeedRepos = vi.fn().mockResolvedValue([] as string[]);
 
 vi.mock("./maintained-seeds.js", () => ({
   fetchOrgSeedRepos: (...args: unknown[]) => mockFetchOrgSeedRepos(...args),
+  fetchDependencySeedRepos: (...args: unknown[]) =>
+    mockFetchDependencySeedRepos(...args),
 }));
 
 vi.mock("./warm-repos.js", () => ({
@@ -316,6 +319,7 @@ describe("IssueDiscovery", () => {
     });
     mockFetchIssuesFromMaintainedRepos.mockResolvedValue([]);
     mockFetchOrgSeedRepos.mockResolvedValue([]);
+    mockFetchDependencySeedRepos.mockResolvedValue([]);
 
     vi.mocked(checkRateLimit).mockResolvedValue({
       remaining: 30,
@@ -897,6 +901,28 @@ describe("IssueDiscovery", () => {
       expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
         "org/seed",
         "org/merged-repo",
+        "org/starred-0",
+      ]);
+    });
+
+    it("Phase 3: dependency seeds follow org seeds and exclude them (#379)", async () => {
+      mockFetchOrgSeedRepos.mockResolvedValue(["org/seed"]);
+      mockFetchDependencySeedRepos.mockResolvedValue(["dep/lib"]);
+      const discovery = makeDiscovery({
+        getStarredRepos: vi.fn(() => ["org/starred-0"]),
+      });
+
+      await expect(
+        discovery.searchIssues({ maxResults: 5, strategies: ["maintained"] }),
+      ).rejects.toThrow("No issue candidates found");
+
+      const exclude = mockFetchDependencySeedRepos.mock
+        .calls[0]![1] as Set<string>;
+      expect(exclude.has("org/seed")).toBe(true);
+      expect(exclude.has("org/starred-0")).toBe(true);
+      expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
+        "org/seed",
+        "dep/lib",
         "org/starred-0",
       ]);
     });
