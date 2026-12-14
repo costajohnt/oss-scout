@@ -83,6 +83,121 @@ describe("evaluateSeedHealth", () => {
     const verdict = evaluateSeedHealth(old, [pr(), ...unmerged], NOW);
     expect(verdict.passes).toBe(false);
   });
+
+  it("drops a repo with no merge in 30 days as maintainer-inactive", () => {
+    const stale = () => pr({ merged_at: daysAgo(40), closed_at: daysAgo(40) });
+    const verdict = evaluateSeedHealth(old, [stale(), stale()], NOW);
+    expect(verdict.passes).toBe(false);
+    expect(verdict.reason).toMatch(/maintainer inactive/);
+  });
+
+  it("drops a repo where bot and bounty PRs reach 40% of external PRs", () => {
+    const prs = [
+      pr(),
+      pr(),
+      pr({ labels: [{ name: "💎 Bounty" }] }),
+      pr({ title: "/claim #12 fix parser", merged_at: null }),
+      pr({ user: { login: "renovate[bot]", type: "Bot" } }),
+    ];
+    const verdict = evaluateSeedHealth(old, prs, NOW);
+    expect(verdict.passes).toBe(false);
+    expect(verdict.reason).toMatch(/bot\/bounty race: 60%/);
+  });
+
+  it("passes a repo with a bounty share under 40%", () => {
+    const prs = [pr(), pr(), pr(), pr({ labels: [{ name: "algora" }] })];
+    expect(evaluateSeedHealth(old, prs, NOW).passes).toBe(true);
+  });
+});
+
+describe("passesSeedHealthGate first response", () => {
+  const ago = (d: number) => daysAgo(d, new Date());
+  const author = { login: "contrib", type: "User" };
+  const prs = (n: number) =>
+    Array.from({ length: n }, (_, i) =>
+      pr({
+        number: i + 1,
+        created_at: ago(30),
+        merged_at: ago(2),
+        closed_at: ago(2),
+        user: author,
+      }),
+    );
+  const reply = (login: string, daysAfterOpen: number, type = "User") => ({
+    user: { login, type },
+    created_at: ago(30 - daysAfterOpen),
+    submitted_at: ago(30 - daysAfterOpen),
+  });
+
+  function mockOctokit(
+    closed: SeedPR[],
+    reviews: unknown[] | Error,
+    comments: unknown[] = [],
+  ) {
+    const list = vi.fn().mockResolvedValue({ data: closed });
+    const listReviews = vi.fn(async () => {
+      if (reviews instanceof Error) throw reviews;
+      return { data: reviews };
+    });
+    const listComments = vi.fn().mockResolvedValue({ data: comments });
+    const octokit = {
+      pulls: { list, listReviews },
+      issues: { listComments },
+    } as unknown as Octokit;
+    return { octokit, list, listReviews, listComments };
+  }
+  const gate = (octokit: Octokit) =>
+    passesSeedHealthGate(octokit, "o/r", ago(400), memoryCache());
+
+  it("passes when the first human non-author response is fast, ignoring author and bot replies", async () => {
+    const { octokit, listReviews, listComments } = mockOctokit(
+      prs(7),
+      [reply("maintainer", 3)],
+      [reply("contrib", 0.1), reply("ci[bot]", 0.2, "Bot")],
+    );
+    expect(await gate(octokit)).toBe(true);
+    expect(listReviews).toHaveBeenCalledTimes(5);
+    expect(listComments).toHaveBeenCalledWith(
+      expect.objectContaining({ issue_number: 1, per_page: 30 }),
+    );
+  });
+
+  it("drops a repo whose median first response exceeds 14 days", async () => {
+    const { octokit } = mockOctokit(prs(3), [reply("maintainer", 20)]);
+    expect(await gate(octokit)).toBe(false);
+  });
+
+  it("counts PRs with no response as exceeding the limit", async () => {
+    const { octokit } = mockOctokit(prs(3), [], [reply("contrib", 1)]);
+    expect(await gate(octokit)).toBe(false);
+  });
+
+  it("makes no extra calls when the cheap checks fail", async () => {
+    const stale = prs(3).map((p) => ({
+      ...p,
+      merged_at: ago(40),
+      closed_at: ago(40),
+    }));
+    const { octokit, listReviews, listComments } = mockOctokit(stale, []);
+    expect(await gate(octokit)).toBe(false);
+    expect(listReviews).not.toHaveBeenCalled();
+    expect(listComments).not.toHaveBeenCalled();
+  });
+
+  it("skips the signal on a 404 or rate limit instead of dropping", async () => {
+    for (const err of [
+      httpError("Not Found", 404),
+      httpError("API rate limit exceeded", 429),
+    ]) {
+      const { octokit } = mockOctokit(prs(3), err);
+      expect(await gate(octokit)).toBe(true);
+    }
+  });
+
+  it("propagates auth errors", async () => {
+    const { octokit } = mockOctokit(prs(3), httpError("Bad credentials", 401));
+    await expect(gate(octokit)).rejects.toThrow("Bad credentials");
+  });
 });
 
 describe("passesSeedHealthGate", () => {
