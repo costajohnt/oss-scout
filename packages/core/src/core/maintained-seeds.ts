@@ -209,6 +209,92 @@ export function githubRepoFromSbomPackage(pkg: SbomPackage): string | null {
   return null;
 }
 
+/** npm registry lookups per run that miss the cache. */
+export const SEED_MAX_NPM_LOOKUPS = 60;
+/** Prefix marking an unresolved npm package in the cached SBOM dependency list. */
+const NPM_DEP_PREFIX = "npm:";
+
+/**
+ * npm package name for an SBOM package with a `pkg:npm` purl (scope decoded,
+ * version dropped), else null. `pkg:githubactions` packages are CI actions,
+ * never dependencies, and are not matched.
+ */
+export function npmNameFromSbomPackage(pkg: SbomPackage): string | null {
+  for (const ref of pkg.externalRefs ?? []) {
+    if (ref.referenceType !== "purl") continue;
+    const m = ref.referenceLocator?.match(/^pkg:npm\/([^?#]+)/i);
+    if (!m) continue;
+    let name: string;
+    try {
+      name = decodeURIComponent(m[1]!);
+    } catch {
+      continue;
+    }
+    // The version follows the first "@" after a leading scope "@".
+    const at = name.indexOf("@", 1);
+    return at === -1 ? name : name.slice(0, at);
+  }
+  return null;
+}
+
+/**
+ * GitHub `owner/repo` from an npm manifest's `repository` field (string or
+ * `{ url }`): github.com URLs in https, git+https, git://, ssh and `.git`
+ * forms, plus the `owner/repo` and `github:owner/repo` shorthands.
+ */
+export function githubRepoFromNpmRepository(
+  repository: unknown,
+): string | null {
+  const raw =
+    typeof repository === "string"
+      ? repository
+      : (repository as { url?: unknown } | null)?.url;
+  if (typeof raw !== "string") return null;
+  const url = raw.match(GITHUB_URL_RE);
+  if (url) return `${url[1]}/${url[2]}`;
+  const short = raw.match(/^(?:github:)?([\w.-]+)\/([\w.-]+)$/);
+  return short ? `${short[1]}/${short[2]}` : null;
+}
+
+/**
+ * GitHub repo of an npm package from the registry's `latest` manifest, cached
+ * (misses included) for {@link SEED_HEALTH_TTL_MS}. Uncached lookups draw on
+ * `budget`; when it is spent, or on a network error, returns null quietly.
+ */
+async function npmPackageRepo(
+  name: string,
+  budget: { left: number },
+  cache: HttpCache = getHttpCache(),
+): Promise<string | null> {
+  const key = versionedCacheKey(`seed-npm:${name.toLowerCase()}`);
+  const cached = cache.getEntryIfFresh(key, SEED_HEALTH_TTL_MS);
+  if (cached) return typeof cached.body === "string" ? cached.body : null;
+  if (budget.left <= 0) return null;
+  budget.left--;
+
+  try {
+    const res = await fetch(
+      `https://registry.npmjs.org/${name.replace("/", "%2f")}/latest`,
+      { signal: AbortSignal.timeout(10_000) },
+    );
+    if (res.status === 404) {
+      cache.set(key, "", null);
+      return null;
+    }
+    if (!res.ok) {
+      debug(MODULE, `npm registry ${res.status} for ${name}`);
+      return null;
+    }
+    const manifest = (await res.json()) as { repository?: unknown };
+    const repo = githubRepoFromNpmRepository(manifest.repository);
+    cache.set(key, "", repo);
+    return repo;
+  } catch (error) {
+    debug(MODULE, `npm registry lookup ${name}: ${errorMessage(error)}`);
+    return null;
+  }
+}
+
 /** Rethrows auth errors; true when a rate limit should stop the walk. */
 function stopsSeedWalk(error: unknown, what: string): boolean {
   if (getHttpStatusCode(error) === 401) throw error;
@@ -220,7 +306,10 @@ function stopsSeedWalk(error: unknown, what: string): boolean {
   return false;
 }
 
-/** GitHub repos one repo's SBOM depends on, cached for {@link SEED_HEALTH_TTL_MS}. */
+/**
+ * GitHub repos one repo's SBOM depends on, plus `npm:<name>` entries for npm
+ * packages still to resolve, cached for {@link SEED_HEALTH_TTL_MS}.
+ */
 async function sbomDependencyRepos(
   octokit: Octokit,
   fullName: string,
@@ -240,13 +329,13 @@ async function sbomDependencyRepos(
     const packages =
       (data as unknown as { sbom?: { packages?: SbomPackage[] } }).sbom
         ?.packages ?? [];
-    deps = [
-      ...new Set(
-        packages
-          .map(githubRepoFromSbomPackage)
-          .filter((r): r is string => r !== null),
-      ),
-    ];
+    const refs = packages.map((pkg) => {
+      const repo = githubRepoFromSbomPackage(pkg);
+      if (repo) return repo;
+      const npm = npmNameFromSbomPackage(pkg);
+      return npm ? `${NPM_DEP_PREFIX}${npm}` : null;
+    });
+    deps = [...new Set(refs.filter((r): r is string => r !== null))];
   } catch (error) {
     const status = getHttpStatusCode(error);
     // Dependency graph disabled (403) or unavailable (404): remember "none".
@@ -287,9 +376,19 @@ export async function fetchDependencySeedRepos(
 
   const skip = new Set([...exclude, ...sources.map((s) => s.toLowerCase())]);
   const candidates = new Map<string, string>();
+  const npmBudget = { left: SEED_MAX_NPM_LOOKUPS };
   for (const source of sources) {
     try {
-      for (const dep of await sbomDependencyRepos(octokit, source, cache)) {
+      for (const ref of await sbomDependencyRepos(octokit, source, cache)) {
+        if (candidates.size >= SEED_MAX_DEP_SEEDS * 3) break;
+        const dep = ref.startsWith(NPM_DEP_PREFIX)
+          ? await npmPackageRepo(
+              ref.slice(NPM_DEP_PREFIX.length),
+              npmBudget,
+              cache,
+            )
+          : ref;
+        if (!dep) continue;
         const lower = dep.toLowerCase();
         if (!skip.has(lower) && !candidates.has(lower)) {
           candidates.set(lower, dep);
