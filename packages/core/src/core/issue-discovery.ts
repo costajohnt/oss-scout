@@ -58,6 +58,7 @@ import {
   resetGraphQLSearchQueryCount,
 } from "./search-phases.js";
 import { fetchWarmRepoCandidates } from "./warm-repos.js";
+import { fetchOrgSeedRepos } from "./maintained-seeds.js";
 import {
   annotateBoost,
   applyDiversityRatio,
@@ -475,29 +476,35 @@ async function runPhase3(
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
   tracker: SearchBudgetTracker,
   rotationOffset = 0,
+  seedRepos: string[] = [],
 ): Promise<PhaseResult> {
   info(MODULE, "Phase 3: Searching actively maintained repos...");
 
   const seenRepos = new Set(existingCandidates.map((c) => c.issue.repo));
 
-  // Step 1: Try REST API with starred repos first (no Search API quota used).
+  // Step 1: Try REST API with health-gated seed repos (orgs the user has
+  // merged into, #379) ahead of the starred window (no Search API quota used).
   // Window the stable starred list, then filter: windowing the filtered list
   // (whose length shifts with the candidates each run has found so far) can
   // skip a repo for many runs (#324).
+  const eligibleSeeds = seedRepos.filter(
+    (r) => !phase0RepoSet.has(r) && !starredRepoSet.has(r) && !seenRepos.has(r),
+  );
   const eligibleStarred = rotatingWindow(
     starredRepos,
     MAINTAINED_REPOS_PER_RUN,
     rotationOffset,
   ).filter((r) => !phase0RepoSet.has(r) && !seenRepos.has(r));
+  const restRepos = [...eligibleSeeds, ...eligibleStarred];
 
-  if (eligibleStarred.length > 0) {
+  if (restRepos.length > 0) {
     info(
       MODULE,
-      `Phase 3: Checking ${eligibleStarred.length} starred repos via REST API...`,
+      `Phase 3: Checking ${eligibleSeeds.length} seed + ${eligibleStarred.length} starred repos via REST API...`,
     );
     const restItems = await fetchIssuesFromMaintainedRepos(
       octokit,
-      eligibleStarred,
+      restRepos,
       minStars,
       maxResults,
     );
@@ -1062,6 +1069,16 @@ export class IssueDiscovery {
             filterIssues,
             tracker,
             repoRotation.maintained ?? 0,
+            await fetchOrgSeedRepos(
+              this.octokit,
+              mergedPRRepos,
+              new Set(
+                [...phase0RepoSet, ...starredRepoSet].map((r) =>
+                  r.toLowerCase(),
+                ),
+              ),
+              minStars,
+            ),
           ),
         );
         strategiesUsed.push("maintained");
