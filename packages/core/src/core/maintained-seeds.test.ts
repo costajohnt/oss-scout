@@ -130,7 +130,8 @@ describe("passesSeedHealthGate first response", () => {
         number: i + 1,
         created_at: ago(30),
         merged_at: ago(2),
-        closed_at: ago(2),
+        // Distinct close times so the most-recent-first sample is stable.
+        closed_at: ago(2 + i),
         user: author,
       }),
     );
