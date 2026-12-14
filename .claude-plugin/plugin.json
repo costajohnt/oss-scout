@@ -1,0 +1,33 @@
+{
+  "name": "oss-scout",
+  "version": "1.14.2",
+  "description": "Find open source issues personalized to your contribution history. Four-strategy search, deep vetting, and viability scoring.",
+  "author": {
+    "name": "John Costa",
+    "url": "https://github.com/costajohnt"
+  },
+  "repository": "https://github.com/costajohnt/oss-scout",
+  "homepage": "https://github.com/costajohnt/oss-scout#readme",
+  "license": "MIT",
+  "keywords": [
+    "open-source",
+    "github",
+    "issue-discovery",
+    "vetting",
+    "contributions",
+    "cli",
+    "mcp",
+    "claude-code-plugin"
+  ],
+  "commands": [
+    "commands/scout.md",
+    "commands/scout-setup.md"
+  ],
+  "agents": [
+    "agents/issue-scout.md",
+    "agents/repo-evaluator.md"
+  ],
+  "skills": [
+    "skills/oss-search/SKILL.md"
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "name": "@oss-scout/core",
+  "version": "1.14.2",
+  "description": "Personalized GitHub issue finder with multi-strategy search, deep vetting, and viability scoring — CLI, library, MCP server, and Claude Code plugin",
+  "type": "module",
+  "bin": {
+    "oss-scout": "./dist/cli.bundle.cjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/core/types.d.ts",
+      "import": "./dist/core/types.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "!dist/**/*.map",
+    "!dist/eval/**"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "bundle": "esbuild src/cli.ts --bundle --platform=node --target=node20 --format=cjs --minify --outfile=dist/cli.bundle.cjs",
+    "start": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:watch": "vitest",
+    "eval:vet": "tsx src/eval/vet-eval-cli.ts --full",
+    "eval:vet:quick": "tsx src/eval/vet-eval-cli.ts --quick",
+    "eval:vet:build-fixtures": "tsx src/eval/build-fixtures.ts",
+    "prepublishOnly": "pnpm run build && pnpm run bundle"
+  },
+  "keywords": [
+    "open-source",
+    "github",
+    "issue-discovery",
+    "cli",
+    "vetting",
+    "contributions",
+    "claude",
+    "mcp-server",
+    "contribution-finder",
+    "personalized"
+  ],
+  "author": "John Costa",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/costajohnt/oss-scout.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://github.com/costajohnt/oss-scout#readme",
+  "bugs": {
+    "url": "https://github.com/costajohnt/oss-scout/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@octokit/plugin-retry": "^8.1.0",
+    "@octokit/plugin-throttling": "^11.0.3",
+    "@octokit/rest": "^22.0.1",
+    "commander": "^14.0.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "@vitest/coverage-v8": "^4.1.11",
+    "esbuild": "^0.28.1",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.5",
+    "vitest": "^4.1.11"
+  }
+}

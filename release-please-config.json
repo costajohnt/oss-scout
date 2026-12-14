@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "plugins": ["node-workspace"],
+  "packages": {
+    "packages/core": {
+      "release-type": "node",
+      "component": "core",
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "/.claude-plugin/plugin.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "generic",
+          "path": "/README.md"
+        },
+        {
+          "type": "generic",
+          "path": "/examples/weekly-digest.yml"
+        },
+        {
+          "type": "generic",
+          "path": "/action.yml"
+        }
+      ]
+    },
+    "packages/mcp-server": {
+      "release-type": "node",
+      "component": "mcp-server",
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "src/index.ts"
+        }
+      ]
+    }
+  }
+}
