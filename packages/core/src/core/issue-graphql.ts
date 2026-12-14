@@ -405,6 +405,7 @@ interface GraphQLSearchIssueNode {
   url?: string;
   title?: string;
   updatedAt?: string;
+  createdAt?: string;
   labels?: { nodes: { name: string }[] } | null;
   repository?: { nameWithOwner: string; stargazerCount?: number } | null;
 }
@@ -452,6 +453,7 @@ export async function graphqlSearchIssues(
           url
           title
           updatedAt
+          createdAt
           labels(first: 20) { nodes { name } }
           repository { nameWithOwner stargazerCount }
         }
@@ -495,6 +497,7 @@ export async function graphqlSearchIssues(
       // Same construction as the REST search adapter (search-phases.ts).
       repository_url: `https://api.github.com/repos/${nameWithOwner}`,
       updated_at: node.updatedAt ?? "",
+      created_at: node.createdAt,
       title: node.title,
       labels: node.labels?.nodes ?? [],
       repositoryStars: node.repository?.stargazerCount,
