@@ -327,6 +327,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         // Thread the full flag so the discovery layer can apply per-phase
         // quotas and prevent early phases from starving later ones (#377).
         full: options?.full,
+        starredSweep: options?.starredSweep
+          ? { cursors: this.state.starredSweepCursors ?? {} }
+          : undefined,
       }));
     } catch (err) {
       // A zero-candidate search throws ValidationError (see issue-discovery.ts)
@@ -336,9 +339,11 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       // strategiesUsed the error carries, then rethrow unchanged (#249 follow-up).
       if (err instanceof ValidationError) {
         this.advanceRotation(rotation, err.strategiesUsed ?? [], options?.full);
+        this.saveStarredSweepCursors(discovery);
       }
       throw err;
     }
+    this.saveStarredSweepCursors(discovery);
 
     // Advance each rotation cursor only when its phase actually ran —
     // otherwise a search that skipped it (e.g. sufficient results from
@@ -374,6 +379,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * led (the first one used), so the next search starts with the next one. A
    * full search ran every strategy, so it leaves that cursor where it was.
    */
+  /** Persist the starred sweep cursors (#378) when the sweep ran. */
+  private saveStarredSweepCursors(discovery: IssueDiscovery): void {
+    if (!discovery.starredSweepCursors) return;
+    this.state.starredSweepCursors = discovery.starredSweepCursors;
+    this.dirty = true;
+  }
+
   private advanceRotation(
     rotation: SearchRotation,
     strategiesUsed: readonly string[],

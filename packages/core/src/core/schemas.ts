@@ -398,6 +398,11 @@ export const ScoutStateSchema = z.looseObject({
       maintainedOffset: 0,
       strategyOffset: 0,
     })),
+  /**
+   * Unlabeled starred sweep cursors (#378): repo to the ISO time of its last
+   * successful sweep. The next sweep only reads issues created after it.
+   */
+  starredSweepCursors: z.record(z.string(), z.string()).optional(),
 });
 
 /**

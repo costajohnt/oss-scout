@@ -327,6 +327,11 @@ export interface SearchOptions {
    */
   full?: boolean;
   /**
+   * Also run the unlabeled incremental starred sweep (#378): every starred
+   * repo, issues created since that repo's last sweep, no label filter.
+   */
+  starredSweep?: boolean;
+  /**
    * Per-call personalization bias: candidates whose repo language matches
    * one of these (case-insensitive) get a soft sort boost above
    * equally-recommended non-matches (#1244). Does not filter results, does
