@@ -56,6 +56,9 @@ const SEED_ACTIVITY_PUSHED_DAYS = 7;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const INSIDER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const RACE_MARKER_RE = /bounty|algora|opire|\/claim|resolves via agent/i;
+/** Dependency and housekeeping bots: routine, not an agent race. */
+const ROUTINE_BOT_RE =
+  /^(dependabot|renovate|pre-commit-ci|github-actions|greenkeeper|snyk-bot|allcontributors|release-please)/i;
 
 type SeedUser = { login?: string; type?: string } | null | undefined;
 
@@ -122,7 +125,7 @@ export function evaluateSeedHealth(
   }
   const raced = outside.filter(
     (pr) =>
-      isBot(pr.user) ||
+      (isBot(pr.user) && !ROUTINE_BOT_RE.test(pr.user?.login ?? "")) ||
       RACE_MARKER_RE.test(
         [pr.title ?? "", ...(pr.labels ?? []).map((l) => l.name ?? "")].join(
           "\n",
@@ -151,7 +154,8 @@ export function evaluateSeedHealth(
 
 /**
  * Median days from opening to the first non-bot review or comment by someone
- * other than the author, over the most recent external PRs; a PR with no
+ * other than the author, or to the merge (a maintainer merging without a
+ * word still responded), over the most recent external PRs; a PR with no
  * response counts as Infinity.
  */
 async function medianFirstResponseDays(
@@ -190,6 +194,7 @@ async function medianFirstResponseDays(
             r.at && r.user && !isBot(r.user) && r.user.login !== pr.user?.login,
         )
         .map((r) => new Date(r.at!).getTime());
+      if (pr.merged_at) responses.push(new Date(pr.merged_at).getTime());
       return responses.length
         ? (Math.min(...responses) - new Date(pr.created_at!).getTime()) / DAY_MS
         : Infinity;
