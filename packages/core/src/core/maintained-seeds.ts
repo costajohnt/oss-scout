@@ -4,12 +4,11 @@
  * health before any issue is listed, so dead or freshly created repos drop
  * out here instead of costing a full vet. A second source is the repos the
  * user's own recently pushed repos depend on, read from GitHub's dependency
- * graph SBOM.
+ * graph SBOM. A third is recently active repos per configured language, from
+ * GitHub's repository search (the OSS Insight trends API is gone).
  *
- * shortcut: seeds come from merged-PR orgs and SBOM dependencies only;
- * trending/activity-feed seeds and the time-to-first-response / bounty-race
- * signals from #379 are not implemented yet, add them here as extra seed
- * sources.
+ * shortcut: the time-to-first-response / bounty-race signals from #379 are
+ * not implemented yet, add them here when a seed source needs them.
  */
 
 import type { Octokit } from "@octokit/rest";
@@ -20,6 +19,7 @@ import {
   type HttpCache,
 } from "./http-cache.js";
 import { debug, warn } from "./logger.js";
+import type { SearchBudgetTracker } from "./search-budget.js";
 
 const MODULE = "maintained-seeds";
 
@@ -36,6 +36,11 @@ export const SEED_MIN_EXTERNAL_MERGE_RATIO = 0.2;
 /** User repos whose SBOM is read per run, and dependency seeds kept. */
 export const SEED_MAX_DEP_SOURCE_REPOS = 5;
 export const SEED_MAX_DEP_SEEDS = 10;
+/** Activity seeds kept per language and overall; search results cached a day. */
+export const SEED_ACTIVITY_PER_LANGUAGE = 3;
+export const SEED_MAX_ACTIVITY_SEEDS = 10;
+export const SEED_ACTIVITY_TTL_MS = 24 * 60 * 60 * 1000;
+const SEED_ACTIVITY_PUSHED_DAYS = 7;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const INSIDER_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
@@ -424,6 +429,100 @@ export async function fetchDependencySeedRepos(
       seeds.push(r.full_name);
     } catch (error) {
       if (stopsSeedWalk(error, `dependency seed ${dep}`)) break;
+    }
+  }
+  return seeds;
+}
+
+interface ActivityRepo {
+  full_name: string;
+  created_at?: string | null;
+}
+
+/**
+ * Healthy public repos per language in `languages` (`any` is skipped), pushed
+ * in the last week with at least `minStars`, most recently updated first,
+ * minus `exclude` (lowercased full names). One Search API call per language,
+ * cached for {@link SEED_ACTIVITY_TTL_MS} and paced by `tracker`; when the
+ * search quota is spent the walk stops quietly. Auth errors propagate.
+ */
+export async function fetchActivitySeedRepos(
+  octokit: Octokit,
+  languages: string[],
+  exclude: Set<string>,
+  minStars: number,
+  tracker: SearchBudgetTracker,
+  cache: HttpCache = getHttpCache(),
+): Promise<string[]> {
+  const seeds: string[] = [];
+  const seen = new Set(exclude);
+  const langs = [...new Set(languages.map((l) => l.toLowerCase()))].filter(
+    (l) => l && l !== "any",
+  );
+
+  for (const lang of langs) {
+    if (seeds.length >= SEED_MAX_ACTIVITY_SEEDS) break;
+    const key = versionedCacheKey(`seed-activity:${lang}:${minStars}`);
+    const cached = cache.getEntryIfFresh(key, SEED_ACTIVITY_TTL_MS);
+    let repos: ActivityRepo[];
+    if (cached && Array.isArray(cached.body)) {
+      repos = cached.body as ActivityRepo[];
+    } else {
+      if (!tracker.canAfford(1)) {
+        debug(MODULE, `Search budget spent; skipping activity seeds`);
+        break;
+      }
+      const pushed = new Date(Date.now() - SEED_ACTIVITY_PUSHED_DAYS * DAY_MS)
+        .toISOString()
+        .slice(0, 10);
+      try {
+        await tracker.waitForBudget();
+        try {
+          const { data } = await octokit.search.repos({
+            q: `language:"${lang}" stars:>=${minStars} pushed:>=${pushed} archived:false fork:false is:public`,
+            sort: "updated",
+            order: "desc",
+            per_page: 20,
+          });
+          repos = data.items
+            .filter((r) => !r.archived && !r.fork && !r.private)
+            .map((r) => ({ full_name: r.full_name, created_at: r.created_at }));
+        } finally {
+          tracker.recordCall();
+        }
+      } catch (error) {
+        if (stopsSeedWalk(error, `activity search for ${lang}`)) break;
+        continue;
+      }
+      cache.set(key, "", repos);
+    }
+
+    let kept = 0;
+    for (const r of repos) {
+      if (kept >= SEED_ACTIVITY_PER_LANGUAGE) break;
+      if (seeds.length >= SEED_MAX_ACTIVITY_SEEDS) break;
+      const lower = r.full_name.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      try {
+        if (
+          !(await passesSeedHealthGate(
+            octokit,
+            r.full_name,
+            r.created_at,
+            cache,
+          ))
+        ) {
+          continue;
+        }
+      } catch (error) {
+        if (stopsSeedWalk(error, `activity seed ${r.full_name}`)) {
+          return seeds;
+        }
+        continue;
+      }
+      seeds.push(r.full_name);
+      kept++;
     }
   }
   return seeds;

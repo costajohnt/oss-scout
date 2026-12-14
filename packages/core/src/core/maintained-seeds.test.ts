@@ -1,8 +1,10 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import type { Octokit } from "@octokit/rest";
 import type { HttpCache } from "./http-cache.js";
+import type { SearchBudgetTracker } from "./search-budget.js";
 import {
   evaluateSeedHealth,
+  fetchActivitySeedRepos,
   fetchDependencySeedRepos,
   fetchOrgSeedRepos,
   githubRepoFromNpmRepository,
@@ -398,6 +400,142 @@ describe("fetchDependencySeedRepos", () => {
         fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache()),
       ).resolves.toEqual([]);
     });
+  });
+});
+
+describe("fetchActivitySeedRepos", () => {
+  const item = (full_name: string, extra: Record<string, unknown> = {}) => ({
+    full_name,
+    archived: false,
+    fork: false,
+    private: false,
+    created_at: "2020-01-01T00:00:00Z",
+    ...extra,
+  });
+  const tracker = (affordable = true) =>
+    ({
+      canAfford: vi.fn(() => affordable),
+      waitForBudget: vi.fn(async () => {}),
+      recordCall: vi.fn(),
+    }) as unknown as SearchBudgetTracker & {
+      recordCall: ReturnType<typeof vi.fn>;
+    };
+
+  function mockOctokit(byLang: Record<string, unknown>) {
+    const search = vi.fn(async ({ q }: { q: string }) => {
+      const lang = q.match(/language:"([^"]+)"/)![1]!;
+      const r = byLang[lang];
+      if (r instanceof Error) throw r;
+      return { data: { items: r ?? [] } };
+    });
+    const list = vi.fn(async ({ repo }: { repo: string }) => ({
+      data: repo === "dead" ? [] : [recentPR()],
+    }));
+    const octokit = {
+      search: { repos: search },
+      pulls: { list },
+    } as unknown as Octokit;
+    return { octokit, search };
+  }
+
+  it("keeps healthy active repos per language, capped and deduped", async () => {
+    const { octokit, search } = mockOctokit({
+      typescript: [
+        item("ts/known"),
+        item("ts/dead"),
+        item("ts/a"),
+        item("ts/b"),
+        item("ts/c"),
+        item("ts/d"),
+      ],
+      go: [item("TS/A"), item("go/x"), item("go/fork", { fork: true })],
+    });
+    const t = tracker();
+
+    const seeds = await fetchActivitySeedRepos(
+      octokit,
+      ["TypeScript", "any", "Go"],
+      new Set(["ts/known"]),
+      50,
+      t,
+      memoryCache(),
+    );
+
+    expect(seeds).toEqual(["ts/a", "ts/b", "ts/c", "go/x"]);
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(t.recordCall).toHaveBeenCalledTimes(2);
+    const q = search.mock.calls[0]![0] as { q: string; sort: string };
+    expect(q.q).toMatch(/stars:>=50 pushed:>=\d{4}-\d{2}-\d{2}/);
+    expect(q.q).toMatch(/archived:false fork:false/);
+    expect(q.sort).toBe("updated");
+  });
+
+  it("caches the per-language search", async () => {
+    const { octokit, search } = mockOctokit({ rust: [item("rs/a")] });
+    const cache = memoryCache();
+
+    await fetchActivitySeedRepos(
+      octokit,
+      ["rust"],
+      new Set(),
+      0,
+      tracker(),
+      cache,
+    );
+    const again = await fetchActivitySeedRepos(
+      octokit,
+      ["rust"],
+      new Set(),
+      0,
+      tracker(),
+      cache,
+    );
+
+    expect(again).toEqual(["rs/a"]);
+    expect(search).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips quietly when the budget is spent or the search is rate limited, and propagates auth errors", async () => {
+    const { octokit, search } = mockOctokit({ rust: [item("rs/a")] });
+    await expect(
+      fetchActivitySeedRepos(
+        octokit,
+        ["rust"],
+        new Set(),
+        0,
+        tracker(false),
+        memoryCache(),
+      ),
+    ).resolves.toEqual([]);
+    expect(search).not.toHaveBeenCalled();
+
+    const limited = mockOctokit({
+      rust: httpError("API rate limit exceeded", 429),
+      go: [item("go/x")],
+    });
+    await expect(
+      fetchActivitySeedRepos(
+        limited.octokit,
+        ["rust", "go"],
+        new Set(),
+        0,
+        tracker(),
+        memoryCache(),
+      ),
+    ).resolves.toEqual([]);
+    expect(limited.search).toHaveBeenCalledTimes(1);
+
+    const auth = mockOctokit({ rust: httpError("Bad credentials", 401) });
+    await expect(
+      fetchActivitySeedRepos(
+        auth.octokit,
+        ["rust"],
+        new Set(),
+        0,
+        tracker(),
+        memoryCache(),
+      ),
+    ).rejects.toThrow("Bad credentials");
   });
 });
 

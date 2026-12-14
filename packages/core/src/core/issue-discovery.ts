@@ -60,6 +60,7 @@ import {
 import { fetchWarmRepoCandidates } from "./warm-repos.js";
 import { sweepStarredRepos } from "./starred-sweep.js";
 import {
+  fetchActivitySeedRepos,
   fetchDependencySeedRepos,
   fetchOrgSeedRepos,
 } from "./maintained-seeds.js";
@@ -1146,6 +1147,14 @@ export class IssueDiscovery {
           seedExclude,
           minStars,
         );
+        for (const r of depSeeds) seedExclude.add(r.toLowerCase());
+        const activitySeeds = await fetchActivitySeedRepos(
+          this.octokit,
+          languages,
+          seedExclude,
+          minStars,
+          tracker,
+        );
         recordPhaseResult(
           "3",
           await runPhase3(
@@ -1162,7 +1171,7 @@ export class IssueDiscovery {
             filterIssues,
             tracker,
             repoRotation.maintained ?? 0,
-            [...orgSeeds, ...depSeeds],
+            [...orgSeeds, ...depSeeds, ...activitySeeds],
           ),
         );
         strategiesUsed.push("maintained");
