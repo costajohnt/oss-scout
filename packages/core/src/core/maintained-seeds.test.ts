@@ -366,7 +366,10 @@ describe("fetchDependencySeedRepos", () => {
           r as { data?: Record<string, unknown> } | null | undefined
         )?.data;
         return {
-          data: { status: "completed", ...(sbomBody ?? { sbom: { packages: [] } }) },
+          data: {
+            status: "completed",
+            ...(sbomBody ?? { sbom: { packages: [] } }),
+          },
         };
       },
     );
@@ -396,8 +399,7 @@ describe("fetchDependencySeedRepos", () => {
           return { data: { id: "sbom-99" } };
         }
         if (
-          route ===
-          "GET /repos/{owner}/{repo}/dependency-graph/sboms/{sbom_id}"
+          route === "GET /repos/{owner}/{repo}/dependency-graph/sboms/{sbom_id}"
         ) {
           expect(params.sbom_id).toBe("sbom-99");
           return { data: { status: "completed", sbom: { packages } } };
