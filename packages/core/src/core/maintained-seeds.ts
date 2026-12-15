@@ -339,6 +339,11 @@ export function githubRepoFromSbomPackage(pkg: SbomPackage): string | null {
   return null;
 }
 
+/** Maximum GET-poll attempts when waiting for an async SBOM report to complete. */
+export const SBOM_POLL_MAX_ATTEMPTS = 6;
+/** Milliseconds between async SBOM poll retries (not incurred on the first attempt). */
+export const SBOM_POLL_INTERVAL_MS = 5_000;
+
 /** npm registry lookups per run that miss the cache. */
 export const SEED_MAX_NPM_LOOKUPS = 60;
 /** Prefix marking an unresolved npm package in the cached SBOM dependency list. */
@@ -439,6 +444,9 @@ function stopsSeedWalk(error: unknown, what: string): boolean {
 /**
  * GitHub repos one repo's SBOM depends on, plus `npm:<name>` entries for npm
  * packages still to resolve, cached for {@link SEED_HEALTH_TTL_MS}.
+ *
+ * Uses the async SBOM report endpoints: POST to request generation, then
+ * poll GET /{sbom_id} until status is "completed".
  */
 async function sbomDependencyRepos(
   octokit: Octokit,
@@ -452,13 +460,38 @@ async function sbomDependencyRepos(
   const [owner, repo] = fullName.split("/");
   let deps: string[] = [];
   try {
-    const { data } = await octokit.request(
-      "GET /repos/{owner}/{repo}/dependency-graph/sbom",
+    // Step 1: Request async SBOM generation.
+    const { data: job } = await octokit.request(
+      "POST /repos/{owner}/{repo}/dependency-graph/sboms",
       { owner: owner!, repo: repo! },
     );
-    const packages =
-      (data as unknown as { sbom?: { packages?: SbomPackage[] } }).sbom
-        ?.packages ?? [];
+    const sbomId = (job as { id: string }).id;
+
+    // Step 2: Poll until the report is ready.
+    let packages: SbomPackage[] = [];
+    for (let attempt = 0; attempt < SBOM_POLL_MAX_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        await new Promise<void>((r) => setTimeout(r, SBOM_POLL_INTERVAL_MS));
+      }
+      const { data: result } = await octokit.request(
+        "GET /repos/{owner}/{repo}/dependency-graph/sboms/{sbom_id}",
+        { owner: owner!, repo: repo!, sbom_id: sbomId },
+      );
+      const typed = result as {
+        status?: string;
+        sbom?: { packages?: SbomPackage[] };
+      };
+      if (typed.status === "completed") {
+        packages = typed.sbom?.packages ?? [];
+        break;
+      }
+      if (typed.status === "failed") {
+        debug(MODULE, `Async SBOM generation failed for ${fullName}`);
+        break;
+      }
+      // Still pending/processing — loop and wait.
+    }
+
     const refs = packages.map((pkg) => {
       const repo = githubRepoFromSbomPackage(pkg);
       if (repo) return repo;

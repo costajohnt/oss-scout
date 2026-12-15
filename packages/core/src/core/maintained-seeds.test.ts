@@ -348,14 +348,26 @@ describe("fetchDependencySeedRepos", () => {
         { full_name: "me/gone", archived: false },
       ],
     }));
+    // Route-aware mock: handles the async SBOM endpoints.
+    // POST initiates generation; GET/{sbom_id} polls for completion.
     const request = vi.fn(
       async (
-        _route: string,
-        { owner, repo }: { owner: string; repo: string },
+        route: string,
+        params: { owner: string; repo: string; sbom_id?: string },
       ) => {
+        const { owner, repo } = params;
         const r = sboms[`${owner}/${repo}`];
         if (r instanceof Error) throw r;
-        return r;
+        if (route === "POST /repos/{owner}/{repo}/dependency-graph/sboms") {
+          return { data: { id: `sbom-${owner}-${repo}` } };
+        }
+        // GET poll: unwrap the packages from the old-format sbom response.
+        const sbomBody = (
+          r as { data?: Record<string, unknown> } | null | undefined
+        )?.data;
+        return {
+          data: { status: "completed", ...(sbomBody ?? { sbom: { packages: [] } }) },
+        };
       },
     );
     const get = vi.fn(
@@ -375,6 +387,53 @@ describe("fetchDependencySeedRepos", () => {
     } as unknown as Octokit;
     return { octokit, request, get };
   }
+
+  it("regression #401: requests SBOM asynchronously with POST then polls GET/{sbom_id}, not the deprecated synchronous GET", async () => {
+    const packages = [{ downloadLocation: "https://github.com/dep/lib" }];
+    const request = vi.fn(
+      async (route: string, params: Record<string, string>) => {
+        if (route === "POST /repos/{owner}/{repo}/dependency-graph/sboms") {
+          return { data: { id: "sbom-99" } };
+        }
+        if (
+          route ===
+          "GET /repos/{owner}/{repo}/dependency-graph/sboms/{sbom_id}"
+        ) {
+          expect(params.sbom_id).toBe("sbom-99");
+          return { data: { status: "completed", sbom: { packages } } };
+        }
+        // Any other route (including old sync endpoint) is unexpected.
+        throw Object.assign(new Error(`unexpected route: ${route}`), {
+          status: 404,
+        });
+      },
+    );
+    const octokit = {
+      request,
+      repos: {
+        listForAuthenticatedUser: vi.fn().mockResolvedValue({
+          data: [{ full_name: "me/proj", archived: false }],
+        }),
+        get: vi.fn(async ({ owner, repo }: { owner: string; repo: string }) =>
+          repoData(`${owner}/${repo}`),
+        ),
+      },
+      pulls: { list: vi.fn().mockResolvedValue({ data: [recentPR()] }) },
+    } as unknown as Octokit;
+
+    await fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache());
+
+    const routes = request.mock.calls.map(([r]) => r as string);
+    expect(routes).toContain(
+      "POST /repos/{owner}/{repo}/dependency-graph/sboms",
+    );
+    expect(routes).toContain(
+      "GET /repos/{owner}/{repo}/dependency-graph/sboms/{sbom_id}",
+    );
+    expect(routes).not.toContain(
+      "GET /repos/{owner}/{repo}/dependency-graph/sbom",
+    );
+  });
 
   it("keeps healthy dependency repos, deduped against exclusions and own repos", async () => {
     const { octokit, get } = mockOctokit({
@@ -414,7 +473,8 @@ describe("fetchDependencySeedRepos", () => {
     await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
     await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
 
-    expect(request).toHaveBeenCalledTimes(3);
+    // me/app: POST + GET poll = 2; me/cli (403): POST throws = 1; me/gone (404): POST throws = 1.
+    expect(request).toHaveBeenCalledTimes(4);
   });
 
   it("returns nothing on a rate limit and propagates auth errors", async () => {
