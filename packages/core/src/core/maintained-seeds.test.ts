@@ -97,11 +97,22 @@ describe("evaluateSeedHealth", () => {
       pr(),
       pr({ labels: [{ name: "💎 Bounty" }] }),
       pr({ title: "/claim #12 fix parser", merged_at: null }),
-      pr({ user: { login: "renovate[bot]", type: "Bot" } }),
+      pr({ user: { login: "copilot-swe-agent[bot]", type: "Bot" } }),
     ];
     const verdict = evaluateSeedHealth(old, prs, NOW);
     expect(verdict.passes).toBe(false);
     expect(verdict.reason).toMatch(/bot\/bounty race: 60%/);
+  });
+
+  it("does not count dependency bots as a race", () => {
+    const prs = [
+      pr(),
+      pr(),
+      pr({ user: { login: "dependabot[bot]", type: "Bot" } }),
+      pr({ user: { login: "renovate[bot]", type: "Bot" } }),
+      pr({ user: { login: "pre-commit-ci[bot]", type: "Bot" } }),
+    ];
+    expect(evaluateSeedHealth(old, prs, NOW).passes).toBe(true);
   });
 
   it("passes a repo with a bounty share under 40%", () => {
@@ -119,7 +130,8 @@ describe("passesSeedHealthGate first response", () => {
         number: i + 1,
         created_at: ago(30),
         merged_at: ago(2),
-        closed_at: ago(2),
+        // Distinct close times so the most-recent-first sample is stable.
+        closed_at: ago(2 + i),
         user: author,
       }),
     );
@@ -165,6 +177,12 @@ describe("passesSeedHealthGate first response", () => {
   it("drops a repo whose median first response exceeds 14 days", async () => {
     const { octokit } = mockOctokit(prs(3), [reply("maintainer", 20)]);
     expect(await gate(octokit)).toBe(false);
+  });
+
+  it("counts a silent merge as the first response", async () => {
+    const fast = prs(3).map((p) => ({ ...p, merged_at: ago(27) }));
+    const { octokit } = mockOctokit(fast, []);
+    expect(await gate(octokit)).toBe(true);
   });
 
   it("counts PRs with no response as exceeding the limit", async () => {
