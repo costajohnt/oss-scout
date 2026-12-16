@@ -24,6 +24,7 @@ import {
 } from "./http-cache.js";
 import { debug, warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
+import { sleep } from "./utils.js";
 
 const MODULE = "maintained-seeds";
 
@@ -436,14 +437,48 @@ function stopsSeedWalk(error: unknown, what: string): boolean {
   return false;
 }
 
+/** Polls of a generated SBOM report before giving up for this run, and the wait between them. */
+export const SBOM_REPORT_ATTEMPTS = 4;
+const SBOM_REPORT_RETRY_MS = 2000;
+
+/**
+ * The bare SPDX document from a generated SBOM report, or null when the report
+ * is still not ready (202 or 404) after {@link SBOM_REPORT_ATTEMPTS} polls.
+ */
+async function fetchSbomReport(
+  octokit: Octokit,
+  sbomUrl: string,
+  wait: (ms: number) => Promise<void>,
+): Promise<{ packages?: SbomPackage[] } | null> {
+  for (let attempt = 0; attempt < SBOM_REPORT_ATTEMPTS; attempt++) {
+    if (attempt > 0) await wait(SBOM_REPORT_RETRY_MS);
+    try {
+      const res = await octokit.request(`GET ${sbomUrl}`);
+      if (res.status !== 202) {
+        // fetch-report serves the document as text/plain, so Octokit returns a string.
+        const data: unknown =
+          typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+        return data as { packages?: SbomPackage[] };
+      }
+    } catch (error) {
+      if (getHttpStatusCode(error) !== 404 || isRateLimitError(error)) {
+        throw error;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * GitHub repos one repo's SBOM depends on, plus `npm:<name>` entries for npm
- * packages still to resolve, cached for {@link SEED_HEALTH_TTL_MS}.
+ * packages still to resolve, cached for {@link SEED_HEALTH_TTL_MS}. A report
+ * that never becomes ready yields nothing and is not cached.
  */
 async function sbomDependencyRepos(
   octokit: Octokit,
   fullName: string,
   cache: HttpCache = getHttpCache(),
+  wait: (ms: number) => Promise<void> = sleep,
 ): Promise<string[]> {
   const key = versionedCacheKey(`seed-sbom:${fullName.toLowerCase()}`);
   const cached = cache.getEntryIfFresh(key, SEED_HEALTH_TTL_MS);
@@ -453,12 +488,16 @@ async function sbomDependencyRepos(
   let deps: string[] = [];
   try {
     const { data } = await octokit.request(
-      "GET /repos/{owner}/{repo}/dependency-graph/sbom",
+      "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report",
       { owner: owner!, repo: repo! },
     );
-    const packages =
-      (data as unknown as { sbom?: { packages?: SbomPackage[] } }).sbom
-        ?.packages ?? [];
+    const sbomUrl = (data as { sbom_url?: string }).sbom_url;
+    const doc = sbomUrl ? await fetchSbomReport(octokit, sbomUrl, wait) : null;
+    if (!doc) {
+      debug(MODULE, `SBOM report for ${fullName} not ready; skipping`);
+      return [];
+    }
+    const packages = doc.packages ?? [];
     const refs = packages.map((pkg) => {
       const repo = githubRepoFromSbomPackage(pkg);
       if (repo) return repo;
@@ -482,13 +521,15 @@ async function sbomDependencyRepos(
  * Healthy repos that the user's own recently pushed repos depend on, per
  * GitHub's dependency-graph SBOM, minus `exclude` (lowercased full names) and
  * the user's own repos. Auth errors propagate; a rate limit stops the walk
- * and returns what was found; a missing or disabled SBOM is skipped.
+ * and returns what was found; a missing or disabled SBOM is skipped. `wait`
+ * paces SBOM report polls (injected so tests do not sleep).
  */
 export async function fetchDependencySeedRepos(
   octokit: Octokit,
   exclude: Set<string>,
   minStars: number,
   cache?: HttpCache,
+  wait: (ms: number) => Promise<void> = sleep,
 ): Promise<string[]> {
   let sources: string[];
   try {
@@ -509,7 +550,12 @@ export async function fetchDependencySeedRepos(
   const npmBudget = { left: SEED_MAX_NPM_LOOKUPS };
   for (const source of sources) {
     try {
-      for (const ref of await sbomDependencyRepos(octokit, source, cache)) {
+      for (const ref of await sbomDependencyRepos(
+        octokit,
+        source,
+        cache,
+        wait,
+      )) {
         if (candidates.size >= SEED_MAX_DEP_SEEDS * 3) break;
         const dep = ref.startsWith(NPM_DEP_PREFIX)
           ? await npmPackageRepo(

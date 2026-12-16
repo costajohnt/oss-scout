@@ -11,6 +11,7 @@ import {
   githubRepoFromSbomPackage,
   npmNameFromSbomPackage,
   passesSeedHealthGate,
+  SBOM_REPORT_ATTEMPTS,
   type SeedPR,
 } from "./maintained-seeds.js";
 
@@ -318,13 +319,12 @@ describe("githubRepoFromSbomPackage", () => {
 });
 
 describe("fetchDependencySeedRepos", () => {
+  // Bare SPDX document, as fetch-report returns it (not wrapped in `sbom`).
   const sbom = (...urls: string[]) => ({
-    data: {
-      sbom: {
-        packages: urls.map((downloadLocation) => ({ downloadLocation })),
-      },
-    },
+    packages: urls.map((downloadLocation) => ({ downloadLocation })),
   });
+  const notReady = { status: 202 };
+  const noWait = async () => {};
   const repoData = (
     full_name: string,
     extra: Record<string, unknown> = {},
@@ -340,6 +340,11 @@ describe("fetchDependencySeedRepos", () => {
     },
   });
 
+  /**
+   * `sboms` maps a repo to an Error thrown by generate-report, a bare SPDX
+   * document, or an array of fetch-report answers consumed in order
+   * (`notReady`, an Error, or the document; the last one repeats).
+   */
   function mockOctokit(sboms: Record<string, unknown>) {
     const listForAuthenticatedUser = vi.fn(async () => ({
       data: [
@@ -348,14 +353,32 @@ describe("fetchDependencySeedRepos", () => {
         { full_name: "me/gone", archived: false },
       ],
     }));
+    const polls: Record<string, number> = {};
     const request = vi.fn(
-      async (
-        _route: string,
-        { owner, repo }: { owner: string; repo: string },
-      ) => {
-        const r = sboms[`${owner}/${repo}`];
-        if (r instanceof Error) throw r;
-        return r;
+      async (route: string, params?: { owner: string; repo: string }) => {
+        if (route.endsWith("/dependency-graph/sbom/generate-report")) {
+          const name = `${params!.owner}/${params!.repo}`;
+          const r = sboms[name];
+          if (r instanceof Error) throw r;
+          return {
+            status: 201,
+            data: {
+              sbom_url: `https://api.github.com/repos/${name}/dependency-graph/sbom/fetch-report/abc`,
+            },
+          };
+        }
+        const name = route.match(
+          /repos\/([^/]+\/[^/]+)\/dependency-graph/,
+        )![1]!;
+        const r = sboms[name];
+        const answers = Array.isArray(r) ? r : [r];
+        const i = Math.min(polls[name] ?? 0, answers.length - 1);
+        polls[name] = (polls[name] ?? 0) + 1;
+        const a = answers[i];
+        if (a instanceof Error) throw a;
+        if (a === notReady) return { status: 202, data: {} };
+        // The real endpoint answers text/plain, which Octokit leaves unparsed.
+        return { status: 200, data: JSON.stringify(a) };
       },
     );
     const get = vi.fn(
@@ -414,7 +437,70 @@ describe("fetchDependencySeedRepos", () => {
     await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
     await fetchDependencySeedRepos(octokit, new Set(), 0, cache);
 
-    expect(request).toHaveBeenCalledTimes(3);
+    // generate-report + fetch-report for me/app, generate-report for the others.
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(request.mock.calls.map(([route]) => route)).not.toContain(
+      "GET /repos/{owner}/{repo}/dependency-graph/sbom",
+    );
+  });
+
+  it("reads the bare SPDX document from the generated report URL", async () => {
+    const { octokit, request } = mockOctokit({
+      "me/app": sbom("https://github.com/dep/good"),
+      "me/cli": httpError("Not Found", 404),
+      "me/gone": httpError("Not Found", 404),
+    });
+
+    await expect(
+      fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache(), noWait),
+    ).resolves.toEqual(["dep/good"]);
+    expect(request).toHaveBeenCalledWith(
+      "GET https://api.github.com/repos/me/app/dependency-graph/sbom/fetch-report/abc",
+    );
+  });
+
+  it("retries a report that is not ready yet, then reads it", async () => {
+    const wait = vi.fn(async () => {});
+    const { octokit } = mockOctokit({
+      "me/app": [
+        notReady,
+        httpError("Not Found", 404),
+        sbom("https://github.com/dep/good"),
+      ],
+      "me/cli": httpError("Not Found", 404),
+      "me/gone": httpError("Not Found", 404),
+    });
+
+    await expect(
+      fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache(), wait),
+    ).resolves.toEqual(["dep/good"]);
+    expect(wait).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips a report that never becomes ready and caches nothing", async () => {
+    const wait = vi.fn(async () => {});
+    const sboms: Record<string, unknown> = {
+      "me/app": [notReady],
+      "me/cli": httpError("Not Found", 404),
+      "me/gone": httpError("Not Found", 404),
+    };
+    const { octokit, request } = mockOctokit(sboms);
+    const cache = memoryCache();
+
+    await expect(
+      fetchDependencySeedRepos(octokit, new Set(), 0, cache, wait),
+    ).resolves.toEqual([]);
+    expect(wait).toHaveBeenCalledTimes(SBOM_REPORT_ATTEMPTS - 1);
+
+    // Nothing cached: the next run asks again and picks up the ready report.
+    sboms["me/app"] = sbom("https://github.com/dep/good");
+    request.mockClear();
+    await expect(
+      fetchDependencySeedRepos(octokit, new Set(), 0, cache, wait),
+    ).resolves.toEqual(["dep/good"]);
+    expect(request.mock.calls.map(([route]) => route)).toContain(
+      "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report",
+    );
   });
 
   it("returns nothing on a rate limit and propagates auth errors", async () => {
@@ -440,14 +526,10 @@ describe("fetchDependencySeedRepos", () => {
     });
 
     const purlSbom = (...purls: string[]) => ({
-      data: {
-        sbom: {
-          packages: purls.map((referenceLocator) => ({
-            downloadLocation: "NOASSERTION",
-            externalRefs: [{ referenceType: "purl", referenceLocator }],
-          })),
-        },
-      },
+      packages: purls.map((referenceLocator) => ({
+        downloadLocation: "NOASSERTION",
+        externalRefs: [{ referenceType: "purl", referenceLocator }],
+      })),
     });
     const registry: Record<string, unknown> = {
       "https://registry.npmjs.org/@scope%2fpkg/latest": {
