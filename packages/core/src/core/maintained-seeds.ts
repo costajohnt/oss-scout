@@ -454,7 +454,12 @@ async function fetchSbomReport(
     if (attempt > 0) await wait(SBOM_REPORT_RETRY_MS);
     try {
       const res = await octokit.request(`GET ${sbomUrl}`);
-      if (res.status !== 202) return res.data as { packages?: SbomPackage[] };
+      if (res.status !== 202) {
+        // fetch-report serves the document as text/plain, so Octokit returns a string.
+        const data: unknown =
+          typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+        return data as { packages?: SbomPackage[] };
+      }
     } catch (error) {
       if (getHttpStatusCode(error) !== 404 || isRateLimitError(error)) {
         throw error;
