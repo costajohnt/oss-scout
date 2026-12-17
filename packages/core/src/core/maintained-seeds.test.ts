@@ -377,7 +377,8 @@ describe("fetchDependencySeedRepos", () => {
         const a = answers[i];
         if (a instanceof Error) throw a;
         if (a === notReady) return { status: 202, data: {} };
-        return { status: 200, data: a };
+        // The real endpoint answers text/plain, which Octokit leaves unparsed.
+        return { status: 200, data: JSON.stringify(a) };
       },
     );
     const get = vi.fn(
