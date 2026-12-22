@@ -950,6 +950,9 @@ describe("commentClaimsIssue: false and missed claims (#425, #426)", () => {
     "Please don't assign me.",
     "Assign me button does nothing.",
     "/unassign",
+    "Please check that no other contributor is working on this issue.",
+    "I can work on two monitors at once.",
+    "I can take a look.",
   ])("does not claim: %s", (comment) => {
     expect(commentClaimsIssue(comment)).toBe(false);
   });
@@ -975,6 +978,13 @@ describe("commentClaimsIssue: false and missed claims (#425, #426)", () => {
     "@bob is already working on this",
     "Bob's working on it",
     "This issue is already assigned to me",
+    "I'd like to pick this up",
+    "Claiming this",
+    "I'm claiming this issue.",
+    "may I please work on this",
+    "can I take up this issue",
+    "Can I pick this issue up?",
+    "I can pick this up,",
   ])("claims: %s", (comment) => {
     expect(commentClaimsIssue(comment)).toBe(true);
   });
@@ -1126,6 +1136,19 @@ describe("checkNotClaimed", () => {
     expect((await check("alice", "octocat")).passed).toBe(false);
     expect((await check("OctoCat")).passed).toBe(false);
   });
+
+  it.each([{ login: "welcome", type: "Bot" }, { login: "welcome[bot]" }])(
+    "ignores comments by the bot %j (#425)",
+    async (user) => {
+      const octokit = makeCommentsOctokit(
+        vi.fn().mockResolvedValue({
+          data: [{ body: "Bob is working on this issue.", user }],
+        }),
+      );
+      const result = await checkNotClaimed(octokit, "owner", "repo", 1, 1);
+      expect(result.passed).toBe(true);
+    },
+  );
 
   it("returns passed:true when comments are normal discussion", async () => {
     const octokit = makeCommentsOctokit(

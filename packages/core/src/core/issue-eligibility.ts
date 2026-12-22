@@ -148,10 +148,13 @@ const THIS_ISSUE = String.raw`(?:it\b(?! (?:into|up with|would|will|is|was)\b)|(
  */
 const ISSUE_OBJECT = String.raw`(?:${THIS_ISSUE}|the\b|#\d+|issue\b)`;
 
+const TAKE_ON = "(?:take(?: on| up)?|work on|tackle|pick up)";
+const PICK_THIS_UP = String.raw`pick (?:this|it|that)(?: (?:issue|one|bug|task|ticket))? up\b`;
+
 /** "I'll / I'd like to ... <take|fix|work on> <object>". */
 function intentPattern(intent: string, object: string): RegExp {
   return new RegExp(
-    String.raw`\bi ?(?:${intent}) (?:(?:also|gladly|definitely|now|just) )?(?:\w+ and )?(?:take(?: on)?|work on|fix|tackle|pick up|implement|handle) ${object}`,
+    String.raw`\bi ?(?:${intent}) (?:(?:also|gladly|definitely|now|just) )?(?:\w+ and )?(?:(?:${TAKE_ON}|fix|implement|handle) ${object}|${PICK_THIS_UP})`,
   );
 }
 
@@ -170,7 +173,7 @@ const ASSIGN_ME = String.raw`assign (?:(?:this|it|that|the|#\d+)(?: (?:issue|one
 function requestPatterns(object: string): RegExp[] {
   return [
     new RegExp(
-      String.raw`\b(?:can|may|could) i (?:please )?(?:work on|take) ${object}`,
+      String.raw`\b(?:can|may|could) i (?:please )?(?:${TAKE_ON} ${object}|${PICK_THIS_UP})`,
     ),
     new RegExp(
       String.raw`\b(?:please|pls|plz|kindly|feel free to|(?:can|could|would|will) (?:you|someone|anyone|we)(?: please| kindly)?) ${ASSIGN_ME}`,
@@ -195,6 +198,10 @@ const COMMENT_CLAIM_PATTERNS: readonly RegExp[] = [
     `${FIRM_INTENT}|(?:'m|am) (?:going|planning) to|want to|wanna|plan to`,
     ISSUE_OBJECT,
   ),
+  new RegExp(
+    String.raw`\bi can (?:${TAKE_ON} ${ISSUE_OBJECT}|${PICK_THIS_UP})`,
+  ),
+  new RegExp(String.raw`(?:^\W*|\bi ?(?:'m|am) )claiming ${THIS_ISSUE}`),
   /\b(?:this|it|issue|#\d+) (?:(?:is|was|has been|should be|got) )?(?:(?:already|now|currently) )?assigned to me\b/,
 ];
 
@@ -249,7 +256,7 @@ const THIRD_PERSON_WORKING = new RegExp(
 );
 /** Indefinite, negated or hypothetical lead-ins, and "it is working on ...". */
 const THIRD_PERSON_VETO =
-  /\b(?:anyone|anybody|someone|somebody|who|whoever|nobody|no[- ]?one|not|if|whether|before|stopped|no longer)\b|n't\b|\b(?:it|this|that|which|what|everything|nothing)$/;
+  /\b(?:anyone|anybody|someone|somebody|who|whoever|nobody|no[- ]?one|no other|not|if|whether|before|stopped|no longer)\b|n't\b|\b(?:it|this|that|which|what|everything|nothing)$/;
 
 /** Text up to and including the first character of the match. */
 function leadIn(clause: string, match: RegExpExecArray): string {
@@ -579,7 +586,8 @@ export async function checkUserMergedPRsInRepo(
 /**
  * Check whether an issue has been claimed by another contributor
  * by scanning recent comments for claim phrases. Comments by `username` are
- * skipped: the user's own claim is not competition.
+ * skipped (the user's own claim is not competition), and so are bots, whose
+ * boilerplate talks about claiming.
  */
 export async function checkNotClaimed(
   octokit: Octokit,
@@ -603,7 +611,7 @@ export async function checkNotClaimed(
 
     const recentComments: Array<{
       body?: string | null;
-      user?: { login?: string } | null;
+      user?: { login?: string; type?: string } | null;
     }> = [];
     for (const page of pagesToFetch) {
       const response = await octokit.issues.listComments({
@@ -634,7 +642,9 @@ export async function checkNotClaimed(
 
     const me = username.toLowerCase();
     for (const comment of recentComments) {
-      if (me !== "" && comment.user?.login?.toLowerCase() === me) continue;
+      const login = comment.user?.login?.toLowerCase() ?? "";
+      if (login !== "" && login === me) continue;
+      if (comment.user?.type === "Bot" || login.endsWith("[bot]")) continue;
       if (commentClaimsIssue(comment.body || "")) {
         return { passed: false };
       }
