@@ -52,6 +52,7 @@ import {
   buildEffectiveLabels,
   interleaveArrays,
   KNOWN_REPO_PER_REPO_CAP,
+  languageQualifier,
   searchMaintainedRepos,
   filterVetAndScore,
   fetchIssuesFromKnownRepos,
@@ -990,7 +991,7 @@ export class IssueDiscovery {
     const isAnyLanguage = languages.some((l) => l.toLowerCase() === "any");
     const langQuery = isAnyLanguage
       ? ""
-      : languages.map((l) => `language:${l}`).join(" ");
+      : languages.map(languageQualifier).join(" ");
 
     // Build reusable filter (repo-name sets lowercased; see buildIssueFilter)
     const aiBlocklisted = new Set(

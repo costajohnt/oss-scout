@@ -1226,20 +1226,24 @@ describe("buildLanguageVariants", () => {
 
   it("returns a single language qualifier for one language", () => {
     expect(buildLanguageVariants(["typescript"], false, true)).toEqual([
-      "language:typescript",
+      'language:"typescript"',
     ]);
   });
 
   it("combines multi-language into one ANDed clause when no labels are present", () => {
     expect(
       buildLanguageVariants(["typescript", "python"], false, false),
-    ).toEqual(["language:typescript language:python"]);
+    ).toEqual(['language:"typescript" language:"python"']);
   });
 
   it("fans out per-language when 2+ languages combine with labels", () => {
     expect(
       buildLanguageVariants(["typescript", "python", "rust"], false, true),
-    ).toEqual(["language:typescript", "language:python", "language:rust"]);
+    ).toEqual([
+      'language:"typescript"',
+      'language:"python"',
+      'language:"rust"',
+    ]);
   });
 });
 
@@ -1269,7 +1273,7 @@ describe("searchAcrossLanguagesAndLabels", () => {
     const call = (
       octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
     ).mock.calls[0][0];
-    expect(call.q).toContain("language:typescript");
+    expect(call.q).toContain('language:"typescript"');
   });
 
   it("fans out one call per language when 2+ languages combine with labels", async () => {
@@ -1293,10 +1297,10 @@ describe("searchAcrossLanguagesAndLabels", () => {
       octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
     ).mock.calls;
     const queries = calls.map((c) => c[0].q);
-    expect(queries[0]).toContain("language:typescript");
-    expect(queries[0]).not.toContain("language:python");
-    expect(queries[1]).toContain("language:python");
-    expect(queries[2]).toContain("language:rust");
+    expect(queries[0]).toContain('language:"typescript"');
+    expect(queries[0]).not.toContain('language:"python"');
+    expect(queries[1]).toContain('language:"python"');
+    expect(queries[2]).toContain('language:"rust"');
   });
 
   it("issues a single combined-language call when 2+ languages have no labels", async () => {
@@ -1316,8 +1320,8 @@ describe("searchAcrossLanguagesAndLabels", () => {
     const call = (
       octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
     ).mock.calls[0][0];
-    expect(call.q).toContain("language:typescript");
-    expect(call.q).toContain("language:python");
+    expect(call.q).toContain('language:"typescript"');
+    expect(call.q).toContain('language:"python"');
   });
 
   it("deduplicates issues that appear in multiple language results", async () => {
@@ -1399,6 +1403,36 @@ describe("searchAcrossLanguagesAndLabels", () => {
     expect(q).not.toContain(" OR ");
   });
 
+  it("lets the languages take turns in the result (#418)", async () => {
+    mockGraphqlSearchIssues.mockImplementation(
+      async (_o: unknown, q: string) => {
+        const lang = q.match(/language:"([^"]+)"/)![1]!;
+        return {
+          total_count: 3,
+          items: [1, 2, 3].map((n) =>
+            makeItem(`https://github.com/${lang}/r/issues/${n}`, `${lang}/r`),
+          ),
+        };
+      },
+    );
+    const items = await searchAcrossLanguagesAndLabels(
+      {} as Octokit,
+      ["go", "Jupyter Notebook"],
+      false,
+      ["bug"],
+      (langQ) => `is:issue ${langQ}`,
+      30,
+    );
+    expect(items.map((i) => i.html_url.slice(19))).toEqual([
+      "go/r/issues/1",
+      "Jupyter Notebook/r/issues/1",
+      "go/r/issues/2",
+      "Jupyter Notebook/r/issues/2",
+      "go/r/issues/3",
+      "Jupyter Notebook/r/issues/3",
+    ]);
+  });
+
   describe("startOffset rotation (#249 follow-up)", () => {
     it("rotates the variant order so the offset-th language leads", async () => {
       const items = [makeItem("https://github.com/a/b/issues/1", "a/b")];
@@ -1420,9 +1454,9 @@ describe("searchAcrossLanguagesAndLabels", () => {
       ).mock.calls;
       const queries = calls.map((c) => c[0].q);
       // offset 1 → [python, rust, typescript]
-      expect(queries[0]).toContain("language:python");
-      expect(queries[1]).toContain("language:rust");
-      expect(queries[2]).toContain("language:typescript");
+      expect(queries[0]).toContain('language:"python"');
+      expect(queries[1]).toContain('language:"rust"');
+      expect(queries[2]).toContain('language:"typescript"');
     });
 
     it("wraps via modulo when the offset is >= the variant count", async () => {
@@ -1444,9 +1478,9 @@ describe("searchAcrossLanguagesAndLabels", () => {
         octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
       ).mock.calls;
       const queries = calls.map((c) => c[0].q);
-      expect(queries[0]).toContain("language:python");
-      expect(queries[1]).toContain("language:rust");
-      expect(queries[2]).toContain("language:typescript");
+      expect(queries[0]).toContain('language:"python"');
+      expect(queries[1]).toContain('language:"rust"');
+      expect(queries[2]).toContain('language:"typescript"');
     });
 
     it("is a no-op with a single variant regardless of offset", async () => {
@@ -1468,7 +1502,7 @@ describe("searchAcrossLanguagesAndLabels", () => {
       const call = (
         octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
       ).mock.calls[0][0];
-      expect(call.q).toContain("language:typescript");
+      expect(call.q).toContain('language:"typescript"');
     });
   });
 });
@@ -1493,7 +1527,7 @@ describe("searchMaintainedRepos (#435)", () => {
     const repos = await searchMaintainedRepos(
       octokit,
       topics,
-      "language:go",
+      'language:"go"',
       70,
       40,
     );
@@ -1503,7 +1537,7 @@ describe("searchMaintainedRepos (#435)", () => {
     );
     expect(queries).toHaveLength(12);
     expect(queries[0]).toMatch(
-      /^topic:t0 language:go stars:>=70 pushed:>=\d{4}-\d\d-\d\d archived:false is:public sort:updated-desc$/,
+      /^topic:t0 language:"go" stars:>=70 pushed:>=\d{4}-\d\d-\d\d archived:false is:public sort:updated-desc$/,
     );
     expect(repos.slice(0, 13)).toEqual([
       ...topics.map((t) => `${t}/first`),

@@ -87,6 +87,15 @@ function buildLabelQuery(labels: string[]): string {
   return `label:${labels.map((l) => JSON.stringify(l)).join(",")}`;
 }
 
+/**
+ * `language:` search qualifier. Always quoted: without quotes
+ * `language:Jupyter Notebook` means language "Jupyter" plus the word
+ * "Notebook" (#418).
+ */
+export function languageQualifier(language: string): string {
+  return `language:${JSON.stringify(language)}`;
+}
+
 /** Resolve scope tiers into a flat label list, merged with custom labels. */
 export function buildEffectiveLabels(
   scopes: IssueScope[],
@@ -468,13 +477,15 @@ export function buildLanguageVariants(
   hasLabels: boolean,
 ): string[] {
   if (isAnyLanguage || languages.length === 0) return [""];
-  if (languages.length === 1) return [`language:${languages[0]}`];
-  if (!hasLabels) return [languages.map((l) => `language:${l}`).join(" ")];
-  return languages.map((l) => `language:${l}`);
+  if (languages.length === 1) return [languageQualifier(languages[0])];
+  if (!hasLabels) return [languages.map(languageQualifier).join(" ")];
+  return languages.map(languageQualifier);
 }
 
 /**
- * Search across languages, deduplicating results.
+ * Search across languages, deduplicating results. The languages take turns in
+ * the returned list, so a caller that only uses the front of it still covers
+ * all of them (#418).
  *
  * Fans out one query per language when 2+ languages are paired with labels
  * (works around a GitHub Search backend edge case where the multi-language
@@ -514,31 +525,31 @@ export async function searchAcrossLanguagesAndLabels(
   );
   const k = variants.length > 0 ? startOffset % variants.length : 0;
   const langVariants = [...variants.slice(k), ...variants.slice(0, k)];
-  const seenUrls = new Set<string>();
-  const allItems: GitHubSearchItem[] = [];
+  const perLanguage: GitHubSearchItem[][] = [];
 
   for (let i = 0; i < langVariants.length; i++) {
     if (i > 0) await sleep(GRAPHQL_INTER_QUERY_DELAY_MS);
-    const items = await searchWithChunkedLabels(
-      octokit,
-      labels,
-      reservedOps,
-      (labelQ) =>
-        `${buildBaseQuery(langVariants[i])} ${labelQ}`
-          .replace(/  +/g, " ")
-          .trim(),
-      perPage,
-      tracker,
+    perLanguage.push(
+      await searchWithChunkedLabels(
+        octokit,
+        labels,
+        reservedOps,
+        (labelQ) =>
+          `${buildBaseQuery(langVariants[i])} ${labelQ}`
+            .replace(/  +/g, " ")
+            .trim(),
+        perPage,
+        tracker,
+      ),
     );
-    for (const item of items) {
-      if (!seenUrls.has(item.html_url)) {
-        seenUrls.add(item.html_url);
-        allItems.push(item);
-      }
-    }
   }
 
-  return allItems;
+  const seenUrls = new Set<string>();
+  return interleaveArrays(perLanguage).filter((item) => {
+    if (seenUrls.has(item.html_url)) return false;
+    seenUrls.add(item.html_url);
+    return true;
+  });
 }
 
 /**

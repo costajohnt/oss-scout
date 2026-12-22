@@ -39,6 +39,7 @@ vi.mock("./search-phases.js", () => ({
     rateLimitHit: false,
   }),
   KNOWN_REPO_PER_REPO_CAP: 2,
+  languageQualifier: (l: string) => `language:"${l}"`,
   searchMaintainedRepos: vi.fn().mockResolvedValue([]),
   fetchIssuesFromKnownRepos: vi.fn().mockResolvedValue({
     candidates: [],

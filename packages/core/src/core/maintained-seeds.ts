@@ -30,6 +30,7 @@ import {
 import { debug, warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
 import { rotatingWindow } from "./rotating-window.js";
+import { languageQualifier } from "./search-phases.js";
 import { sleep } from "./utils.js";
 
 const MODULE = "maintained-seeds";
@@ -731,7 +732,7 @@ export async function fetchActivitySeedRepos(
         await tracker.waitForBudget();
         try {
           const { data } = await octokit.search.repos({
-            q: `language:"${lang}" stars:>=${minStars} pushed:>=${pushed} archived:false fork:false is:public`,
+            q: `${languageQualifier(lang)} stars:>=${minStars} pushed:>=${pushed} archived:false fork:false is:public`,
             sort: "updated",
             order: "desc",
             per_page: 20,
