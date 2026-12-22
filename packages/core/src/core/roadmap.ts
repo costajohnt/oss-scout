@@ -82,8 +82,9 @@ export function parseRoadmapIssueRefs(
   // headings (`# title`, `## section`) — those aren't issue refs. We also
   // strip out `owner/repo#N` matches first so `#N` in a cross-repo ref to
   // a different repo doesn't leak in as a bare match.
-  // The bounds (GitHub names are at most 100 characters) keep it linear (#444).
-  const fullRefStripPattern = /\b[\w.-]{1,100}\/[\w.-]{1,100}#\d+\b/gi;
+  // The bounds (GitHub names are at most 100 characters) and starting only at
+  // the front of a name keep it linear (#444).
+  const fullRefStripPattern = /(?<![\w.-])[\w.-]{1,100}\/[\w.-]{1,100}#\d+\b/gi;
   // Skip fenced code blocks and inline code spans: `color: #333` in a code
   // sample is a hex color, not issue 333 (#315). A prose-level 3-digit
   // color outside code remains indistinguishable — accepted residual.
