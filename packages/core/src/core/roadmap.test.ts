@@ -91,10 +91,11 @@ describe("parseRoadmapIssueRefs", () => {
       "https://github.com/",
     ]) {
       const text = unit.repeat(65_536).slice(0, 65_536);
-      const start = performance.now();
+      // CPU time: a busy machine must not fail this.
+      const start = process.cpuUsage();
       parseRoadmapIssueRefs(text, "owner", "repo");
       expect(
-        performance.now() - start,
+        process.cpuUsage(start).user / 1000,
         `unit ${JSON.stringify(unit)}`,
       ).toBeLessThan(500);
     }

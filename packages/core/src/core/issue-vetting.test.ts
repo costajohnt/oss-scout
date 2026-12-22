@@ -854,10 +854,20 @@ describe("IssueVetter", () => {
 
     it("gives no org affinity for merged PRs in the same repo", async () => {
       const vetter = makeVetter({
-        getReposWithMergedPRs: () => ["owner/repo"],
+        getReposWithMergedPRs: () => ["owner/repo", "Owner/Repo"],
       });
       const result = await vetter.vetIssue(VALID_ISSUE_URL);
       expect(result.reasonsToApprove).not.toContainEqual(
+        expect.stringContaining("Org affinity"),
+      );
+    });
+
+    it("finds org affinity whatever the case of the names", async () => {
+      const vetter = makeVetter({
+        getReposWithMergedPRs: () => ["OWNER/other"],
+      });
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.reasonsToApprove).toContainEqual(
         expect.stringContaining("Org affinity"),
       );
     });

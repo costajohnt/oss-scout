@@ -984,10 +984,11 @@ describe("text matchers stay fast on hostile input (#444)", () => {
         run.slice(0, 65_536),
         run.slice(0, 19_900) + " i'll take this",
       ]) {
-        const start = performance.now();
+        // CPU time: a busy machine must not fail this.
+        const start = process.cpuUsage();
         matcher(text);
         expect(
-          performance.now() - start,
+          process.cpuUsage(start).user / 1000,
           `unit ${JSON.stringify(unit)}`,
         ).toBeLessThan(500);
       }
@@ -1012,9 +1013,10 @@ describe("text matchers stay fast on hostile input (#444)", () => {
           .mockResolvedValue({ data: [{ body, user: { login: "x" } }] }),
       },
     });
-    const start = performance.now();
+    // CPU time: a busy machine must not fail this.
+    const start = process.cpuUsage();
     await checkNotClaimed(octokit, "owner", "repo", 1, 1);
-    expect(performance.now() - start).toBeLessThan(500);
+    expect(process.cpuUsage(start).user / 1000).toBeLessThan(500);
   });
 });
 
