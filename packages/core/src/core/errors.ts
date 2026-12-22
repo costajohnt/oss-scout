@@ -71,7 +71,7 @@ export function isAuthError(error: unknown): boolean {
 
 export function isRateLimitError(error: unknown): boolean {
   // GraphQL's primary limit arrives as HTTP 200 with errors[].type
-  // RATE_LIMITED; @octokit/graphql throws it with no status at all. The
+  // RATE_LIMITED, or RATE_LIMIT with code graphql_rate_limit; @octokit/graphql throws it with no status at all. The
   // throttling plugin intercepts that response first and, once its retries
   // run out, throws a plain Error carrying the response body as `.data`, so
   // the errors array sits one level down.
@@ -83,7 +83,10 @@ export function isRateLimitError(error: unknown): boolean {
     if (
       Array.isArray(gqlErrors) &&
       gqlErrors.some(
-        (g: { type?: string } | null) => g?.type === "RATE_LIMITED",
+        (g: { type?: string; code?: string } | null) =>
+          g?.type === "RATE_LIMITED" ||
+          g?.type === "RATE_LIMIT" ||
+          g?.code === "graphql_rate_limit",
       )
     ) {
       return true;
@@ -134,14 +137,11 @@ export function resolveErrorCode(err: unknown): ErrorCode {
   if (err instanceof ConfigurationError) return "CONFIGURATION";
   if (err instanceof ValidationError) return "VALIDATION";
 
-  const status = getHttpStatusCode(err);
-  if (status === 401) return "AUTH_REQUIRED";
-  if (status === 403) {
-    // Single source of truth for the 403 rate-limit/abuse classification
-    return isRateLimitError(err) ? "RATE_LIMITED" : "AUTH_REQUIRED";
-  }
-  if (status === 404) return "NOT_FOUND";
-  if (status === 429) return "RATE_LIMITED";
+  // isRateLimitError and isAuthError are the only classifiers; checking the
+  // status here as well missed GraphQL limits, which arrive as HTTP 200 (#431).
+  if (isRateLimitError(err)) return "RATE_LIMITED";
+  if (isAuthError(err)) return "AUTH_REQUIRED";
+  if (getHttpStatusCode(err) === 404) return "NOT_FOUND";
 
   const msg = errorMessage(err).toLowerCase();
   if (

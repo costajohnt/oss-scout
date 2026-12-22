@@ -6,7 +6,8 @@
  * window and provides adaptive delays to stay within budget.
  *
  * Usage:
- * - Initialize once per search run with pre-flight rate limit data
+ * - Initialize once per search run with pre-flight rate limit data (optional:
+ *   without it the first call opens a full 60-second window)
  * - Call recordCall() after every Search API call
  * - Call waitForBudget() before making a Search API call to pace requests
  * - Call canAfford(n) to check if n more calls fit in the remaining budget
@@ -76,6 +77,9 @@ export class SearchBudgetTracker {
     if (this.reservedCalls > 0) this.reservedCalls--;
     this.callTimestamps.push(Date.now());
     this.totalCalls++;
+    // vet, vet-list and features never call init(). Start a window at their
+    // first call, or the starting quota is spent once and never refilled (#436).
+    if (this.resetAt <= 0) this.resetAt = Date.now() + SEARCH_WINDOW_MS;
     this.callsSinceReset++;
     this.pruneOldTimestamps();
   }

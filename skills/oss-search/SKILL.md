@@ -49,7 +49,7 @@ General search filtered by your preferred languages, labels, and difficulty scop
 
 ### Strategy: `maintained` (Phase 3)
 
-Searches actively maintained repos filtered by project categories (devtools, web-frameworks, etc.) mapped to GitHub topics.
+Reads actively maintained repos near your work first: other repos in orgs that merged your PRs, repos yours depend on, active repos in your languages, and a rotating part of your stars. When those yield nothing, it finds recently pushed repos with repository search, one search per GitHub topic of every project category you chose (devtools, web-frameworks, etc.), and reads their open issues.
 
 **When to use:** When you have specific domain interests beyond just language. Looking for mission-aligned contributions (e.g., nonprofit, education).
 
@@ -114,7 +114,7 @@ Recommendations are based on vetting checks, not score thresholds:
 
 - **approve**: All vetting checks passed (no existing PR, not claimed, project active, clear requirements)
 - **needs_review**: Some checks inconclusive (e.g., API error during check) — worth looking at but verify manually
-- **skip**: 2+ reasons to skip identified (existing PR, claimed, inactive project, etc.)
+- **skip**: more than two reasons to skip identified (existing PR, claimed, inactive project, etc.)
 
 ## Vetting Checks
 

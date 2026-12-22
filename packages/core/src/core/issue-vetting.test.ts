@@ -1992,6 +1992,56 @@ describe("IssueVetter", () => {
       );
       expect(result.rateLimitHit).toBe(true);
     });
+
+    describe("result limit vs attempt limit (#437)", () => {
+      const urls = (n: number) =>
+        Array.from(
+          { length: n },
+          (_, i) => `https://github.com/owner/repo/issues/${i + 1}`,
+        );
+      /** Vetter whose verdict (or error) for issue N is `verdict(N)`. */
+      function verdictVetter(verdict: (n: number) => string | Error) {
+        const vetter = makeVetter();
+        const vet = vi
+          .spyOn(vetter, "vetIssue")
+          .mockImplementation(async (url: string) => {
+            const v = verdict(Number(url.split("/").pop()));
+            if (v instanceof Error) throw v;
+            return { issue: { url }, recommendation: v } as IssueCandidate;
+          });
+        return { vetter, vet };
+      }
+
+      it("does not count skips towards maxResults", async () => {
+        const { vetter } = verdictVetter((n) => (n <= 14 ? "skip" : "approve"));
+        const { candidates } = await vetter.vetIssuesParallel(urls(20), 10);
+        expect(candidates).toHaveLength(10);
+        expect(candidates.slice(0, 6).map((c) => c.recommendation)).toEqual(
+          Array(6).fill("approve"),
+        );
+      });
+
+      it("vets at most twice maxResults, however many issues are skips", async () => {
+        const { vetter, vet } = verdictVetter(() => "skip");
+        await vetter.vetIssuesParallel(urls(100), 10);
+        expect(vet).toHaveBeenCalledTimes(20);
+      });
+
+      it("settles vetted and permanently failed issues, not transient failures or unreached ones", async () => {
+        const failed = (status: number) =>
+          Object.assign(new Error(`HTTP ${status}`), { status });
+        const { vetter } = verdictVetter(
+          (n) =>
+            ({ 1: "skip", 2: failed(404), 3: failed(502) })[n] ?? "approve",
+        );
+        const all = urls(10);
+        const { settledUrls } = await vetter.vetIssuesParallel(all, 2);
+        expect(settledUrls).toEqual(expect.arrayContaining([all[0], all[1]]));
+        expect(settledUrls).not.toContain(all[2]);
+        // Two viable results, each settled; issues past the attempt cap are not.
+        expect(settledUrls).not.toContain(all[9]);
+      });
+    });
   });
 
   // ── feature signals plumbing ──────────────────────────────────────

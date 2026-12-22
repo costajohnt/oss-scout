@@ -77,6 +77,48 @@ describe("oss-scout CLI", () => {
     expect(parsed.data).toBeDefined();
   }, 30000);
 
+  it.each([
+    ["config set, flag last", ["config", "set", "minStars", "7", "--json"], 0],
+    ["config set, bad key", ["config", "set", "nope", "1", "--json"], 1],
+    ["config reset", ["config", "reset", "--json"], 0],
+  ])(
+    "%s honors --json (#439)",
+    (_name, args, exitCode) => {
+      const { status, stdout } = runCli(args);
+      expect(status).toBe(exitCode);
+      expect(JSON.parse(stdout).success).toBe(exitCode === 0);
+    },
+    30000,
+  );
+
+  it("skip list strips terminal escape codes from titles (#439)", () => {
+    const dir = path.join(homeDir, ".oss-scout");
+    const file = path.join(dir, "state.json");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        skippedIssues: [
+          {
+            url: "https://github.com/o/r/issues/1",
+            repo: "o/r",
+            number: 1,
+            title: "\u001b[2Jevil",
+            skippedAt: "2026-06-01T00:00:00Z",
+          },
+        ],
+      }),
+    );
+    try {
+      const { stdout } = runCli(["skip", "list"]);
+      expect(stdout).toContain("[2Jevil");
+      expect(stdout).not.toContain("\u001b");
+    } finally {
+      fs.rmSync(file);
+    }
+  }, 30000);
+
   it("surfaces a ValidationError as a --json error envelope with exit 1", () => {
     const { status, stdout } = runCli(["search", "abc", "--json"]);
     expect(status).toBe(1);

@@ -30,10 +30,9 @@
 Each fixture's `fidelityNote` documents the specific provenance and any
 known reconstruction gaps for that case. `measurable: false` fixtures are
 run and reported but excluded from the headline verdict-accuracy score —
-see `docs/plans/fleet-evals-design.md` and the PR description for why
-(their outcomes hinge on race timing / maintainer behavior / feasibility
+their outcomes hinge on race timing / maintainer behavior / feasibility
 judgment that oss-scout's current deterministic checks don't attempt to
-predict).
+predict.
 
 ## In CI
 

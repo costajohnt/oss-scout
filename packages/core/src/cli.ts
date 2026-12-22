@@ -14,6 +14,7 @@ import {
   renderResults,
   renderVetList,
   renderVet,
+  safeTitle,
   RESULTS_EMPTY_MESSAGE,
   VET_LIST_EMPTY_MESSAGE,
 } from "./formatters/human.js";
@@ -439,8 +440,10 @@ configCmd
     'Update a single preference (e.g. config set minStars 100). For dash-prefixed values like the array-remove form, escape with --: config set excludeRepos -- "-spam/repo"',
   )
   .option("--json", "Output as JSON")
-  .action(async (key: string, value: string, options: { json?: boolean }) =>
-    runAction(options, async () => {
+  .action(async (key: string, value: string, _options, command: Command) => {
+    // The parent `config` also defines --json and takes the flag (#439).
+    const options = command.optsWithGlobals<{ json?: boolean }>();
+    return runAction(options, async () => {
       const { runConfigSet } = await import("./commands/config.js");
       const updated = runConfigSet(key, value);
       if (options.json) {
@@ -448,15 +451,16 @@ configCmd
       } else {
         console.log(`✅ Updated "${key}" successfully.`);
       }
-    }),
-  );
+    });
+  });
 
 configCmd
   .command("reset")
   .description("Reset all preferences to defaults")
   .option("--json", "Output as JSON")
-  .action(async (options: { json?: boolean }) =>
-    runAction(options, async () => {
+  .action(async (_options, command: Command) => {
+    const options = command.optsWithGlobals<{ json?: boolean }>();
+    return runAction(options, async () => {
       const { runConfigReset } = await import("./commands/config.js");
       const defaults = runConfigReset();
       if (options.json) {
@@ -464,8 +468,8 @@ configCmd
       } else {
         console.log("✅ Preferences reset to defaults.");
       }
-    }),
-  );
+    });
+  });
 
 program
   .command("vet-list")
@@ -565,10 +569,11 @@ skipCmd
           const repo = (s.repo || "unknown").padEnd(32).slice(0, 32);
           const issue = s.number ? `#${s.number}`.padEnd(6) : "—".padEnd(6);
           const skippedDate = s.skippedAt.split("T")[0] ?? "";
+          const text = safeTitle(s.title);
           const title =
-            s.title.length > 50
-              ? s.title.slice(0, 47) + "..."
-              : s.title || s.url;
+            text.length > 50
+              ? text.slice(0, 47) + "..."
+              : text || safeTitle(s.url);
           console.log(`  ${repo}  ${issue}  ${skippedDate}  ${title}`);
         }
         console.log();

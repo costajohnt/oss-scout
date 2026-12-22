@@ -511,3 +511,47 @@ export async function graphqlSearchIssues(
 
   return { total_count: search.issueCount ?? 0, items };
 }
+
+/** Shape of the aliased repository-search response. */
+type RepoSearchResponse = Record<
+  string,
+  { nodes: ({ nameWithOwner?: string } | null)[] | null } | null | undefined
+>;
+
+/**
+ * Run several repository searches in one GraphQL query (points bucket, not the
+ * REST Search bucket). Returns the repo names of each query, in order. The
+ * query texts are GraphQL variables, as in {@link graphqlSearchIssues}.
+ *
+ * A search that did not resolve next to others yields an empty list with a
+ * warning. When nothing resolved the error is thrown.
+ */
+export async function graphqlSearchRepos(
+  octokit: Octokit,
+  queries: string[],
+  first: number,
+): Promise<string[][]> {
+  const varDefs = queries.map((_, i) => `$q${i}: String!`);
+  const selections = queries.map(
+    (_, i) =>
+      `r${i}: search(query: $q${i}, type: REPOSITORY, first: $first) { nodes { ... on Repository { nameWithOwner } } }`,
+  );
+  const document = `query searchRepos($first: Int!, ${varDefs.join(", ")}) {\n${selections.join("\n")}\n}`;
+
+  let data: RepoSearchResponse;
+  try {
+    data = await octokit.graphql<RepoSearchResponse>(document, {
+      first: Math.min(first, 100),
+      ...Object.fromEntries(queries.map((q, i) => [`q${i}`, q])),
+    });
+  } catch (err) {
+    rethrowIfFatal(err);
+    const partial = (err as { data?: RepoSearchResponse | null }).data;
+    if (!partial || !Object.values(partial).some(Boolean)) throw err;
+    warn(MODULE, `Some repository searches failed: ${errorMessage(err)}`);
+    data = partial;
+  }
+  return queries.map((_, i) =>
+    (data[`r${i}`]?.nodes ?? []).flatMap((n) => n?.nameWithOwner ?? []),
+  );
+}

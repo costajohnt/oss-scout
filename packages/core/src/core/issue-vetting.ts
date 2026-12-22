@@ -59,7 +59,12 @@ import {
   type MergedPRRepoRef,
 } from "./issue-graphql.js";
 import { getHttpCache, versionedCacheKey } from "./http-cache.js";
-import { MAINTAINER_ASSOCIATIONS } from "./issue-filtering.js";
+import {
+  isViable,
+  MAINTAINER_ASSOCIATIONS,
+  VET_ATTEMPTS_PER_RESULT,
+  viableFirst,
+} from "./issue-filtering.js";
 import {
   getSearchBudgetTracker,
   type SearchBudgetTracker,
@@ -147,6 +152,11 @@ export interface ScoutStateReader {
   getReposWithMergedPRs(): string[];
   /** Repos where the user has at least one open PR. */
   getReposWithOpenPRs(): string[];
+  /**
+   * Repos that closed at least one of the user's PRs without merging it.
+   * Optional so existing implementations keep compiling; absent reads as none.
+   */
+  getReposWithClosedPRs?(): string[];
   /** User's starred repos (from GitHub). */
   getStarredRepos(): string[];
   /** Preferred project categories from user preferences. */
@@ -965,9 +975,7 @@ export class IssueVetter {
    * - Everything, when the GitHub username is unknown: the GraphQL `author:`
    *   filter needs a concrete login and the REST path falls back to `@me`.
    */
-  private async prefetchMergedPRCounts(
-    issueRefs: MergedPRRepoRef[],
-  ): Promise<void> {
+  async prefetchMergedPRCounts(issueRefs: MergedPRRepoRef[]): Promise<void> {
     const username = this.stateReader.getGitHubUsername?.() ?? "";
     if (!username) return;
 
@@ -985,7 +993,17 @@ export class IssueVetter {
   }
 
   /**
-   * Vet multiple issues in parallel with concurrency limit
+   * Vet multiple issues in parallel with concurrency limit.
+   *
+   * Stops at `maxResults` viable candidates: a `skip` verdict does not use up
+   * a result (#437). What bounds the API cost instead is the number of issues
+   * vetted, at most `maxResults * VET_ATTEMPTS_PER_RESULT`; URLs past that are
+   * ignored, so callers can pass their whole ranked list. Returns at most
+   * `maxResults` candidates, viable ones first.
+   *
+   * `settledUrls` are the issues that need no second look: vetted, or gone or
+   * forbidden for good. It leaves out issues never reached, transient
+   * failures, and viable candidates past `maxResults` that are not returned.
    */
   async vetIssuesParallel(
     urls: string[],
@@ -995,8 +1013,12 @@ export class IssueVetter {
     candidates: IssueCandidate[];
     allFailed: boolean;
     rateLimitHit: boolean;
+    settledUrls: string[];
+    attempted: number;
   }> {
     const candidates: IssueCandidate[] = [];
+    const settledUrls: string[] = [];
+    let viableCount = 0;
     const pending = new Map<string, Promise<void>>();
     let failedVettingCount = 0;
     let rateLimitFailures = 0;
@@ -1019,7 +1041,10 @@ export class IssueVetter {
     // input would overwrite the in-flight entry and its finally-cleanup
     // would deregister the second task, letting allSettled return while a
     // vet still runs (#129). Callers dedup today, but nothing enforced it.
-    const uniqueUrls = [...new Set(urls)];
+    const uniqueUrls = [...new Set(urls)].slice(
+      0,
+      maxResults * VET_ATTEMPTS_PER_RESULT,
+    );
 
     // Batch-prefetch issue core data in one GraphQL query (#169), replacing N
     // per-issue REST `issues.get` calls. Any URL the prefetch can't resolve
@@ -1050,7 +1075,7 @@ export class IssueVetter {
     };
 
     for (const url of uniqueUrls) {
-      if (candidates.length >= maxResults) break;
+      if (viableCount >= maxResults) break;
       if (firstAuthError) break; // stop scheduling once auth has failed
       const parsedUrl = parseGitHubUrl(url);
       const repoKey = parsedUrl ? `${parsedUrl.owner}/${parsedUrl.repo}` : null;
@@ -1063,13 +1088,17 @@ export class IssueVetter {
       const core = prefetchFor(url);
       const task = this.vetIssue(url, core ? { prefetched: core } : undefined)
         .then((candidate) => {
-          if (candidates.length < maxResults) {
-            // Override the priority if provided
-            if (priority) {
-              candidate.searchPriority = priority;
-            }
-            candidates.push(candidate);
+          if (isViable(candidate)) {
+            // Finished after the last slot was filled: not returned.
+            if (viableCount >= maxResults) return;
+            viableCount++;
           }
+          // Override the priority if provided
+          if (priority) {
+            candidate.searchPriority = priority;
+          }
+          candidates.push(candidate);
+          settledUrls.push(url);
         })
         .catch((error) => {
           // A 401 is token-global: no other issue can succeed, so stop the
@@ -1084,6 +1113,7 @@ export class IssueVetter {
             firstForbiddenError ??= error;
             forbiddenCount++;
             failedVettingCount++;
+            settledUrls.push(url);
             if (repoKey) forbiddenRepos.add(repoKey);
             warn(
               MODULE,
@@ -1096,6 +1126,8 @@ export class IssueVetter {
           if (isRateLimitError(error)) {
             rateLimitFailures++;
           }
+          const status = getHttpStatusCode(error);
+          if (status === 404 || status === 410) settledUrls.push(url);
           warn(MODULE, `Error vetting issue ${url}:`, errorMessage(error));
         })
         .finally(() => pending.delete(url));
@@ -1143,9 +1175,11 @@ export class IssueVetter {
     }
 
     return {
-      candidates: candidates.slice(0, maxResults),
+      candidates: viableFirst(candidates).slice(0, maxResults),
       allFailed,
       rateLimitHit: rateLimitFailures > 0,
+      settledUrls,
+      attempted: attemptedCount,
     };
   }
 }

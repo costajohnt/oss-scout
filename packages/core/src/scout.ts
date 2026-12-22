@@ -61,6 +61,7 @@ import {
   ValidationError,
 } from "./core/errors.js";
 import { getHttpCache } from "./core/http-cache.js";
+import { isSkipRemembered, rememberSkip } from "./core/warm-repos.js";
 
 /** Vetter skip reasons that come from the existing-PR check. */
 const LINKED_PR_SKIP_REASON =
@@ -226,14 +227,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   }
 
   /**
-   * Multi-strategy issue search. Returns scored, sorted candidates.
-   * Skipped issues are excluded; permanent skips never re-surface; transient
-   * vetter skips age out after 90 days (#343, #348).
+   * Stamp the start of a search or features run. Set before the work, so it
+   * holds whatever the outcome: `results --new-only` compares firstSeenAt with
+   * it, and an empty or failed run must not leave the previous run's results
+   * looking new (#419).
    */
-  async search(options?: SearchOptions): Promise<SearchResult> {
-    this.evictStaleCacheEntries();
-    this.cullExpiredSkips();
+  private recordRunStart(): void {
+    this.state.lastSearchAt = new Date().toISOString();
+    this.dirty = true;
+  }
 
+  /** URLs on the skip list that a new run must not vet again. */
+  private getSkippedUrls(): Set<string> {
     // Under complexIssues "warm", a vetter skip recorded for a linked PR in a
     // contributed repo may have come from a PR that only mentioned the issue,
     // which no longer counts there. Let those be vetted again.
@@ -245,7 +250,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         ? this.getReposWithMergedPRs().map((r) => r.toLowerCase())
         : [],
     );
-    const skippedUrls = new Set(
+    return new Set(
       (this.state.skippedIssues ?? [])
         .filter(
           (s) =>
@@ -256,6 +261,19 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         )
         .map((s) => s.url),
     );
+  }
+
+  /**
+   * Multi-strategy issue search. Returns scored, sorted candidates.
+   * Skipped issues are excluded; permanent skips never re-surface; transient
+   * vetter skips age out after 90 days (#343, #348).
+   */
+  async search(options?: SearchOptions): Promise<SearchResult> {
+    this.recordRunStart();
+    this.evictStaleCacheEntries();
+    this.cullExpiredSkips();
+
+    const skippedUrls = this.getSkippedUrls();
 
     // Rotation (#249): also exclude issues surfaced by a recent search so
     // consecutive searches return fresh candidates instead of the same set.
@@ -318,6 +336,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           merged: rotation.phase0Offset ?? 0,
           starred: rotation.starredOffset ?? 0,
           maintained: rotation.maintainedOffset ?? 0,
+          seedOrgs: rotation.seedOrgOffset,
         },
         // A full search runs every enabled phase in one run, so it skips the
         // one-strategy round-robin (#336) that the default search uses.
@@ -338,7 +357,12 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       // barren language slice leading the next run. Advance the cursor off the
       // strategiesUsed the error carries, then rethrow unchanged (#249 follow-up).
       if (err instanceof ValidationError) {
-        this.advanceRotation(rotation, err.strategiesUsed ?? [], options?.full);
+        this.advanceRotation(
+          rotation,
+          err.strategiesUsed ?? [],
+          options?.full,
+          discovery.maintainedWindowsRead,
+        );
         this.saveStarredSweepCursors(discovery);
       }
       throw err;
@@ -348,16 +372,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     // Advance each rotation cursor only when its phase actually ran —
     // otherwise a search that skipped it (e.g. sufficient results from
     // cheaper phases) would still shift that phase's next starting point.
-    this.advanceRotation(rotation, strategiesUsed, options?.full);
+    this.advanceRotation(
+      rotation,
+      strategiesUsed,
+      options?.full,
+      discovery.maintainedWindowsRead,
+    );
 
     // Feed the freshly observed maintainer-responsiveness signals back into the
     // repo scores so the next search ranks responsive/active repos higher (#167).
     for (const c of candidates) {
       this.updateRepoSignalsFromHealth(c.projectHealth);
     }
-
-    this.state.lastSearchAt = new Date().toISOString();
-    this.dirty = true;
 
     return {
       candidates,
@@ -390,6 +416,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     rotation: SearchRotation,
     strategiesUsed: readonly string[],
     full = false,
+    maintainedWindowsRead: IssueDiscovery["maintainedWindowsRead"] = null,
   ): void {
     const ran = (strategy: string): number =>
       strategiesUsed.includes(strategy) ? 1 : 0;
@@ -399,7 +426,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       languageOffset: rotation.languageOffset + ran("broad"),
       phase0Offset: (rotation.phase0Offset ?? 0) + ran("merged"),
       starredOffset: (rotation.starredOffset ?? 0) + ran("starred"),
-      maintainedOffset: (rotation.maintainedOffset ?? 0) + ran("maintained"),
+      // A window the maintained phase could not read is offered again (#414).
+      maintainedOffset:
+        (rotation.maintainedOffset ?? 0) +
+        (maintainedWindowsRead?.starred === false ? 0 : ran("maintained")),
+      seedOrgOffset:
+        (rotation.seedOrgOffset ?? 0) +
+        (maintainedWindowsRead?.seedOrgs === false ? 0 : ran("maintained")),
       strategyOffset: full
         ? rotation.strategyOffset
         : CONCRETE_STRATEGIES.indexOf(
@@ -463,10 +496,26 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     splitRatio?: number;
     broad?: boolean;
   }): Promise<FeatureSearchResult> {
+    this.recordRunStart();
     this.evictStaleCacheEntries();
+    this.cullExpiredSkips();
     const count = options?.count ?? 10;
+    const skippedUrls = this.getSkippedUrls();
+    // The vets are capped, so of the skips that complexIssues "warm" lets
+    // through, only a transient one is tried again, and once a day at most.
+    for (const s of this.getSkippedIssues()) {
+      if (s.permanent !== false || isSkipRemembered(s.url)) {
+        skippedUrls.add(s.url);
+      }
+    }
     const octokit = getOctokit(this.githubToken);
     const vetter = new IssueVetter(octokit, this);
+    // Not returned, but saveResults moves a skip to the skip list, so the next
+    // run spends its vets on other issues.
+    const onSkipped = (c: IssueCandidate): void => {
+      rememberSkip(c.issue.url);
+      this.saveResults([c]);
+    };
     const result = options?.broad
       ? await discoverFeaturesBroad({
           octokit,
@@ -479,6 +528,8 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           minStars: this.state.preferences.minStars,
           splitRatio:
             options?.splitRatio ?? this.state.preferences.featuresSplitRatio,
+          skippedUrls,
+          onSkipped,
         })
       : await discoverFeatures({
           octokit,
@@ -494,11 +545,11 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
             this.state.preferences.featuresAnchorThreshold,
           splitRatio:
             options?.splitRatio ?? this.state.preferences.featuresSplitRatio,
+          skippedUrls,
+          onSkipped,
         });
 
     this.saveResults([...result.quickWins, ...result.biggerBets]);
-    this.state.lastSearchAt = new Date().toISOString();
-    this.dirty = true;
 
     return result;
   }
@@ -522,6 +573,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     // user-facing CLI entry point — N rows of "rate limit exceeded" is the
     // exact silent-failure mode the documented strategy aims to prevent.
     let firstHardError: unknown = null;
+
+    // One batched GraphQL lookup instead of a Search API call per repo, which
+    // is capped at 30 a minute (#436). Same prefetch vetIssuesParallel uses.
+    await new IssueVetter(
+      getOctokit(this.githubToken),
+      this,
+    ).prefetchMergedPRCounts(
+      saved.flatMap(({ issueUrl }) => {
+        const p = parseGitHubUrl(issueUrl);
+        return p ? [{ owner: p.owner, repo: p.repo }] : [];
+      }),
+    );
 
     for (const item of saved) {
       if (firstHardError) break;
@@ -673,6 +736,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     return [...repoCounts.entries()]
       .sort((a, b) => b[1] - a[1])
       .map(([repo]) => repo);
+  }
+
+  getReposWithClosedPRs(): string[] {
+    const repos = (this.state.closedPRs ?? []).map((pr) =>
+      extractRepoFromUrl(pr.url),
+    );
+    return [...new Set(repos.filter((r) => r !== null))];
   }
 
   getStarredRepos(): string[] {

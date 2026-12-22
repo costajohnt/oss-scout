@@ -3,6 +3,7 @@ import {
   SearchBudgetTracker,
   getSearchBudgetTracker,
 } from "./search-budget.js";
+import { sleep } from "./utils.js";
 
 vi.mock("./logger.js", () => ({
   debug: vi.fn(),
@@ -211,6 +212,22 @@ describe("SearchBudgetTracker", () => {
       expect(tracker.canAfford(1)).toBe(true); // window reset, replenished
       expect(tracker.getTotalCalls()).toBe(1); // diagnostics untouched
       vi.restoreAllMocks();
+    });
+
+    it("replenishes when init() was never called (#436)", async () => {
+      let now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      vi.mocked(sleep).mockImplementation(async (ms: number) => {
+        now += ms;
+      });
+      // vet-list paces itself on the tracker alone. The unfixed tracker spent
+      // its starting 30 once and then let one call through per minute.
+      for (let i = 0; i < 45; i++) {
+        await tracker.waitForBudget();
+        tracker.recordCall();
+      }
+      expect(now - 1_000_000).toBeLessThan(65_000);
+      vi.mocked(sleep).mockResolvedValue(undefined);
     });
 
     it("replenishes repeatedly across multiple windows", () => {
