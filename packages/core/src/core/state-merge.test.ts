@@ -230,6 +230,38 @@ describe("per-key preference merge (#405)", () => {
     });
   });
 
+  it("recovers also after a third machine synced the overwritten gist", () => {
+    const tuned = setOn(1, makeState(), TUNED);
+    const wiped = makeState({
+      preferences: { persistence: "gist" },
+      preferencesUpdatedAt: `${DAY}4T00:00:00.000Z`,
+      preferenceTimestamps: tuned.preferenceTimestamps,
+    });
+    const third = setOn(5, makeState(), { persistence: "gist" });
+    const relayed = mergeStates(third, wiped);
+    bothWays(tuned, relayed, (merged) =>
+      expect(merged.preferences).toMatchObject(TUNED),
+    );
+  });
+
+  it("settles on one value when timestamps are equal", () => {
+    const a = setOn(1, makeState(), { languages: ["go"] });
+    const b = setOn(1, makeState(), { languages: ["rust"] });
+    expect(mergeStates(a, b).preferences.languages).toEqual(
+      mergeStates(b, a).preferences.languages,
+    );
+  });
+
+  it("a change wins over the value it replaced, despite a slow clock", () => {
+    const fast = setOn(9, makeState(), { minStars: 100 });
+    const slow = setOn(2, structuredClone(fast), { minStars: 200 });
+    bothWays(fast, slow, (merged) =>
+      expect(merged.preferences.minStars).toBe(200),
+    );
+    // An older binary compares this one.
+    expect(slow.preferencesUpdatedAt! > fast.preferencesUpdatedAt!).toBe(true);
+  });
+
   it("is idempotent, and merging again changes nothing", () => {
     const states = [
       setOn(5, legacy(TUNED, 1), { minStars: 100 }),
@@ -362,6 +394,52 @@ describe("deletions and permanence in the skip list (#445)", () => {
     );
   });
 
+  it("a later permanent vetter skip does not replace a manual one", () => {
+    const manual = { skippedIssues: [skip(2)] };
+    const vetter = { skippedIssues: [skip(3, { reason: "Issue is closed" })] };
+    for (const merged of [
+      mergeStates(makeState(manual), makeState(vetter)),
+      mergeStates(makeState(vetter), makeState(manual)),
+    ]) {
+      expect(merged.skippedIssues).toEqual([skip(2)]);
+    }
+  });
+
+  it("a deletion covers an entry with the same timestamp", () => {
+    expectSkips(
+      { skippedIssues: [skip(2)] },
+      { tombstones: [{ url, removedAt: at(2), list: "skipped" }] },
+      [],
+    );
+  });
+
+  it("a skip hides a saved result whose URL is cased differently", () => {
+    expectSkips(
+      { skippedIssues: [skip(2)] },
+      { savedResults: [{ ...saved(1), issueUrl: url.toUpperCase() }] },
+      [true],
+    );
+  });
+
+  it("a vetter skip loses to a result saved later, a manual one does not", () => {
+    const merge = (overrides: Record<string, unknown>) => {
+      const a = makeState({ skippedIssues: [skip(2, overrides)] });
+      const b = makeState({ savedResults: [saved(3)] });
+      return [mergeStates(a, b), mergeStates(b, a)];
+    };
+    for (const merged of merge({ reason: "Linked PR already merged" })) {
+      expect(merged.skippedIssues).toEqual([]);
+      expect(merged.savedResults).toHaveLength(1);
+    }
+    for (const merged of [
+      ...merge({}),
+      ...merge({ reason: "not for me", source: "user" }),
+    ]) {
+      expect(merged.skippedIssues).toHaveLength(1);
+      expect(merged.savedResults).toEqual([]);
+    }
+  });
+
   it("expiry of a temporary copy leaves the permanent one", () => {
     expectSkips(
       { skippedIssues: [skip(2)] },
@@ -419,6 +497,123 @@ describe("mergeStates with smaller state bugs (#440)", () => {
         closedWithoutMergeCount: 1,
       });
     }
+  });
+
+  it("adds up PRs that two writers recorded in one repo", () => {
+    const pr = (n: number, day: number) => ({
+      url: `https://github.com/o/r/pull/${n}`,
+      title: "t",
+      mergedAt: `2026-06-0${day}T00:00:00Z`,
+      closedAt: `2026-06-0${day}T00:00:00Z`,
+    });
+    const a = makeState({
+      mergedPRs: [pr(1, 1)],
+      closedPRs: [pr(3, 1)],
+      repoScores: {
+        "o/r": makeScore({ score: 5, closedWithoutMergeCount: 1 }),
+      },
+    });
+    const b = makeState({
+      mergedPRs: [pr(2, 2)],
+      closedPRs: [pr(4, 1)],
+      repoScores: {
+        "o/r": makeScore({ score: 5, closedWithoutMergeCount: 1 }),
+      },
+    });
+    const once = mergeStates(a, b);
+    for (const merged of [once, mergeStates(b, a), mergeStates(once, a)]) {
+      expect(merged.repoScores["o/r"]).toMatchObject({
+        mergedPRCount: 2,
+        closedWithoutMergeCount: 2,
+        lastMergedAt: "2026-06-02T00:00:00Z",
+      });
+    }
+  });
+
+  it("keeps counts a host reported without listing the PRs", () => {
+    const url = "https://github.com/o/r/pull/1";
+    const host = makeState({
+      closedPRs: [{ url, title: "t", closedAt: "2026-06-01T00:00:00Z" }],
+      repoScores: {
+        "o/r": makeScore({ mergedPRCount: 4, closedWithoutMergeCount: 3 }),
+      },
+    });
+    const other = makeState({
+      mergedPRs: [{ url, title: "t", mergedAt: "2026-06-02T00:00:00Z" }],
+      repoScores: { "o/r": makeScore() },
+    });
+    const once = mergeStates(host, other);
+    for (const merged of [
+      once,
+      mergeStates(other, host),
+      mergeStates(once, host),
+      mergeStates(host, once),
+    ]) {
+      expect(merged.repoScores["o/r"]).toMatchObject({
+        mergedPRCount: 4,
+        closedWithoutMergeCount: 2,
+      });
+    }
+  });
+
+  it.each([
+    ["merges", "closedPRs"],
+    ["closures", "mergedPRs"],
+  ])("keeps host-reported %s when it corrects the other count", (_l, list) => {
+    const prs = [1, 2].map((n) => ({
+      url: `https://github.com/o/r/pull/${n}`,
+      title: "t",
+      mergedAt: "2026-06-01T00:00:00Z",
+      closedAt: "2026-06-01T00:00:00Z",
+    }));
+    const reported = list === "closedPRs" ? [4, 1] : [1, 4];
+    const score = makeScore({
+      mergedPRCount: reported[0],
+      closedWithoutMergeCount: reported[1],
+    });
+    const a = makeState({ [list]: [prs[0]], repoScores: { "o/r": score } });
+    const b = makeState({ [list]: [prs[1]], repoScores: { "o/r": score } });
+    expect(mergeStates(a, b).repoScores["o/r"]).toMatchObject({
+      mergedPRCount: Math.max(reported[0], 2),
+      closedWithoutMergeCount: Math.max(reported[1], 2),
+    });
+  });
+
+  it("keeps the vet-list status recorded last, whichever copy has it", () => {
+    const result = (lastStatus: string, lastStatusAt?: string, day = 1) => ({
+      savedResults: [
+        {
+          issueUrl: "https://github.com/o/r/issues/1",
+          repo: "o/r",
+          number: 1,
+          title: "t",
+          labels: [],
+          recommendation: "approve",
+          viabilityScore: 80,
+          searchPriority: "normal",
+          firstSeenAt: "2026-06-01T00:00:00Z",
+          lastSeenAt: `2026-06-0${day}T00:00:00Z`,
+          lastScore: 80,
+          lastStatus,
+          lastStatusAt,
+        },
+      ],
+    });
+    const statuses = (a: object, b: object) => [
+      mergeStates(makeState({ ...a }), makeState({ ...b })).savedResults[0]
+        .lastStatus,
+      mergeStates(makeState({ ...b }), makeState({ ...a })).savedResults[0]
+        .lastStatus,
+    ];
+    expect(
+      statuses(
+        result("claimed", "2026-06-05T00:00:00Z"),
+        result("has_pr", "2026-06-04T00:00:00Z", 3),
+      ),
+    ).toEqual(["claimed", "claimed"]);
+    // From older binaries, without a date: both machines must agree.
+    const [one, two] = statuses(result("claimed"), result("has_pr"));
+    expect(one).toBe(two);
   });
 
   it("keeps a lastStatus the newer copy of a result lacks", () => {

@@ -470,6 +470,20 @@ describe("vetList", () => {
     expect((await scout.vetList()).results[0].status).toBe("claimed");
   });
 
+  it("records when it saw a status", async () => {
+    const { OssScout } = await import("../scout.js");
+    const state = ScoutStateSchema.parse({ version: 1 });
+    state.savedResults = [makeSavedCandidate()];
+    const scout = new OssScout("fake-token", state);
+    vi.spyOn(scout, "vetIssue").mockResolvedValue(makeIssueCandidate());
+
+    await scout.vetList();
+
+    const [saved] = scout.getSavedResults();
+    expect(saved.lastStatus).toBe("still_available");
+    expect(Date.parse(saved.lastStatusAt!)).not.toBeNaN();
+  });
+
   it("does not prune when prune option is false", async () => {
     const { OssScout } = await import("../scout.js");
     const state = ScoutStateSchema.parse({ version: 1 });

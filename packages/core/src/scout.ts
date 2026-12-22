@@ -47,6 +47,8 @@ import { GistStateStore } from "./core/gist-state-store.js";
 import {
   applyPreferences,
   isManualSkip,
+  stampAfter,
+  withoutExpired,
   mergeGistState,
   mergeStates,
   tombstoneKey,
@@ -269,6 +271,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         .filter(
           (s) =>
             !(
+              !isManualSkip(s) &&
               unlockedRepos.has(s.repo.toLowerCase()) &&
               LINKED_PR_SKIP_REASON.test(s.reason ?? "")
             ),
@@ -649,6 +652,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       const status = currentStatus.get(saved.issueUrl);
       if (status !== undefined && status !== "error") {
         saved.lastStatus = status;
+        saved.lastStatusAt = stampAfter(saved.lastStatusAt);
       }
     }
     if (results.length > 0) this.dirty = true;
@@ -662,12 +666,16 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           .filter((r) => r.status !== "still_available" && r.status !== "error")
           .map((r) => r.issueUrl),
       );
-      const before = (this.state.savedResults ?? []).length;
-      this.state.savedResults = (this.state.savedResults ?? []).filter(
+      const saved = this.state.savedResults ?? [];
+      const pruned = saved.filter((r) => unavailableUrls.has(r.issueUrl));
+      this.state.savedResults = saved.filter(
         (r) => !unavailableUrls.has(r.issueUrl),
       );
-      prunedCount = before - (this.state.savedResults?.length ?? 0);
-      if (prunedCount > 0) this.addTombstones("saved", [...unavailableUrls]);
+      prunedCount = pruned.length;
+      this.addTombstones(
+        "saved",
+        pruned.map((r) => ({ url: r.issueUrl, at: r.lastSeenAt })),
+      );
       this.dirty = true;
     }
 
@@ -806,9 +814,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     const existing = this.state.closedPRs ?? [];
     if (existing.some((p) => p.url === pr.url)) return;
 
+    // Closed again after we saw it reopened, so it must not look like the
+    // closure that the reopening cancelled.
+    const reopenedAt = this.state.tombstones?.find(
+      (t) => tombstoneKey(t.list, t.url) === tombstoneKey("closed", pr.url),
+    )?.removedAt;
+    const closedAt =
+      reopenedAt !== undefined && pr.closedAt <= reopenedAt
+        ? stampAfter(reopenedAt)
+        : pr.closedAt;
     this.state.closedPRs = [
       ...existing,
-      { url: pr.url, title: pr.title, closedAt: pr.closedAt },
+      { url: pr.url, title: pr.title, closedAt },
     ];
     this.updateRepoScoreFromPRs(pr.repo);
     this.dirty = true;
@@ -816,16 +833,34 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
 
   /**
    * Record that a PR is currently open in this repo.
-   * Open PRs signal active engagement even when nothing is merged yet.
+   * Open PRs signal active engagement even when nothing is merged yet. A PR
+   * recorded as closed has been reopened, so that record is dropped; otherwise
+   * the next merge would take the PR for resolved.
    */
   recordOpenPR(pr: OpenPRRecord): void {
     const existing = this.state.openPRs ?? [];
-    if (existing.some((p) => p.url === pr.url)) return;
+    const closures = (this.state.closedPRs ?? []).filter(
+      (p) => p.url === pr.url,
+    );
+    const isNew = existing.every((p) => p.url !== pr.url);
+    if (!isNew && closures.length === 0) return;
 
-    this.state.openPRs = [
-      ...existing,
-      { url: pr.url, title: pr.title, openedAt: pr.openedAt },
-    ];
+    if (isNew) {
+      this.state.openPRs = [
+        ...existing,
+        { url: pr.url, title: pr.title, openedAt: pr.openedAt },
+      ];
+    }
+    if (closures.length > 0) {
+      this.state.closedPRs = this.state.closedPRs.filter(
+        (p) => p.url !== pr.url,
+      );
+      this.addTombstones(
+        "closed",
+        closures.map((p) => ({ url: p.url, at: p.closedAt })),
+      );
+      this.updateRepoScoreFromPRs(pr.repo);
+    }
     this.dirty = true;
   }
 
@@ -994,12 +1029,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           title: c.issue.title,
           reason: c.reasonsToSkip.join("; ") || "vetter: skip",
           permanent,
+          source: "vetter",
         });
         continue;
       }
       const skip = skips.get(c.issue.url.toLowerCase());
       if (skip && isManualSkip(skip)) continue;
-      if (skip) overturned.add(c.issue.url.toLowerCase());
+      if (skip) {
+        overturned.add(c.issue.url.toLowerCase());
+        this.addTombstones("vetter-skips", [
+          { url: skip.url, at: skip.skippedAt },
+        ]);
+      }
       const prev = existing.get(c.issue.url);
       existing.set(c.issue.url, {
         // Keeps lastStatus, which only vet-list sets, and unknown keys (#440).
@@ -1013,7 +1054,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         viabilityScore: c.viabilityScore,
         searchPriority: c.searchPriority,
         firstSeenAt: prev?.firstSeenAt ?? now,
-        lastSeenAt: now,
+        lastSeenAt: this.stampFor(c.issue.url, prev?.lastSeenAt),
         lastScore: c.viabilityScore,
         horizon: ("horizon" in c ? c.horizon : undefined) ?? prev?.horizon,
       });
@@ -1024,7 +1065,6 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       this.state.skippedIssues = this.getSkippedIssues().filter(
         (s) => !overturned.has(s.url.toLowerCase()),
       );
-      this.addTombstones("vetter-skips", [...overturned]);
     }
     this.dirty = true;
   }
@@ -1042,7 +1082,10 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   clearResults(): void {
     this.addTombstones(
       "saved",
-      (this.state.savedResults ?? []).map((r) => r.issueUrl),
+      (this.state.savedResults ?? []).map((r) => ({
+        url: r.issueUrl,
+        at: r.lastSeenAt,
+      })),
     );
     this.state.savedResults = [];
     this.dirty = true;
@@ -1052,19 +1095,40 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * Record deletion tombstones (#117) so a later gist merge does not
    * resurrect these URLs from another machine's copy. A re-add with a newer
    * timestamp overrides the tombstone in mergeStates. A tombstone covers only
-   * the list it names (#445).
+   * the list it names (#445). `at` is the removed entry's own timestamp.
    */
-  private addTombstones(list: TombstoneList, urls: string[]): void {
-    if (urls.length === 0) return;
-    const removedAt = new Date().toISOString();
-    const existing = this.state.tombstones ?? [];
+  private addTombstones(
+    list: TombstoneList,
+    removed: { url: string; at: string }[],
+  ): void {
+    if (removed.length === 0) return;
     const byKey = new Map(
-      existing.map((t) => [tombstoneKey(t.list, t.url), t]),
+      withoutExpired(this.state.tombstones ?? []).map((t) => [
+        tombstoneKey(t.list, t.url),
+        t,
+      ]),
     );
-    for (const url of urls) {
-      byKey.set(tombstoneKey(list, url), { url, removedAt, list });
+    for (const { url, at } of removed) {
+      const key = tombstoneKey(list, url);
+      const removedAt = stampAfter(at, byKey.get(key)?.removedAt);
+      byKey.set(key, { url, removedAt, list });
     }
     this.state.tombstones = [...byKey.values()];
+  }
+
+  /**
+   * Timestamp for adding `url` to a list: later than `earlier` and than every
+   * deletion of it, whatever its list, because older binaries apply a
+   * tombstone to all lists.
+   */
+  private stampFor(url: string, ...earlier: (string | undefined)[]): string {
+    const key = url.toLowerCase();
+    return stampAfter(
+      ...earlier,
+      ...(this.state.tombstones ?? [])
+        .filter((t) => t.url.toLowerCase() === key)
+        .map((t) => t.removedAt),
+    );
   }
 
   // ── Skip List ───────────────────────────────────────────────────────
@@ -1072,7 +1136,10 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   /**
    * Skip an issue. Pass `permanent: false` for vetter-derived transient skips
    * so they expire via cullExpiredSkips (#348); manual skips default to permanent.
-   * @returns false when the issue was already skipped and nothing changed.
+   * A skip counts as the user's own, which the vetter never overrides, unless
+   * `source` is "vetter".
+   * @returns false when the issue was already skipped. Skipping by hand again
+   * still renews the date, so save the state in that case too.
    */
   skipIssue(
     url: string,
@@ -1082,24 +1149,41 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       title?: string;
       reason?: string;
       permanent?: boolean;
+      source?: "vetter";
     },
   ): boolean {
     const existing = this.state.skippedIssues ?? [];
     const permanent = metadata?.permanent ?? true;
     const reason = metadata?.reason;
-    const skippedAt = new Date().toISOString();
+    const manual = metadata?.source !== "vetter";
     const key = url.toLowerCase();
     const hit = existing.find((s) => s.url.toLowerCase() === key);
+    const skippedAt = this.stampFor(
+      url,
+      hit?.skippedAt,
+      ...(this.state.savedResults ?? [])
+        .filter((r) => r.issueUrl.toLowerCase() === key)
+        .map((r) => r.lastSeenAt),
+    );
     if (hit) {
       // Upgrade a transient entry to permanent if a terminal reason is seen
       // later (e.g., issue gets closed after a closed-competing-PR skip was
       // recorded), and any vetter entry to a manual one: search() lets some
       // vetter skips through by their reason, so a manual skip must not keep
       // it (#407).
+      const wasManual = isManualSkip(hit);
       const upgrade =
-        permanent && (hit.permanent === false || (!reason && !!hit.reason));
-      if (!upgrade) return false;
-      hit.permanent = true;
+        (permanent && hit.permanent === false) || (manual && !wasManual);
+      if (!upgrade) {
+        if (manual) {
+          // Deciding again must outlive an unskip made elsewhere in between.
+          hit.skippedAt = skippedAt;
+          this.dirty = true;
+        }
+        return false;
+      }
+      hit.permanent = permanent || hit.permanent !== false;
+      hit.source = manual || wasManual ? "user" : "vetter";
       if (reason) hit.reason = reason;
       else delete hit.reason;
       // Bump skippedAt so the upgraded entry wins the gist merge over the
@@ -1116,6 +1200,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           title: metadata?.title ?? "",
           skippedAt,
           permanent,
+          source: manual ? "user" : "vetter",
           ...(reason ? { reason } : {}),
         },
       ];
@@ -1144,13 +1229,14 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * Remove a specific issue from the skip list.
    */
   unskipIssue(url: string): void {
-    const before = (this.state.skippedIssues ?? []).length;
     const key = url.toLowerCase();
-    this.state.skippedIssues = (this.state.skippedIssues ?? []).filter(
-      (s) => s.url.toLowerCase() !== key,
+    const isHit = (s: SkippedIssue) => s.url.toLowerCase() === key;
+    const skips = this.state.skippedIssues ?? [];
+    this.state.skippedIssues = skips.filter((s) => !isHit(s));
+    this.addTombstones(
+      "skipped",
+      skips.filter(isHit).map((s) => ({ url, at: s.skippedAt })),
     );
-    if (this.state.skippedIssues.length < before)
-      this.addTombstones("skipped", [url]);
     this.dirty = true;
   }
 
@@ -1160,7 +1246,10 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   clearSkippedIssues(): void {
     this.addTombstones(
       "skipped",
-      (this.state.skippedIssues ?? []).map((s) => s.url),
+      (this.state.skippedIssues ?? []).map((s) => ({
+        url: s.url,
+        at: s.skippedAt,
+      })),
     );
     this.state.skippedIssues = [];
     this.dirty = true;
@@ -1178,7 +1267,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   cullExpiredSkips(maxDays: number = 90): number {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - maxDays);
-    const culledUrls: string[] = [];
+    const culled: { url: string; at: string }[] = [];
     this.state.skippedIssues = (this.state.skippedIssues ?? []).filter((s) => {
       // Permanent entries are never culled.
       if (s.permanent !== false) return true;
@@ -1187,14 +1276,14 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         return true; // keep entries with invalid dates rather than silently dropping
       }
       if (d >= cutoff) return true;
-      culledUrls.push(s.url);
+      culled.push({ url: s.url, at: s.skippedAt });
       return false;
     });
-    if (culledUrls.length > 0) {
-      this.addTombstones("expired-skips", culledUrls);
+    if (culled.length > 0) {
+      this.addTombstones("expired-skips", culled);
       this.dirty = true;
     }
-    return culledUrls.length;
+    return culled.length;
   }
 
   // ── Persistence ─────────────────────────────────────────────────────
@@ -1220,6 +1309,16 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       this.state = mergeStates(this.state, loadLocalState());
       saveLocalState(this.state);
     });
+  }
+
+  /**
+   * Run a synchronous reload, change and checkpoint while no other process
+   * saves state.json. `fn` may return a promise, but only what it does before
+   * its first await is covered. Runs `fn` as is in the other modes, which do
+   * not save that file and may have no writable home folder.
+   */
+  withLocalLock<T>(fn: () => T): T {
+    return this.persistLocal ? withStateLock(fn) : fn();
   }
 
   /**

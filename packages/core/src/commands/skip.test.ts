@@ -129,6 +129,29 @@ describe("skip command", () => {
       expect(state.skippedIssues).toHaveLength(1);
     });
 
+    it("saves the new date when a skip is repeated", async () => {
+      const url = "https://github.com/owner/repo/issues/1";
+      const state = ScoutStateSchema.parse({ version: 1 });
+      state.skippedIssues = [
+        {
+          url,
+          repo: "owner/repo",
+          number: 1,
+          title: "t",
+          skippedAt: "2026-06-01T00:00:00.000Z",
+          permanent: true,
+        },
+      ];
+      await setMockState(structuredClone(state));
+
+      expect((await runSkip({ issueUrl: url, state })).alreadySkipped).toBe(
+        true,
+      );
+
+      const [entry] = (await getMockState()).skippedIssues;
+      expect(entry.skippedAt > "2026-06-02").toBe(true);
+    });
+
     it("makes a skip the vetter recorded permanent (#407)", async () => {
       const url = "https://github.com/owner/repo/issues/1";
       const state = ScoutStateSchema.parse({ version: 1 });

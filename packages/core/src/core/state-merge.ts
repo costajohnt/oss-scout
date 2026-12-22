@@ -22,6 +22,7 @@ type Tombstone = ScoutState["tombstones"][number];
 
 /** The lists a deletion can be for. See `tombstones` in ScoutStateSchema. */
 export type TombstoneList =
+  | "closed"
   | "saved"
   | "skipped"
   | "expired-skips"
@@ -36,25 +37,43 @@ export function tombstoneKey(list: string | undefined, url: string): string {
 }
 
 /**
- * Merge tombstones from both sides (newest removedAt per list and URL wins)
- * and drop any older than the TTL so the list cannot grow without bound
+ * The current time, or just after the latest of `earlier` when a machine with
+ * a fast clock wrote that: the change being stamped is the later one, and a
+ * merge must see it that way.
+ */
+export function stampAfter(...earlier: (string | undefined)[]): string {
+  const times = earlier
+    .map((t) => Date.parse(t ?? ""))
+    .filter((t) => Number.isFinite(t));
+  return new Date(
+    Math.max(Date.now(), ...times.map((t) => t + 1)),
+  ).toISOString();
+}
+
+/**
+ * Drop tombstones older than the TTL so the list cannot grow without bound
  * (#117).
  */
-function mergeTombstones(local: ScoutState, remote: ScoutState): Tombstone[] {
+export function withoutExpired(tombstones: Tombstone[]): Tombstone[] {
   const cutoff = Date.now() - TOMBSTONE_TTL_MS;
-  const byKey = new Map<string, Tombstone>();
-  for (const t of [...(local.tombstones ?? []), ...(remote.tombstones ?? [])]) {
-    const key = tombstoneKey(t.list, t.url);
-    const existing = byKey.get(key);
-    if (!existing || t.removedAt > existing.removedAt) byKey.set(key, t);
-  }
-  return [...byKey.values()].filter((t) => {
+  return tombstones.filter((t) => {
     // An unparseable removedAt is dropped: keeping it (the old behavior)
     // made it immortal — it never aged past the TTL and, compared lexically
     // in deletionCheck, suppressed its URL on every merge forever (#292).
     const ts = new Date(t.removedAt).getTime();
     return Number.isFinite(ts) && ts >= cutoff;
   });
+}
+
+/** Merge tombstones from both sides: newest removedAt per list and URL wins. */
+function mergeTombstones(local: ScoutState, remote: ScoutState): Tombstone[] {
+  const byKey = new Map<string, Tombstone>();
+  for (const t of [...(local.tombstones ?? []), ...(remote.tombstones ?? [])]) {
+    const key = tombstoneKey(t.list, t.url);
+    const existing = byKey.get(key);
+    if (!existing || t.removedAt > existing.removedAt) byKey.set(key, t);
+  }
+  return withoutExpired([...byKey.values()]);
 }
 
 /**
@@ -125,7 +144,12 @@ export function applyPreferences(
   state: ScoutState,
   updates: Partial<ScoutPreferences>,
 ): void {
-  const now = new Date().toISOString();
+  const known = state.preferenceTimestamps;
+  const now = stampAfter(
+    state.preferencesUpdatedAt,
+    known?.asOf,
+    ...Object.keys(updates).map((key) => known?.keys[key]),
+  );
   // Write down the inferred timestamps before the newer asOf hides them.
   const keys: Record<string, string> = {};
   for (const key of preferenceKeys(state)) {
@@ -138,14 +162,27 @@ export function applyPreferences(
   state.preferenceTimestamps = { asOf: now, keys };
 }
 
+/**
+ * Which value to keep when both sides carry the same timestamp for a key. That
+ * happens when an older binary overwrote the preferences with its own defaults
+ * and left the timestamps alone, so a default loses. Otherwise any fixed order
+ * will do, as long as every machine picks the same value.
+ *
+ * Known limitation: an older binary that resets a single key to its default
+ * leaves exactly the same traces, so that reset is undone.
+ */
+function localWinsTie(key: string, local: unknown, remote: unknown): boolean {
+  const isDefault = (value: unknown) =>
+    isDeepStrictEqual(value, DEFAULT_PREFERENCES[key]);
+  if (isDefault(local) !== isDefault(remote)) return isDefault(remote);
+  return (JSON.stringify(local) ?? "") > (JSON.stringify(remote) ?? "");
+}
+
 /** Take each preference from the side that set it last (#405). */
 function mergePreferences(
   local: ScoutState,
   remote: ScoutState,
 ): Pick<ScoutState, "preferences" | "preferenceTimestamps"> {
-  // Equal timestamps with different values mean an older binary overwrote one
-  // side's value and left its timestamp behind; trust the other side.
-  const localWinsTies = hasUnstampedEdit(remote) && !hasUnstampedEdit(local);
   const preferences: Record<string, unknown> = {};
   const keys: Record<string, string> = {};
   for (const key of new Set([
@@ -156,7 +193,7 @@ function mergePreferences(
     const remoteAt = preferenceSetAt(remote, key);
     const localWins =
       localAt === remoteAt
-        ? localWinsTies
+        ? localWinsTie(key, local.preferences[key], remote.preferences[key])
         : remoteAt === undefined ||
           (localAt !== undefined && localAt > remoteAt);
     const value = (localWins ? local : remote).preferences[key];
@@ -199,12 +236,7 @@ const MERGE_RULES: {
       local.preferencesUpdatedAt,
       remote.preferencesUpdatedAt,
     ),
-  repoScores: (local, remote) =>
-    withoutDoubleCounts(
-      mergeRepoScores(local.repoScores, remote.repoScores),
-      local,
-      remote,
-    ),
+  repoScores: mergeRepoScores,
   starredRepos: mergeStarredRepos,
   starredReposLastFetched: (local, remote) =>
     pickFresherTimestamp(
@@ -212,27 +244,21 @@ const MERGE_RULES: {
       remote.starredReposLastFetched,
     ),
   mergedPRs: (local, remote) => unionByUrl(local.mergedPRs, remote.mergedPRs),
-  // Closed, reopened and merged is merged, also when the other side still has
-  // the earlier closure (#440).
-  closedPRs: (local, remote) => {
-    const mergedUrls = new Set(
-      [...local.mergedPRs, ...remote.mergedPRs].map((p) => p.url),
-    );
-    return unionByUrl(local.closedPRs, remote.closedPRs).filter(
-      (p) => !mergedUrls.has(p.url),
-    );
-  },
+  closedPRs: mergeClosedPRs,
   // A resolved PR must never reappear as open. openPRs removals carry no
   // tombstone, so the plain union resurrected PRs that sync had just
   // recorded as merged/closed — in local mode this meant openPRs could
   // never shrink and every sync re-checked every resolved PR forever
-  // (#303). Presence in either side's mergedPRs/closedPRs is authoritative
-  // removal; this also self-heals states corrupted before the fix.
+  // (#303). Presence in either side's mergedPRs, or in closedPRs without a
+  // later reopening, is authoritative removal; this also self-heals states
+  // corrupted before the fix.
   openPRs: (local, remote) => {
     const resolvedUrls = new Set(
-      [local, remote].flatMap((s) =>
-        [...s.mergedPRs, ...s.closedPRs].map((p) => p.url),
-      ),
+      [
+        ...local.mergedPRs,
+        ...remote.mergedPRs,
+        ...mergeClosedPRs(local, remote),
+      ].map((p) => p.url),
     );
     return unionByUrl(local.openPRs ?? [], remote.openPRs ?? []).filter(
       (p) => !resolvedUrls.has(p.url),
@@ -338,51 +364,76 @@ function mergeSearchRotation(
 }
 
 /**
- * Recount repos where a PR is closed in one place and merged in another. The
- * winning score may predate the merge, or come from a state written before
- * #440 that counted such a PR twice.
+ * Union, without PRs that were reopened since ("closed" tombstone) or merged,
+ * also when the other side still has the earlier closure (#440).
  */
-function withoutDoubleCounts(
-  scores: Record<string, RepoScore>,
+function mergeClosedPRs(
   local: ScoutState,
   remote: ScoutState,
-): Record<string, RepoScore> {
-  const mergedPRs = unionByUrl(local.mergedPRs, remote.mergedPRs);
-  const mergedUrls = new Set(mergedPRs.map((p) => p.url));
-  const closedPRs = unionByUrl(local.closedPRs, remote.closedPRs);
-  const repoOf = (p: { url: string }) => extractRepoFromUrl(p.url);
-  const repos = new Set(
-    closedPRs.filter((p) => mergedUrls.has(p.url)).map(repoOf),
+): ScoutState["closedPRs"] {
+  const mergedUrls = new Set(
+    [...local.mergedPRs, ...remote.mergedPRs].map((p) => p.url),
   );
-  for (const repo of repos) {
-    if (!repo || !scores[repo]) continue;
-    const recounted = {
-      ...scores[repo],
-      // A host can report merges it did not record one by one.
-      mergedPRCount: Math.max(
-        scores[repo].mergedPRCount,
-        mergedPRs.filter((p) => repoOf(p) === repo).length,
+  const isDeleted = deletionCheck(local, remote);
+  return unionByUrl(local.closedPRs, remote.closedPRs).filter(
+    (p) => !mergedUrls.has(p.url) && !isDeleted("closed", p.url, p.closedAt),
+  );
+}
+
+function rescored(score: RepoScore, changes: Partial<RepoScore>): RepoScore {
+  const updated = { ...score, ...changes };
+  return { ...updated, score: calculateRepoScore(updated) };
+}
+
+function groupByRepo<T extends { url: string }>(prs: T[]): Map<string, T[]> {
+  const byRepo = new Map<string, T[]>();
+  for (const pr of prs) {
+    const repo = extractRepoFromUrl(pr.url);
+    if (repo) byRepo.set(repo, [...(byRepo.get(repo) ?? []), pr]);
+  }
+  return byRepo;
+}
+
+/**
+ * One side's scores without the closures it counted that the merge drops.
+ * Subtracted rather than recounted, because a host can report PRs that it did
+ * not record one by one.
+ */
+function withoutDroppedClosures(
+  state: ScoutState,
+  closedUrls: Set<string>,
+): Record<string, RepoScore> {
+  // Null prototype: repo names are parsed record keys, so a "__proto__" key
+  // must land as an own property, not a prototype assignment.
+  const scores: Record<string, RepoScore> = Object.assign(
+    Object.create(null),
+    state.repoScores,
+  );
+  const dropped = groupByRepo(
+    state.closedPRs.filter((p) => !closedUrls.has(p.url)),
+  );
+  for (const [repo, prs] of dropped) {
+    if (!scores[repo]) continue;
+    scores[repo] = rescored(scores[repo], {
+      closedWithoutMergeCount: Math.max(
+        0,
+        scores[repo].closedWithoutMergeCount - prs.length,
       ),
-      closedWithoutMergeCount: closedPRs.filter(
-        (p) => repoOf(p) === repo && !mergedUrls.has(p.url),
-      ).length,
-    };
-    scores[repo] = { ...recounted, score: calculateRepoScore(recounted) };
+    });
   }
   return scores;
 }
 
 function mergeRepoScores(
-  local: Record<string, RepoScore>,
-  remote: Record<string, RepoScore>,
+  local: ScoutState,
+  remote: ScoutState,
 ): Record<string, RepoScore> {
-  // Null prototype: repo names are parsed record keys, so a "__proto__" key
-  // must land as an own property, not a prototype assignment.
-  const merged: Record<string, RepoScore> = Object.assign(
-    Object.create(null),
-    local,
-  );
-  for (const [repo, remoteScore] of Object.entries(remote)) {
+  const closedPRs = mergeClosedPRs(local, remote);
+  const closedUrls = new Set(closedPRs.map((p) => p.url));
+  const merged = withoutDroppedClosures(local, closedUrls);
+  for (const [repo, remoteScore] of Object.entries(
+    withoutDroppedClosures(remote, closedUrls),
+  )) {
     const localScore = merged[repo];
     if (!localScore) {
       merged[repo] = remoteScore;
@@ -399,6 +450,33 @@ function mergeRepoScores(
           : remoteActivity > localActivity;
       merged[repo] = remoteWins ? remoteScore : localScore;
     }
+  }
+
+  // Each side counted only its own PRs, so the winner can be short of PRs
+  // that the other side recorded.
+  const mergedByRepo = groupByRepo(
+    unionByUrl(local.mergedPRs, remote.mergedPRs),
+  );
+  const closedByRepo = groupByRepo(closedPRs);
+  for (const [repo, score] of Object.entries(merged)) {
+    const mergedPRs = mergedByRepo.get(repo) ?? [];
+    const closedCount = closedByRepo.get(repo)?.length ?? 0;
+    if (
+      mergedPRs.length <= score.mergedPRCount &&
+      closedCount <= score.closedWithoutMergeCount
+    ) {
+      continue;
+    }
+    merged[repo] = rescored(score, {
+      mergedPRCount: Math.max(score.mergedPRCount, mergedPRs.length),
+      closedWithoutMergeCount: Math.max(
+        score.closedWithoutMergeCount,
+        closedCount,
+      ),
+      lastMergedAt: mergedPRs
+        .map((p) => p.mergedAt)
+        .reduce(pickFresherTimestamp, score.lastMergedAt),
+    });
   }
   return merged;
 }
@@ -438,15 +516,34 @@ function mergeSavedResults(
       item.lastSeenAt > existing.lastSeenAt
         ? [item, existing]
         : [existing, item];
-    // Only vet-list records a status, so the newer copy may not have one.
     merged.set(
       item.issueUrl,
-      newer.lastStatus || !older.lastStatus
-        ? newer
-        : { ...newer, lastStatus: older.lastStatus },
+      hasLaterStatus(older, newer)
+        ? {
+            ...newer,
+            lastStatus: older.lastStatus,
+            lastStatusAt: older.lastStatusAt,
+          }
+        : newer,
     );
   }
   return [...merged.values()];
+}
+
+/**
+ * Whether the `older` copy of a result has the later vet-list status. Only
+ * vet-list records one, without touching lastSeenAt, so it is dated
+ * separately. Undated ones go by lastSeenAt, then by a fixed order, so that
+ * all machines settle on the same status.
+ */
+function hasLaterStatus(older: SavedCandidate, newer: SavedCandidate): boolean {
+  if (!older.lastStatus || !newer.lastStatus) return !!older.lastStatus;
+  const olderAt = older.lastStatusAt ?? "";
+  const newerAt = newer.lastStatusAt ?? "";
+  if (olderAt !== newerAt) return olderAt > newerAt;
+  return (
+    older.lastSeenAt === newer.lastSeenAt && older.lastStatus > newer.lastStatus
+  );
 }
 
 function isTemporarySkip(skip: SkippedIssue): boolean {
@@ -454,8 +551,12 @@ function isTemporarySkip(skip: SkippedIssue): boolean {
   return skip.permanent === false;
 }
 
-/** True for the user's own skip; the vetter always records a reason (#343). */
+/**
+ * True for a skip that the user or a host asked for. Entries from before
+ * `source` existed go by the reason, which the vetter always records (#343).
+ */
 export function isManualSkip(skip: SkippedIssue): boolean {
+  if (skip.source) return skip.source !== "vetter";
   return !isTemporarySkip(skip) && !skip.reason;
 }
 
@@ -466,7 +567,8 @@ function skipRank(skip: SkippedIssue): number {
 
 /**
  * Union by URL. A permanent skip is never replaced by a temporary one (#445),
- * nor a manual one by the vetter's; otherwise the newer entry wins. Deletions
+ * nor a manual one by the vetter's; otherwise the newer entry wins. A vetter
+ * skip also loses to a result the vetter saved later. Deletions
  * are applied to each copy first, so removing a permanent skip still removes
  * it, and a newer temporary copy is judged on its own.
  */
@@ -475,6 +577,14 @@ function mergeSkippedIssues(
   remote: ScoutState,
 ): SkippedIssue[] {
   const isDeleted = deletionCheck(local, remote);
+  const lastSeen = new Map<string, string>();
+  for (const r of [
+    ...(local.savedResults ?? []),
+    ...(remote.savedResults ?? []),
+  ]) {
+    const key = r.issueUrl.toLowerCase();
+    if (!(lastSeen.get(key)! >= r.lastSeenAt)) lastSeen.set(key, r.lastSeenAt);
+  }
   const merged = new Map<string, SkippedIssue>();
   for (const item of [
     ...(local.skippedIssues ?? []),
@@ -489,7 +599,8 @@ function mergeSkippedIssues(
     }
     if (
       !isManualSkip(item) &&
-      isDeleted("vetter-skips", item.url, item.skippedAt)
+      (isDeleted("vetter-skips", item.url, item.skippedAt) ||
+        lastSeen.get(item.url.toLowerCase())! > item.skippedAt)
     ) {
       continue;
     }

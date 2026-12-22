@@ -7,7 +7,6 @@ import {
   validateGitHubUrl,
   validateUrl,
   applyPreferenceField,
-  withStateLock,
   SORTED_PREFERENCE_KEYS,
 } from "@oss-scout/core";
 
@@ -417,17 +416,21 @@ export function registerTools(server: McpServer, scout: OssScout): void {
               title: saved.title,
             }
           : undefined;
-        // False only for an existing manual skip: one the vetter recorded is
-        // made permanent (#407).
-        if (!scout.skipIssue(issueUrl!, metadata)) {
+        // False only for an existing manual skip, whose date is renewed: one
+        // the vetter recorded is made permanent (#407).
+        const isNew = scout.skipIssue(issueUrl!, metadata);
+        const synced = await scout.checkpoint();
+        const syncNote = synced ? "" : " (warning: failed to persist to disk)";
+        if (!isNew) {
           return {
             content: [
-              { type: "text", text: `Already in skip list: ${issueUrl}` },
+              {
+                type: "text",
+                text: `Already in skip list: ${issueUrl}${syncNote}`,
+              },
             ],
           };
         }
-        const synced = await scout.checkpoint();
-        const syncNote = synced ? "" : " (warning: failed to persist to disk)";
         return {
           content: [{ type: "text", text: `Skipped: ${issueUrl}${syncNote}` }],
         };
@@ -460,7 +463,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
     // Locked from the reload to the save, which checkpoint() does in local mode
     // before it first awaits: "+x" from two processes must not undo each other.
     async ({ key, value }) =>
-      withStateLock(async () => {
+      scout.withLocalLock(async () => {
         scout.reloadLocal();
         // Parse + validate via the shared field map so the CLI and MCP stay in
         // lockstep, including the +/- array syntax and the scope special case

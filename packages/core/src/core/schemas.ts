@@ -159,8 +159,14 @@ export const SkippedIssueSchema = z.looseObject({
   number: z.number(),
   title: z.string(),
   skippedAt: z.string(),
-  /** Why it was skipped: the vetter's reasons, or absent for a manual skip (#343). */
+  /** Why it was skipped: the vetter's reasons, or what a host passed (#343). */
   reason: z.string().optional(),
+  /**
+   * Who skipped it: "vetter", or "user" for a manual skip or a host's. Absent
+   * in older entries; read it through isManualSkip in state-merge.ts. A plain
+   * string, so a value from a newer binary still loads.
+   */
+  source: z.string().optional(),
   /**
    * Whether this entry is permanent. Manual skips are permanent (true); vetter-
    * derived skips for transient conditions (linked PR closed, own PR in flight,
@@ -199,6 +205,8 @@ export const SavedCandidateSchema = z.looseObject({
   lastStatus: z
     .enum(["still_available", "claimed", "closed", "has_pr"])
     .optional(),
+  /** When lastStatus was recorded. Absent in older state. */
+  lastStatusAt: z.string().optional(),
 });
 
 // ── Scout preferences schema ────────────────────────────────────────
@@ -348,7 +356,8 @@ export const ScoutStateSchema = z.looseObject({
         url: z.string(),
         removedAt: z.string(),
         /**
-         * Which list the deletion is for (#445): "saved", "skipped",
+         * Which list the deletion is for (#445): "saved", "skipped", "closed"
+         * (a closed PR that was reopened),
          * "expired-skips" (only temporary skips) or "vetter-skips" (any skip
          * the vetter recorded, never a manual one). Absent in older state and
          * read as "saved". A plain string, so a value from a newer binary
