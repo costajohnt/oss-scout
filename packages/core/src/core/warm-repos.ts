@@ -113,32 +113,10 @@ interface RepoNode {
   issues: { nodes: (IssueNode | null)[] | null } | null;
 }
 
-type BatchResponse = Record<string, RepoNode | null | undefined>;
+type BatchResponse<N> = Record<string, N | null | undefined>;
 
-/**
- * Query one batch. Returns whatever aliases resolved plus the aliases GitHub
- * reported as gone or forbidden (which a retry cannot fix). Throws when
- * nothing resolved or the points bucket is exhausted.
- *
- * `noRetry` turns off octokit's own retries (three, with 1s, 4s and 9s of
- * backoff) for this query.
- */
-async function queryRepos(
-  octokit: Octokit,
-  repos: string[],
-  noRetry = false,
-): Promise<{ data: BatchResponse; permanent: Set<string> }> {
-  const varDefs: string[] = [];
-  const selections: string[] = [];
-  const variables: Record<string, string> = {};
-  repos.forEach((fullName, i) => {
-    const [owner, name] = fullName.split("/") as [string, string];
-    varDefs.push(`$o${i}: String!, $n${i}: String!`);
-    variables[`o${i}`] = owner;
-    variables[`n${i}`] = name;
-    selections.push(
-      `r${i}: repository(owner: $o${i}, name: $n${i}) {
-        nameWithOwner
+/** Fields the warm-repo listing reads from each repository. */
+const WARM_REPO_FIELDS = `nameWithOwner
         isArchived
         stargazerCount
         issues(first: ${ISSUES_PER_REPO}, states: OPEN, orderBy: { field: CREATED_AT, direction: DESC }) {
@@ -154,7 +132,34 @@ async function queryRepos(
             labels(first: 10) { nodes { name } }
             closedByPullRequestsReferences(first: 1, includeClosedPrs: false) { totalCount }
           }
-        }
+        }`;
+
+/**
+ * Query `fields` of one batch of repositories, aliased r0, r1 and so on.
+ * Returns whatever aliases resolved plus the error type GitHub reported for
+ * the others (a retry cannot fix PERMANENT_ERROR_TYPES). Throws when
+ * nothing resolved or the points bucket is exhausted.
+ *
+ * `noRetry` turns off octokit's own retries (three, with 1s, 4s and 9s of
+ * backoff) for this query.
+ */
+export async function queryRepos<N>(
+  octokit: Octokit,
+  repos: string[],
+  fields: string,
+  noRetry = false,
+): Promise<{ data: BatchResponse<N>; errorTypes: Map<string, string> }> {
+  const varDefs: string[] = [];
+  const selections: string[] = [];
+  const variables: Record<string, string> = {};
+  repos.forEach((fullName, i) => {
+    const [owner, name] = fullName.split("/") as [string, string];
+    varDefs.push(`$o${i}: String!, $n${i}: String!`);
+    variables[`o${i}`] = owner;
+    variables[`n${i}`] = name;
+    selections.push(
+      `r${i}: repository(owner: $o${i}, name: $n${i}) {
+        ${fields}
       }`,
     );
   });
@@ -162,26 +167,24 @@ async function queryRepos(
 
   try {
     return {
-      data: await octokit.graphql<BatchResponse>(query, {
+      data: await octokit.graphql<BatchResponse<N>>(query, {
         ...variables,
         ...(noRetry ? { request: { retries: 0 } } : {}),
       }),
-      permanent: new Set(),
+      errorTypes: new Map(),
     };
   } catch (err) {
     // octokit attaches the aliases that did resolve to `.data` when only part
     // of the batch errored.
-    const partial = (err as { data?: BatchResponse | null }).data;
+    const partial = (err as { data?: BatchResponse<N> | null }).data;
     if (!partial || isRateLimitError(err)) throw err;
     const gqlErrors =
       (err as { errors?: Array<{ type?: string; path?: unknown[] }> }).errors ??
       [];
     return {
       data: partial,
-      permanent: new Set(
-        gqlErrors
-          .filter((e) => PERMANENT_ERROR_TYPES.has(e.type ?? ""))
-          .map((e) => String(e.path?.[0])),
+      errorTypes: new Map(
+        gqlErrors.map((e) => [String(e.path?.[0]), e.type ?? ""]),
       ),
     };
   }
@@ -257,14 +260,23 @@ export async function listWarmRepoIssues(
     noRetry = false,
   ): Promise<string[] | null> => {
     try {
-      const { data, permanent } = await queryRepos(octokit, batch, noRetry);
+      const { data, errorTypes } = await queryRepos<RepoNode>(
+        octokit,
+        batch,
+        WARM_REPO_FIELDS,
+        noRetry,
+      );
       const retry: string[] = [];
       batch.forEach((repo, j) => {
         const found = takeableIssues(repo, data[`r${j}`], minStars);
         if (found) for (const issue of found) byUrl.set(issue.html_url, issue);
         // A repo that did not resolve next to others most likely lost out to
         // the per-query resource limit; alone it fits.
-        else if (batch.length > 1 && !permanent.has(`r${j}`)) retry.push(repo);
+        else if (
+          batch.length > 1 &&
+          !PERMANENT_ERROR_TYPES.has(errorTypes.get(`r${j}`) ?? "")
+        )
+          retry.push(repo);
         else failedRepos++;
       });
       return retry;

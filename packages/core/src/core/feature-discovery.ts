@@ -22,22 +22,43 @@ import {
   OssScoutError,
   rethrowIfFatal,
 } from "./errors.js";
-import { warn } from "./logger.js";
-import { sleep, extractRepoFromUrl } from "./utils.js";
+import { info, warn } from "./logger.js";
+import { extractRepoFromUrl } from "./utils.js";
 import { fetchRoadmapIssueRefs } from "./roadmap.js";
 import { cachedSearchIssues, interleaveArrays } from "./search-phases.js";
+import { queryRepos } from "./warm-repos.js";
 
 const MODULE = "feature-discovery";
 
-/** Pause between per-repo issue lists; GraphQL bills the points bucket, so a light pace is enough. */
-const INTER_REPO_DELAY_MS = 500;
+/**
+ * Anchor repos per GraphQL query. The throttling plugin sends one GraphQL
+ * request a second, so batching is what makes a long anchor list fast (#452).
+ * With 50 issues each, five of the busiest public repos stay within GitHub's
+ * per-query resource limit; 100 each does not.
+ */
+const REPOS_PER_QUERY = 5;
 
 /**
- * Open unassigned issues read per anchor repo, most recently updated first
- * (GitHub's page maximum). Labels are matched here, not in the query, because
- * GitHub can only filter on exact label names.
+ * Open unassigned issues read per anchor repo, most recently updated first.
+ * Labels are matched here, not in the query, because GitHub can only filter on
+ * exact label names.
  */
-const ISSUES_PER_REPO = 100;
+const ISSUES_PER_REPO = 50;
+
+/**
+ * Matches of one repo that count toward "enough to vet". A low number keeps
+ * one busy repo from ending the walk before the others are read.
+ */
+const MATCHES_COUNTED_PER_REPO = 3;
+
+/** Batches in a row without one readable repo before the walk gives up. */
+const MAX_DEAD_BATCHES = 2;
+
+/** Ceiling on issues vetted per run, whatever count is asked for. */
+const MAX_VETS = 60;
+
+/** Vets in flight at once, as in the search pipeline. */
+const VET_CONCURRENCY = 3;
 
 /** Minimum viability score for a feature candidate to surface — same as scout search. */
 const MIN_VIABILITY_SCORE = 40;
@@ -335,76 +356,81 @@ interface FeatureIssueNode {
   labels: { nodes: ({ name: string } | null)[] | null } | null;
 }
 
-interface FeatureIssuesResponse {
-  repository: {
-    issues: { nodes: (FeatureIssueNode | null)[] | null } | null;
-  } | null;
+interface FeatureRepoNode {
+  issues: { nodes: (FeatureIssueNode | null)[] | null } | null;
 }
 
-const FEATURE_ISSUES_QUERY = `query featureIssues($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    issues(first: ${ISSUES_PER_REPO}, states: OPEN, filterBy: { assignee: null }, orderBy: { field: UPDATED_AT, direction: DESC }) {
-      nodes {
-        number
-        url
-        title
-        createdAt
-        milestone { number }
-        comments { totalCount }
-        reactions { totalCount }
-        labels(first: 20) { nodes { name } }
-      }
-    }
-  }
-}`;
+const FEATURE_REPO_FIELDS = `issues(first: ${ISSUES_PER_REPO}, states: OPEN, filterBy: { assignee: null }, orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes {
+            number
+            url
+            title
+            createdAt
+            milestone { number }
+            comments { totalCount }
+            reactions { totalCount }
+            labels(first: 20) { nodes { name } }
+          }
+        }`;
 
 /**
- * Open, unassigned issues of one repo. GraphQL because the REST issues list
- * mixes in pull requests, which fill the page in a busy repo (#429). A repo
- * that no longer exists has no issues; any other failure throws.
+ * Open, unassigned issues of each repo, or the error that kept it from being
+ * read. GraphQL because the REST issues list mixes in pull requests, which
+ * fill the page in a busy repo (#429). A repo that no longer exists has no
+ * issues. A repo that failed next to others is read once more on its own, so
+ * one that breaks its query does not hide its neighbours.
  */
 async function listOpenIssues(
   octokit: Octokit,
-  owner: string,
-  name: string,
-): Promise<RawIssueItem[]> {
-  let data: FeatureIssuesResponse | undefined;
+  repos: string[],
+  isRetry = false,
+): Promise<Array<RawIssueItem[] | Error>> {
+  let data: Record<string, FeatureRepoNode | null | undefined> = {};
+  let errorTypes = new Map<string, string>();
+  let queryError: Error | null = null;
   try {
-    data = await octokit.graphql<FeatureIssuesResponse>(FEATURE_ISSUES_QUERY, {
-      owner,
-      name,
-    });
+    ({ data, errorTypes } = await queryRepos<FeatureRepoNode>(
+      octokit,
+      repos,
+      FEATURE_REPO_FIELDS,
+      isRetry,
+    ));
   } catch (err: unknown) {
     rethrowIfFatal(err);
-    const { data: partial, errors } = err as {
-      data?: FeatureIssuesResponse | null;
-      errors?: Array<{ type?: string }>;
-    };
-    if (errors?.some((e) => e.type === "NOT_FOUND")) {
-      warn(MODULE, `${owner}/${name} no longer exists: ${errorMessage(err)}`);
-      return [];
-    }
-    if (!partial?.repository?.issues?.nodes) throw err;
-    data = partial;
+    queryError = err instanceof Error ? err : new Error(String(err));
   }
-  const nodes = data?.repository?.issues?.nodes;
-  if (!nodes) throw new Error("GitHub returned no issue list");
-  return nodes.flatMap((n) =>
-    n
-      ? [
-          {
-            html_url: n.url,
-            title: n.title,
-            labels: (n.labels?.nodes ?? []).flatMap((l) => (l ? [l] : [])),
-            comments: n.comments.totalCount,
-            reactions: { total_count: n.reactions.totalCount },
-            milestone: n.milestone,
-            created_at: n.createdAt,
-            number: n.number,
-          },
-        ]
-      : [],
-  );
+
+  const results: Array<RawIssueItem[] | Error> = [];
+  for (const [i, repo] of repos.entries()) {
+    const type = errorTypes.get(`r${i}`);
+    const nodes = data[`r${i}`]?.issues?.nodes;
+    if (type === "NOT_FOUND") {
+      warn(MODULE, `${repo} no longer exists or is not visible to this token`);
+      results.push([]);
+    } else if (nodes && type === undefined) {
+      results.push(nodes.flatMap((n) => (n ? [toRawIssueItem(n)] : [])));
+    } else if (repos.length > 1 && type !== "FORBIDDEN") {
+      results.push(...(await listOpenIssues(octokit, [repo], true)));
+    } else {
+      results.push(
+        queryError ?? new Error(type ?? "GitHub returned no issue list"),
+      );
+    }
+  }
+  return results;
+}
+
+function toRawIssueItem(node: FeatureIssueNode): RawIssueItem {
+  return {
+    html_url: node.url,
+    title: node.title,
+    labels: (node.labels?.nodes ?? []).flatMap((l) => (l ? [l] : [])),
+    comments: node.comments.totalCount,
+    reactions: { total_count: node.reactions.totalCount },
+    milestone: node.milestone,
+    created_at: node.createdAt,
+    number: node.number,
+  };
 }
 
 /**
@@ -513,31 +539,37 @@ async function vetAndSplit(
 ): Promise<Omit<FeatureSearchResult, "anchorRepos">> {
   const passing: FeatureCandidate[] = [];
   const failures: unknown[] = [];
-  for (const { item, roadmapRefs } of items) {
-    let candidate: FeatureCandidate | null;
-    try {
-      candidate = await vetAndClassify(
-        item,
-        opts.vetter,
-        opts.minStars ?? 0,
-        roadmapRefs,
-      );
-    } catch (err: unknown) {
-      rethrowIfFatal(err);
-      warn(MODULE, `vet failed for ${item.html_url}: ${errorMessage(err)}`);
-      // Deleted since it was listed: a miss, not a sign of an outage.
-      const status = getHttpStatusCode(err);
-      if (status !== 404 && status !== 410) failures.push(err);
-      continue;
-    }
-    if (!candidate) continue;
-    if (candidate.recommendation === "skip") {
-      opts.onSkipped?.(candidate);
-      continue;
-    }
-    // Drop low-viability results — same threshold as scout search.
-    if (candidate.viabilityScore >= MIN_VIABILITY_SCORE) {
-      passing.push(candidate);
+  if (items.length > 0) info(MODULE, `Vetting ${items.length} issues...`);
+  for (let i = 0; i < items.length; i += VET_CONCURRENCY) {
+    const batch = items.slice(i, i + VET_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      batch.map(({ item, roadmapRefs }) =>
+        vetAndClassify(item, opts.vetter, opts.minStars ?? 0, roadmapRefs),
+      ),
+    );
+    for (const [j, outcome] of settled.entries()) {
+      if (outcome.status === "rejected") {
+        const err: unknown = outcome.reason;
+        rethrowIfFatal(err);
+        warn(
+          MODULE,
+          `vet failed for ${batch[j]!.item.html_url}: ${errorMessage(err)}`,
+        );
+        // Deleted since it was listed: a miss, not a sign of an outage.
+        const status = getHttpStatusCode(err);
+        if (status !== 404 && status !== 410) failures.push(err);
+        continue;
+      }
+      const candidate = outcome.value;
+      if (!candidate) continue;
+      if (candidate.recommendation === "skip") {
+        opts.onSkipped?.(candidate);
+        continue;
+      }
+      // Drop low-viability results — same threshold as scout search.
+      if (candidate.viabilityScore >= MIN_VIABILITY_SCORE) {
+        passing.push(candidate);
+      }
     }
   }
 
@@ -588,27 +620,56 @@ export async function discoverFeatures(
   > = [];
   const failures: unknown[] = [];
 
-  for (let i = 0; i < anchorRepos.length; i++) {
-    if (i > 0) await sleep(INTER_REPO_DELAY_MS);
-    const [owner, repo] = anchorRepos[i].split("/");
-    // Issues list and roadmap fetch run in parallel — roadmap scraping (#95)
-    // adds at most one extra GET per anchor repo and the result is reused
-    // across every issue in this loop iteration.
-    try {
-      const [issues, roadmapRefs] = await Promise.all([
-        listOpenIssues(opts.octokit, owner, repo),
-        fetchRoadmapIssueRefs(opts.octokit, owner, repo),
-      ]);
-      perRepo.push(
-        issues.filter(includeIssue).map((item) => ({ item, roadmapRefs })),
-      );
-    } catch (err: unknown) {
-      rethrowIfFatal(err);
-      warn(
-        MODULE,
-        `failed to list issues for ${anchorRepos[i]}: ${errorMessage(err)}`,
-      );
-      failures.push(err);
+  // Three vets per wanted result leaves room for rejects.
+  const maxToVet = Math.min(Math.max(opts.count * 3, 10), MAX_VETS);
+  let reposRead = 0;
+  let matchesCounted = 0;
+  let deadBatches = 0;
+
+  info(MODULE, `Reading issues in ${anchorRepos.length} anchor repos...`);
+  while (reposRead < anchorRepos.length && matchesCounted < maxToVet) {
+    const batch = anchorRepos.slice(reposRead, reposRead + REPOS_PER_QUERY);
+    const lists = await listOpenIssues(opts.octokit, batch);
+    const batchFailures: Error[] = [];
+    const matches = await Promise.all(
+      lists.map(async (list, j) => {
+        if (list instanceof Error) {
+          warn(
+            MODULE,
+            `failed to list issues for ${batch[j]}: ${errorMessage(list)}`,
+          );
+          batchFailures.push(list);
+          return [];
+        }
+        const items = list.filter(includeIssue);
+        if (items.length === 0) return [];
+        // Roadmap scraping (#95) is only worth its probes for a repo with
+        // something to classify; the refs serve every issue of that repo.
+        const [owner, repo] = batch[j]!.split("/");
+        const roadmapRefs = await fetchRoadmapIssueRefs(
+          opts.octokit,
+          owner!,
+          repo!,
+        );
+        return items.map((item) => ({ item, roadmapRefs }));
+      }),
+    );
+    perRepo.push(...matches);
+    failures.push(...batchFailures);
+    reposRead += batch.length;
+    for (const m of matches) {
+      matchesCounted += Math.min(m.length, MATCHES_COUNTED_PER_REPO);
+    }
+    info(
+      MODULE,
+      `Read ${reposRead} of ${anchorRepos.length} anchor repos, ${perRepo.flat().length} feature issues found`,
+    );
+    deadBatches = batchFailures.length === batch.length ? deadBatches + 1 : 0;
+    if (deadBatches >= MAX_DEAD_BATCHES) {
+      // The API is down; the repos not tried count as failed too.
+      const last = batchFailures[batchFailures.length - 1];
+      failures.push(...anchorRepos.slice(reposRead).map(() => last));
+      reposRead = anchorRepos.length;
     }
   }
 
@@ -616,14 +677,10 @@ export async function discoverFeatures(
     "list issues in",
     "anchor repos",
     failures,
-    anchorRepos.length,
+    reposRead,
   );
-  // One repo can now list a hundred matches, so bound the vetting and take
-  // turns between repos: no single one uses up the vets.
-  const toVet = interleaveArrays(perRepo).slice(
-    0,
-    Math.max(DEFAULT_MAX_TO_VET, opts.count * 2),
-  );
+  // The repos take turns, so no single one uses up the vets.
+  const toVet = interleaveArrays(perRepo).slice(0, maxToVet);
   return {
     ...(await vetAndSplit(toVet, opts, NO_RESULTS_MESSAGE, [note])),
     anchorRepos,
@@ -657,7 +714,7 @@ export interface DiscoverFeaturesBroadOptions {
   onSkipped?: (candidate: FeatureCandidate) => void;
 }
 
-const DEFAULT_MAX_TO_VET = 30;
+const DEFAULT_BROAD_MAX_TO_VET = 30;
 
 /**
  * Build a GitHub Search query for cross-repo feature discovery.
@@ -751,7 +808,7 @@ export async function discoverFeaturesBroad(
     excludeRepos: opts.excludeRepos,
     excludeOrgs: opts.excludeOrgs,
   });
-  const maxToVet = opts.maxToVet ?? DEFAULT_MAX_TO_VET;
+  const maxToVet = opts.maxToVet ?? DEFAULT_BROAD_MAX_TO_VET;
 
   // cachedSearchIssues pays the budget tracker and the 15-minute search
   // cache; this was previously the only Search API call in the pipeline

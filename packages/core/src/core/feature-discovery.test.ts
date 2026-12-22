@@ -76,25 +76,42 @@ interface ListedIssue {
   number?: number;
 }
 
-/** The GraphQL answer for one anchor repo's issue list. */
-const issueList = (issues: ListedIssue[]) => ({
-  repository: {
-    issues: {
-      nodes: issues.map((i) => ({
-        number: i.number ?? 1,
-        url: i.html_url,
-        title: i.title,
-        createdAt: i.created_at ?? "",
-        milestone: i.milestone ?? null,
-        comments: { totalCount: i.comments ?? 0 },
-        reactions: { totalCount: i.reactions?.total_count ?? 0 },
-        labels: { nodes: i.labels },
-      })),
-    },
-  },
-});
-const listing = (issues: ListedIssue[]) =>
-  vi.fn().mockResolvedValue(issueList(issues));
+/**
+ * A graphql mock that answers the aliased batch query repo by repo. An Error
+ * becomes a GraphQL error of that type on the repo's alias.
+ */
+const listBy = (answer: (repo: string) => ListedIssue[] | Error) =>
+  vi.fn(async (_query: string, vars: Record<string, string>) => {
+    const data: Record<string, unknown> = {};
+    const errors: object[] = [];
+    for (let r = 0; vars[`o${r}`] !== undefined; r++) {
+      const issues = answer(`${vars[`o${r}`]}/${vars[`n${r}`]}`);
+      if (issues instanceof Error) {
+        data[`r${r}`] = null;
+        errors.push({ type: issues.message, path: [`r${r}`] });
+        continue;
+      }
+      data[`r${r}`] = {
+        issues: {
+          nodes: issues.map((i) => ({
+            number: i.number ?? 1,
+            url: i.html_url,
+            title: i.title,
+            createdAt: i.created_at ?? "",
+            milestone: i.milestone ?? null,
+            comments: { totalCount: i.comments ?? 0 },
+            reactions: { totalCount: i.reactions?.total_count ?? 0 },
+            labels: { nodes: i.labels },
+          })),
+        },
+      };
+    }
+    if (errors.length > 0) {
+      throw Object.assign(new Error("GraphQL error"), { data, errors });
+    }
+    return data;
+  });
+const listing = (issues: ListedIssue[]) => listBy(() => issues);
 
 describe("resolveAnchorRepos", () => {
   it("returns empty array when no scores meet threshold", () => {
@@ -411,7 +428,7 @@ describe("discoverFeatures orchestrator", () => {
       (c: [string, { owner: string; name: string }]) => c[1],
     );
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ owner: "good", name: "repo" });
+    expect(calls[0]).toEqual({ o0: "good", n0: "repo" });
   });
 
   it("returns no-results message when anchors exist but no feature issues found", async () => {
@@ -523,16 +540,13 @@ describe("discoverFeatures orchestrator", () => {
 
   it("drops anchor candidates below minStars and keeps unknown-star ones", async () => {
     const octokit = {
-      graphql: vi.fn(
-        async (_query: string, { owner, name }: Record<string, string>) =>
-          issueList([
-            {
-              html_url: `https://github.com/${owner}/${name}/issues/1`,
-              title: "enhancement",
-              labels: [{ name: "enhancement" }],
-            },
-          ]),
-      ),
+      graphql: listBy((repo) => [
+        {
+          html_url: `https://github.com/${repo}/issues/1`,
+          title: "enhancement",
+          labels: [{ name: "enhancement" }],
+        },
+      ]),
     } as never;
     const health: Record<string, object> = {
       small: { stargazersCount: 80 },
@@ -862,7 +876,13 @@ describe("discoverFeatures orchestrator", () => {
   it("propagates 401 from roadmap fetch", async () => {
     const auth401 = Object.assign(new Error("unauth"), { status: 401 });
     const octokit = {
-      graphql: listing([]),
+      graphql: listing([
+        {
+          html_url: "https://github.com/a/b/issues/1",
+          title: "t",
+          labels: [{ name: "enhancement" }],
+        },
+      ]),
       repos: {
         getContent: vi.fn().mockRejectedValue(auth401),
       },
@@ -1212,24 +1232,27 @@ describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
   });
 
   it("returns what the other repos hold when one fails, and says so", async () => {
-    const graphql = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("502"))
-      .mockResolvedValueOnce(issueList([issue(1, "enhancement")]));
+    const graphql = listBy((repo) =>
+      repo === "a/b"
+        ? new Error("RESOURCE_LIMITS_EXCEEDED")
+        : [issue(1, "enhancement")],
+    );
     const result = await run(graphql);
     expect(result.quickWins).toHaveLength(1);
     expect(result.message).toContain(
       "Could not list issues in 1 of 2 anchor repos",
     );
+    // The failed repo was tried again on its own.
+    expect(graphql.mock.calls.map((c) => c[1])).toEqual([
+      { o0: "a", n0: "b", o1: "c", n1: "d" },
+      { o0: "a", n0: "b", request: { retries: 0 } },
+    ]);
   });
 
   it("treats a deleted anchor repo as empty, not as an outage", async () => {
-    const gone = Object.assign(new Error("Could not resolve"), {
-      errors: [{ type: "NOT_FOUND" }],
-      data: { repository: null },
-    });
-    const result = await run(vi.fn().mockRejectedValue(gone));
+    const result = await run(listBy(() => new Error("NOT_FOUND")));
     expect(result.message).toContain("No open feature opportunities");
+    expect(result.message).not.toContain("Could not");
   });
 
   it("throws when every vet fails", async () => {
@@ -1246,12 +1269,11 @@ describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
   it("does not return an issue the vetter ruled out, and reports it", async () => {
     const onSkipped = vi.fn();
     const result = await run(
-      vi
-        .fn()
-        .mockResolvedValueOnce(
-          issueList([issue(1, "enhancement"), issue(2, "enhancement")]),
-        )
-        .mockResolvedValue(issueList([])),
+      listBy((repo) =>
+        repo === "a/b"
+          ? [issue(1, "enhancement"), issue(2, "enhancement")]
+          : [],
+      ),
       vetter(async (url) =>
         vetted(url, url.endsWith("/1") ? "skip" : "needs_review"),
       ),
@@ -1294,18 +1316,17 @@ describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
   );
 
   it("asks for unassigned issues only and matches labels by word", async () => {
-    const graphql = vi
-      .fn()
-      .mockResolvedValueOnce(
-        issueList([
-          issue(1, "type: new feature"),
-          issue(2, "kind/proposal"),
-          issue(3, "type: new feature", "type: bug"),
-          issue(4, "featured"),
-          issue(5),
-        ]),
-      )
-      .mockResolvedValue(issueList([]));
+    const graphql = listBy((repo) =>
+      repo === "a/b"
+        ? [
+            issue(1, "type: new feature"),
+            issue(2, "kind/proposal"),
+            issue(3, "type: new feature", "type: bug"),
+            issue(4, "featured"),
+            issue(5),
+          ]
+        : [],
+    );
     const result = await run(graphql);
     expect(graphql.mock.calls[0]![0]).toContain("filterBy: { assignee: null }");
     expect(result.quickWins.map((c) => c.issue.url)).toEqual([
@@ -1326,10 +1347,7 @@ describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
     };
     const v = vetter();
     await run(
-      vi
-        .fn()
-        .mockResolvedValueOnce(issueList(many))
-        .mockResolvedValueOnce(issueList([other])),
+      listBy((repo) => (repo === "a/b" ? many : [other])),
       v,
     );
     const urls = vi
@@ -1337,5 +1355,61 @@ describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
       .mock.calls.map((c) => c[0]);
     expect(urls).toHaveLength(30);
     expect(urls).toContain(other.html_url);
+  });
+
+  const manyAnchors = (n: number) =>
+    mkScores(
+      ...Array.from({ length: n }, (_, i): [string, number] => [
+        `org/r${i}`,
+        100 - i,
+      ]),
+    );
+
+  it("reads 30 anchor repos in a few queries without waiting (#452)", async () => {
+    const graphql = listing([]);
+    const started = Date.now();
+    await run(graphql, vetter(), { repoScores: manyAnchors(30) });
+    expect(graphql).toHaveBeenCalledTimes(6);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it("stops reading anchor repos once there is enough to vet (#452)", async () => {
+    const graphql = listBy((repo) =>
+      [1, 2, 3, 4].map((n) => ({
+        ...issue(n, "enhancement"),
+        html_url: `https://github.com/${repo}/issues/${n}`,
+      })),
+    );
+    const v = vetter();
+    await run(graphql, v, { repoScores: manyAnchors(30), count: 5 });
+    // 15 vets wanted, at most 3 counted per repo, 5 repos per query.
+    expect(graphql).toHaveBeenCalledTimes(1);
+    expect(
+      (v as { vetIssue: ReturnType<typeof vi.fn> }).vetIssue,
+    ).toHaveBeenCalledTimes(15);
+  });
+
+  it("gives up after two unreadable batches (#452)", async () => {
+    const graphql = vi.fn().mockRejectedValue(new Error("fetch failed"));
+    await expect(
+      run(graphql, vetter(), { repoScores: manyAnchors(30) }),
+    ).rejects.toThrow("any of 30 anchor repos: fetch failed");
+    // Each batch once, then its five repos alone.
+    expect(graphql).toHaveBeenCalledTimes(12);
+  });
+
+  it("reports progress on stderr, never on stdout (#452)", async () => {
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stdout = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      await run(listing([]));
+      expect(stderr.mock.calls.flat().join("\n")).toContain(
+        "Read 2 of 2 anchor repos",
+      );
+      expect(stdout).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+      stdout.mockRestore();
+    }
   });
 });
