@@ -26,6 +26,9 @@ const ROADMAP_PATHS = [
   "roadmap.md",
 ] as const;
 
+/** Backstop on how much of the file is scanned; real roadmaps are far smaller. */
+const MAX_SCAN_CHARS = 200_000;
+
 interface CacheEntry {
   refs: Set<number>;
   fetchedAt: number;
@@ -59,6 +62,7 @@ export function parseRoadmapIssueRefs(
   owner: string,
   repo: string,
 ): Set<number> {
+  content = content.slice(0, MAX_SCAN_CHARS);
   const refs = new Set<number>();
   const ownerRepoLower = `${owner}/${repo}`.toLowerCase();
 
@@ -78,7 +82,8 @@ export function parseRoadmapIssueRefs(
   // headings (`# title`, `## section`) — those aren't issue refs. We also
   // strip out `owner/repo#N` matches first so `#N` in a cross-repo ref to
   // a different repo doesn't leak in as a bare match.
-  const fullRefStripPattern = /\b[\w.-]+\/[\w.-]+#\d+\b/gi;
+  // The bounds (GitHub names are at most 100 characters) keep it linear (#444).
+  const fullRefStripPattern = /\b[\w.-]{1,100}\/[\w.-]{1,100}#\d+\b/gi;
   // Skip fenced code blocks and inline code spans: `color: #333` in a code
   // sample is a hex color, not issue 333 (#315). A prose-level 3-digit
   // color outside code remains indistinguishable — accepted residual.
@@ -101,7 +106,7 @@ export function parseRoadmapIssueRefs(
 
   // Full GitHub issue URLs scoped to this repo.
   const urlPattern =
-    /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)/gi;
+    /https?:\/\/github\.com\/([\w.-]{1,100}\/[\w.-]{1,100})\/issues\/(\d+)/gi;
   for (const m of content.matchAll(urlPattern)) {
     if (m[1].toLowerCase() === ownerRepoLower) {
       const n = Number.parseInt(m[2], 10);

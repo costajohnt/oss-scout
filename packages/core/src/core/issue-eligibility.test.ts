@@ -978,28 +978,46 @@ describe("commentClaimsIssue: false and missed claims (#425, #426)", () => {
   ])("claims: %s", (comment) => {
     expect(commentClaimsIssue(comment)).toBe(true);
   });
+});
 
-  it("stays fast on hostile input", () => {
-    const n = 65_536;
-    const hostile = [
-      "<!--",
-      "```",
-      "\n",
-      " ",
-      "i ",
-      "a-",
-      ", ",
-      "i'll a and ",
-      "working on a ",
-      "please assign ",
-      "> \t",
-    ].map((unit) => unit.repeat(Math.ceil(n / unit.length)));
-    const start = performance.now();
-    for (const text of hostile) {
-      commentClaimsIssue(text);
-      bodyClaimsIssue(text);
+// GitHub allows 65,536 characters in a body or comment, written by anyone.
+describe("text matchers stay fast on hostile input (#444)", () => {
+  const units = [
+    "\n",
+    " ",
+    " \n",
+    "a.",
+    "a-",
+    "a/",
+    "/",
+    "1",
+    "1. ",
+    "\n at ",
+    "`",
+    "<!--",
+    "```",
+    "> \t",
+    ", ",
+    "i ",
+    "i'll a and ",
+    "working on a ",
+    "please assign ",
+    "happy to open a ",
+  ];
+  it.each([
+    ["commentClaimsIssue", commentClaimsIssue],
+    ["bodyClaimsIssue", bodyClaimsIssue],
+    ["analyzeRequirements", analyzeRequirements],
+  ])("%s", (_name, matcher) => {
+    for (const unit of units) {
+      const text = unit.repeat(65_536).slice(0, 65_536);
+      const start = performance.now();
+      matcher(text);
+      expect(
+        performance.now() - start,
+        `unit ${JSON.stringify(unit)}`,
+      ).toBeLessThan(500);
     }
-    expect(performance.now() - start).toBeLessThan(2000);
   });
 });
 

@@ -126,6 +126,12 @@ const MODULE = "issue-eligibility";
  * matching stays linear in the text length.
  */
 
+/**
+ * Text beyond this is not matched. A backstop for the linear-time rule above:
+ * GitHub allows 65,536 characters, and anyone can write them (#444).
+ */
+const MAX_MATCH_CHARS = 20_000;
+
 /** What may follow "this" when it stands for the issue, not "this page". */
 const AFTER_THIS = String.raw`(?= ?(?:$|[^\w\s]|(?:issue|one|bug|feature|task|ticket|problem|fix|improvement|enhancement|request|myself|too|also|already|now|right|today|tonight|tomorrow|this|next|over|soon|asap|atm|later|first|again|actively|currently|and|but|so|or|if|as|since|because|unless|until|after|before|while|when|once|with|for|in|on|at|by|from|via|using|during|please|pls|plz|thanks|thank)\b))`;
 
@@ -269,6 +275,7 @@ function offersFix(clause: string): boolean {
  */
 function statementClauses(text: string): string[] {
   return text
+    .slice(0, MAX_MATCH_CHARS)
     .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
     .replace(/```[\s\S]*?(?:```|$)/g, " ")
     .replace(/^[ \t]*[-*] \[ \].*$/gm, " ")
@@ -657,19 +664,20 @@ export async function checkNotClaimed(
  */
 export function analyzeRequirements(body: string): boolean {
   if (!body || body.length < 50) return false;
+  body = body.slice(0, MAX_MATCH_CHARS);
 
   const hasSteps =
-    /(^|\n)\s*\d+[.)]\s/.test(body) ||
+    /^[ \t]*\d+[.)]\s/m.test(body) ||
     /steps?\s+to\s+reproduce|\brepro(duction)?\b/i.test(body);
   const hasExpectedVsActual =
     /\b(expected|should)\b/i.test(body) &&
     /\b(actual(ly)?|instead|but|currently|observed|got)\b/i.test(body);
   const hasCodeRef =
     /```|`[^`\n]+`/.test(body) ||
-    /\b[\w/.-]+\.(ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|vue|svelte)\b/.test(
+    /\w\.(ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|vue|svelte)\b/.test(
       body,
     ) ||
-    /^\s+at\s+\S+\s+\(/m.test(body);
+    /^[ \t]+at[ \t]+\S+[ \t]+\(/m.test(body);
 
   return hasCodeRef || (hasSteps && hasExpectedVsActual);
 }
