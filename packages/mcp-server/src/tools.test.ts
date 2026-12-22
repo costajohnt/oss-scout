@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ScoutPreferencesSchema } from "@oss-scout/core";
 import type { OssScout } from "@oss-scout/core";
 import { registerTools } from "./tools.js";
 
@@ -157,6 +158,41 @@ describe("registerTools", () => {
         expect(parsed.persistWarning).toBeUndefined();
       },
     );
+  });
+
+  describe("config-set on aiPolicyBlocklist (#434)", () => {
+    const set = async (value: string) => {
+      const updatePreferences = vi.fn();
+      const local = createMockScout({
+        getPreferences: () =>
+          ScoutPreferencesSchema.parse({ aiPolicyBlocklist: ["o/banned"] }),
+        updatePreferences,
+      } as Partial<OssScout>);
+      const localServer = new McpServer({ name: "t", version: "0.0.1" });
+      vi.spyOn(localServer, "tool");
+      registerTools(localServer, local);
+      const handler = getToolHandler(localServer, "config-set");
+      const result = (await handler(
+        { key: "aiPolicyBlocklist", value },
+        {},
+      )) as { content: Array<{ text: string }>; isError?: boolean };
+      return { result, updatePreferences };
+    };
+
+    it.each(["", "-o/banned", "o/other"])("refuses %j", async (value) => {
+      const { result, updatePreferences } = await set(value);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("o/banned");
+      expect(updatePreferences).not.toHaveBeenCalled();
+    });
+
+    it("allows additions", async () => {
+      const { result, updatePreferences } = await set("+o/other");
+      expect(result.isError).toBeUndefined();
+      expect(updatePreferences).toHaveBeenCalledWith({
+        aiPolicyBlocklist: ["o/banned", "o/other"],
+      });
+    });
   });
 
   describe("skip tool execution", () => {

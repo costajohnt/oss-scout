@@ -60,7 +60,8 @@ runs:
     - name: Bootstrap and search
       shell: bash
       env:
-        GITHUB_TOKEN: ${{ inputs.search-token }}
+        # `||` because an unset secret arrives as "", which skips the default.
+        GITHUB_TOKEN: ${{ inputs.search-token || github.token }}
         SCOUT_VERSION: ${{ inputs.version }}
         SCOUT_USERNAME: ${{ inputs.github-username }}
         SCOUT_MAX_RESULTS: ${{ inputs.max-results }}
@@ -71,7 +72,19 @@ runs:
         npx -y "$PKG" config set githubUsername "$SCOUT_USERNAME"
         # Bootstrap is best-effort: a repo-scoped token may not see full history.
         npx -y "$PKG" bootstrap || echo "bootstrap skipped (limited token scope)"
-        npx -y "$PKG" search "$SCOUT_MAX_RESULTS" --strategy "$SCOUT_STRATEGY" > /dev/null
+        # --full: runners start with no saved state, so the default rotation
+        # would run the first strategy every time.
+        # A search that finds nothing exits non-zero; that is an empty digest.
+        # When a phase failed, the message has details before "Try adjusting",
+        # and the job still fails.
+        if ! out=$(npx -y "$PKG" search "$SCOUT_MAX_RESULTS" --strategy "$SCOUT_STRATEGY" --full --json); then
+          if jq -e '.error | startswith("No issue candidates found across all search phases. Try adjusting")' <<<"$out" >/dev/null 2>&1; then
+            echo "No candidates found; posting an empty digest."
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+        fi
 
     - name: Render digest
       shell: bash
@@ -89,7 +102,7 @@ runs:
     - name: Open or update the digest issue
       shell: bash
       env:
-        GH_TOKEN: ${{ inputs.issue-token }}
+        GH_TOKEN: ${{ inputs.issue-token || github.token }}
         GH_REPO: ${{ github.repository }}
         SCOUT_ISSUE_TITLE: ${{ inputs.issue-title }}
         SCOUT_ISSUE_LABEL: ${{ inputs.issue-label }}

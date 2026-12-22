@@ -447,6 +447,27 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         };
       }
 
+      // An agent reads untrusted issue text, so it may add repos that ban AI
+      // contributions but not lift a ban. Removal stays with the user (#434).
+      if (key === "aiPolicyBlocklist") {
+        const removed = scout
+          .getPreferences()
+          .aiPolicyBlocklist.filter(
+            (repo) => !validated.aiPolicyBlocklist.includes(repo),
+          );
+        if (removed.length > 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Refused: this would remove ${removed.join(", ")} from aiPolicyBlocklist. Use "+owner/repo" to add entries. Only the user can remove one, with the oss-scout CLI.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+
       // Apply only the changed key; validation above ran against the full
       // merged object so cross-field rules still hold.
       scout.updatePreferences({
