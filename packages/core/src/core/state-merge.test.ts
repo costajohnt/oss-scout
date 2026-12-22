@@ -645,3 +645,54 @@ describe("mergeStates with smaller state bugs (#440)", () => {
     }
   });
 });
+
+describe("mergeStates keeps the newer copy, whichever side has it (#443)", () => {
+  // Recent, because a merge drops deletions older than 90 days.
+  const [older, newer] = [2, 1].map((days) =>
+    new Date(Date.now() - days * 86_400_000).toISOString(),
+  );
+  const url = (n: number) => `https://github.com/o/r/issues/${n}`;
+
+  /** One side's copy of the same three entries, stamped `at`. */
+  function side(title: string, at: string, stateRevision: number): ScoutState {
+    const issue = { repo: "o/r", title };
+    return makeState({
+      stateRevision,
+      savedResults: [
+        {
+          ...issue,
+          issueUrl: url(1),
+          number: 1,
+          labels: [],
+          recommendation: "approve",
+          viabilityScore: 70,
+          searchPriority: "normal",
+          firstSeenAt: older,
+          lastSeenAt: at,
+          lastScore: 70,
+        },
+      ],
+      skippedIssues: [{ ...issue, url: url(2), number: 2, skippedAt: at }],
+      tombstones: [{ url: url(3), removedAt: at, list: "saved" }],
+    });
+  }
+
+  it.each([
+    ["local newer", newer, older, "local"],
+    ["remote newer", older, newer, "remote"],
+    ["equal", newer, newer, "local"],
+  ])("%s", (_name, localAt, remoteAt, winner) => {
+    const merged = mergeStates(
+      side("local", localAt, localAt === newer ? 8 : 7),
+      side("remote", remoteAt, remoteAt === newer ? 8 : 7),
+    );
+    expect(merged.savedResults).toMatchObject([
+      { title: winner, lastSeenAt: newer },
+    ]);
+    expect(merged.skippedIssues).toMatchObject([
+      { title: winner, skippedAt: newer },
+    ]);
+    expect(merged.tombstones).toMatchObject([{ removedAt: newer }]);
+    expect(merged.stateRevision).toBe(8);
+  });
+});

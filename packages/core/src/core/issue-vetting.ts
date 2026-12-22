@@ -778,13 +778,14 @@ export class IssueVetter {
     const mergedPRCount = hasMergedPRsInRepo ? 1 : userMergedPRCount;
 
     // Org-level affinity (user has merged PRs in another repo under same org).
+    // GitHub names ignore case, as in hasMergedPRsInRepo.
     const orgName = repoFullName.split("/")[0];
-    let orgHasMergedPRs = false;
-    if (orgName && repoFullName.includes("/")) {
-      orgHasMergedPRs = reposWithMergedPRs.some(
-        (r) => r.startsWith(orgName + "/") && r !== repoFullName,
-      );
-    }
+    const repoKey = repoFullName.toLowerCase();
+    const orgPrefix = `${orgName.toLowerCase()}/`;
+    const orgHasMergedPRs = reposWithMergedPRs.some((r) => {
+      const key = r.toLowerCase();
+      return key.startsWith(orgPrefix) && key !== repoKey;
+    });
 
     const matchesCategory = repoBelongsToCategory(
       repoFullName,

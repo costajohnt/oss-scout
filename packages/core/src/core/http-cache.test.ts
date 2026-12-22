@@ -65,6 +65,32 @@ describe("HttpCache", () => {
     expect(cache.get(url)).toBeNull();
   });
 
+  it("evicts an entry it cannot read", () => {
+    const cache = new HttpCache(tmpDir);
+    const filePath = path.join(tmpDir, "broken.json");
+    fs.writeFileSync(filePath, "{ not json");
+    expect(cache.evictStale()).toBe(1);
+    expect(fs.existsSync(filePath)).toBe(false);
+  });
+
+  it("stores entries that only the user can read", () => {
+    new HttpCache(tmpDir).set("https://api.github.com/x", "e", {});
+    const [file] = fs.readdirSync(tmpDir);
+    expect(fs.statSync(path.join(tmpDir, file)).mode & 0o777).toBe(0o600);
+  });
+
+  it("cachedTimeBased uses an entry that appears after its first look", async () => {
+    const cache = new HttpCache(tmpDir);
+    cache.set("late-key", "", { v: 1 });
+    // Another process wrote it between the two looks.
+    vi.spyOn(cache, "getEntryIfFresh").mockReturnValueOnce(null);
+    const fetcher = vi.fn();
+    expect(await cachedTimeBased(cache, "late-key", 60_000, fetcher)).toEqual({
+      v: 1,
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it.each([[false], [0], [""], [null]])(
     "cachedTimeBased treats a cached falsy body (%j) as a hit",
     async (falsyBody) => {

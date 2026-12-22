@@ -236,6 +236,18 @@ describe("fetchAndScanAntiLLMPolicy", () => {
     expect(result.sourceFile).toBe("README.md");
   });
 
+  it.each([
+    ["AGENTS.md", "AGENTS.md"],
+    ["AI_POLICY.md", "AI_POLICY.md"],
+    [".github/AI_POLICY.md", "AI_POLICY.md"],
+  ])("fetches %s and finds a ban there", async (path, sourceFile) => {
+    const octokit = makeMockOctokit({
+      [path]: "All contributions must be human-authored only.",
+    });
+    const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo");
+    expect(result).toMatchObject({ matched: true, sourceFile });
+  });
+
   it("checks the .github/ variant when root file is missing", async () => {
     const octokit = makeMockOctokit({
       ".github/CONTRIBUTING.md":
@@ -308,6 +320,20 @@ describe("fetchAndScanAntiLLMPolicy", () => {
       inconclusive: true,
     });
     expect(cacheSet).not.toHaveBeenCalled();
+  });
+
+  it("is inconclusive when a single policy file could not be read", async () => {
+    const octokit = {
+      repos: {
+        getContent: vi.fn(({ path }: { path: string }) =>
+          Promise.reject(httpError(path === "AGENTS.md" ? 503 : 404, "failed")),
+        ),
+      },
+    } as unknown as Octokit;
+    const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo", {
+      contributingText: "Run the tests.",
+    });
+    expect(result).toMatchObject({ matched: false, inconclusive: true });
   });
 
   it("DOES cache a no-match result when all probes returned clean 404s", async () => {

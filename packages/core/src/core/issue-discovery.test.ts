@@ -1547,7 +1547,11 @@ describe("IssueDiscovery", () => {
     it("sorts by priority > recommendation > score", async () => {
       const merged = makeCandidate("org/merged", "merged_pr", "approve", 60);
       const starred = makeCandidate("org/starred", "starred", "approve", 90);
-      const normal = makeCandidate("org/normal", "normal", "approve", 95);
+      const normal = [
+        makeCandidate("org/review", "normal", "needs_review", 99),
+        makeCandidate("org/low", "normal", "approve", 70),
+        makeCandidate("org/high", "normal", "approve", 95),
+      ];
 
       // Phase 0 returns merged
       mockFetchWarmRepoCandidates.mockResolvedValueOnce({
@@ -1565,7 +1569,7 @@ describe("IssueDiscovery", () => {
       // Phase 2 (broad) returns normal
       mockSearchAcrossLanguagesAndLabels.mockResolvedValue([]);
       mockFilterVetAndScore.mockResolvedValueOnce({
-        candidates: [normal],
+        candidates: normal,
         allVetFailed: false,
         rateLimitHit: false,
       });
@@ -1579,12 +1583,13 @@ describe("IssueDiscovery", () => {
       });
 
       const { candidates } = await discovery.searchIssues({ maxResults: 10 });
-      // merged_pr (priority 0) should come before starred (priority 2) before normal (priority 3)
-      if (candidates.length >= 3) {
-        expect(candidates[0].searchPriority).toBe("merged_pr");
-        expect(candidates[1].searchPriority).toBe("starred");
-        expect(candidates[2].searchPriority).toBe("normal");
-      }
+      expect(candidates.map((c) => c.issue.repo)).toEqual([
+        "org/merged",
+        "org/starred",
+        "org/high",
+        "org/low",
+        "org/review",
+      ]);
     });
   });
 

@@ -41,6 +41,7 @@ import {
   bodyClaimsIssue,
   commentClaimsIssue,
 } from "./issue-eligibility.js";
+import type { SearchBudgetTracker } from "./search-budget.js";
 import type { Octokit } from "@octokit/rest";
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -983,10 +984,11 @@ describe("text matchers stay fast on hostile input (#444)", () => {
         run.slice(0, 65_536),
         run.slice(0, 19_900) + " i'll take this",
       ]) {
-        const start = performance.now();
+        // CPU time: a busy machine must not fail this.
+        const start = process.cpuUsage();
         matcher(text);
         expect(
-          performance.now() - start,
+          process.cpuUsage(start).user / 1000,
           `unit ${JSON.stringify(unit)}`,
         ).toBeLessThan(500);
       }
@@ -1011,9 +1013,10 @@ describe("text matchers stay fast on hostile input (#444)", () => {
           .mockResolvedValue({ data: [{ body, user: { login: "x" } }] }),
       },
     });
-    const start = performance.now();
+    // CPU time: a busy machine must not fail this.
+    const start = process.cpuUsage();
     await checkNotClaimed(octokit, "owner", "repo", 1, 1);
-    expect(performance.now() - start).toBeLessThan(500);
+    expect(process.cpuUsage(start).user / 1000).toBeLessThan(500);
   });
 });
 
@@ -1050,6 +1053,10 @@ describe("bodyClaimsIssue", () => {
     "- [ ] I'm willing to submit a PR",
     "1. [ ] I'm willing to submit a PR",
     "+ [ ] I'm willing to submit a PR",
+    "<!-- I plan to send a PR -->",
+    "```\nI plan to send a PR\n```",
+    "I'm happy to open a PR, but it will take a few weeks.",
+    "I'm happy to open a PR unless someone else has one already.",
     "~~~\nI'd like to work on this.\n~~~",
     "For now I'll fix it by pinning lodash to 4.17.20.",
     "I will fix it locally with a patch in the meantime.",
@@ -1527,6 +1534,28 @@ describe("checkUserMergedPRsInRepo", () => {
     expect(result).toBeNull();
   });
 
+  it.each([
+    ["succeeds", () => Promise.resolve({ data: { total_count: 1 } })],
+    ["fails", () => Promise.reject(new Error("Search failed"))],
+  ])("waits for budget and records the call when it %s", async (_n, reply) => {
+    const steps: string[] = [];
+    const tracker = {
+      waitForBudget: async () => void steps.push("wait"),
+      recordCall: () => void steps.push("record"),
+    } as unknown as SearchBudgetTracker;
+    const search = vi.fn(() => {
+      steps.push("search");
+      return reply();
+    });
+    await checkUserMergedPRsInRepo(
+      makeMockOctokit({ search: { issuesAndPullRequests: search } }),
+      "owner",
+      "repo",
+      tracker,
+    );
+    expect(steps).toEqual(["wait", "search", "record"]);
+  });
+
   it("propagates 401 auth errors instead of returning 0", async () => {
     const octokit = makeMockOctokit({
       search: {
@@ -1610,8 +1639,18 @@ describe("analyzeRequirements", () => {
     ).toBe(expected);
   });
 
-  it("returns false for short vague body", () => {
-    const body = "This is broken. Please fix it.";
+  it.each([
+    ["short", "This is broken. Please fix it."],
+    ["short, though it names a file", "Please fix utils.ts, it is broken."],
+    [
+      "steps without expected-vs-actual",
+      "1. Open the settings page\n2. Click on the save button\n3. It crashes",
+    ],
+    [
+      "expected-vs-actual without steps",
+      "The settings page should keep my changes but it loses them every time.",
+    ],
+  ])("returns false for a vague body: %s", (_name, body) => {
     expect(analyzeRequirements(body)).toBe(false);
   });
 
