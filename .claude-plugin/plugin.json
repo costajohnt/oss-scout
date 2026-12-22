@@ -1,6 +1,6 @@
 {
   "name": "oss-scout",
-  "version": "1.14.2",
+  "version": "1.15.0",
   "description": "Find open source issues personalized to your contribution history. Five-strategy search, deep vetting, and viability scoring.",
   "author": {
     "name": "John Costa",
