@@ -10,7 +10,7 @@ import * as path from "path";
 import { ScoutStateSchema, parseScoutState } from "./schemas.js";
 import type { ScoutState } from "./schemas.js";
 import { getDataDir } from "./utils.js";
-import { writeFileAtomic } from "./local-state.js";
+import { readStateFile, writeFileAtomic } from "./local-state.js";
 import { mergeGistState } from "./state-merge.js";
 import { debug, warn } from "./logger.js";
 import {
@@ -106,6 +106,9 @@ function getCachePath(): string {
 
 export class GistStateStore {
   private gistId: string | null = null;
+
+  /** The cache exists but could not be read, so it must not be replaced. */
+  private cacheUnreadable = false;
 
   constructor(private octokit: GistOctokitLike) {}
 
@@ -404,18 +407,16 @@ export class GistStateStore {
 
   private readCache(): ScoutState | null {
     try {
-      const raw = fs.readFileSync(getCachePath(), "utf-8");
-      return parseScoutState(JSON.parse(raw));
+      return readStateFile(getCachePath());
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== "ENOENT") {
-        warn(MODULE, `Failed to read state cache: ${errorMessage(err)}`);
-      }
+      this.cacheUnreadable = true;
+      warn(MODULE, `Continuing without the state cache: ${errorMessage(err)}`);
       return null;
     }
   }
 
   private writeCache(state: ScoutState): void {
+    if (this.cacheUnreadable) return;
     try {
       writeFileAtomic(getCachePath(), JSON.stringify(state, null, 2) + "\n");
     } catch (err) {

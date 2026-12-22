@@ -8,7 +8,7 @@ import { ScoutStateSchema, parseScoutState } from "./schemas.js";
 import type { ScoutState } from "./schemas.js";
 import { getDataDir } from "./utils.js";
 import { debug, warn } from "./logger.js";
-import { errorMessage } from "./errors.js";
+import { ConfigurationError, errorMessage } from "./errors.js";
 
 const MODULE = "local-state";
 
@@ -24,36 +24,50 @@ export function hasLocalState(): boolean {
 }
 
 /**
- * Load state from local file. Returns fresh default state if file doesn't exist or is corrupt.
+ * Read a state file, or null when there is nothing to lose by writing a new
+ * one: it does not exist, or it is damaged and was backed up. Throws
+ * otherwise. Saving replaces the file by rename, which needs no access to the
+ * file itself, so returning defaults for an unreadable one let the next save
+ * destroy it (#438).
  */
-export function loadLocalState(): ScoutState {
-  const statePath = getStatePath();
+export function readStateFile(filePath: string): ScoutState | null {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(statePath, "utf-8");
+    raw = fs.readFileSync(filePath, "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw new ConfigurationError(
+      `Cannot read ${filePath}: ${errorMessage(err)}. Nothing was changed. Fix the file's permissions or move it away, then try again.`,
+    );
+  }
+  try {
     return parseScoutState(JSON.parse(raw));
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") {
-      return ScoutStateSchema.parse({ version: 1 });
-    }
-    // State file exists but is corrupt or unreadable
-    warn(
-      MODULE,
-      `Failed to load state from ${statePath}: ${errorMessage(err)}. Using defaults.`,
-    );
-    // Backup corrupt file
+    warn(MODULE, `Failed to load ${filePath}: ${errorMessage(err)}`);
     try {
-      const backupPath = `${statePath}.corrupt.${Date.now()}`;
-      fs.copyFileSync(statePath, backupPath);
-      warn(MODULE, `Corrupt state backed up to ${backupPath}`);
+      // Named by modification time, so loading the same damaged file again
+      // does not add another backup.
+      const { mtimeMs } = fs.statSync(filePath);
+      const backupPath = `${filePath}.corrupt.${Math.trunc(mtimeMs)}`;
+      fs.copyFileSync(filePath, backupPath);
+      warn(MODULE, `Damaged file backed up to ${backupPath}`);
     } catch (backupErr) {
-      warn(
-        MODULE,
-        `Failed to back up corrupt state: ${errorMessage(backupErr)}`,
+      throw new ConfigurationError(
+        `${filePath} is damaged (${errorMessage(err)}) and could not be backed up: ${errorMessage(backupErr)}. Nothing was changed. Move the file away, then try again.`,
       );
     }
-    return ScoutStateSchema.parse({ version: 1 });
+    return null;
   }
+}
+
+/** `state.json`, or null when it is missing or damaged. See readStateFile. */
+export function readLocalState(): ScoutState | null {
+  return readStateFile(getStatePath());
+}
+
+/** Load `state.json`, or defaults when readLocalState finds none. */
+export function loadLocalState(): ScoutState {
+  return readLocalState() ?? ScoutStateSchema.parse({ version: 1 });
 }
 
 /** Monotonic counter so two saves in one process never share a tmp path. */

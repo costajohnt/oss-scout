@@ -22,10 +22,6 @@ vi.mock("./logger.js", () => ({
   warn: () => {},
 }));
 
-vi.mock("./errors.js", () => ({
-  errorMessage: (e: unknown) => (e instanceof Error ? e.message : String(e)),
-}));
-
 describe("local-state", () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oss-scout-test-"));
@@ -96,6 +92,46 @@ describe("local-state", () => {
       const files = fs.readdirSync(tmpDir);
       const backups = files.filter((f) => f.startsWith("state.json.corrupt."));
       expect(backups.length).toBe(1);
+    });
+  });
+
+  describe("a state file that must not be replaced (#438)", () => {
+    const statePath = () => path.join(tmpDir, "state.json");
+
+    it("stops with the path when the file exists but cannot be read", () => {
+      fs.writeFileSync(statePath(), "precious");
+      fs.chmodSync(statePath(), 0o000);
+
+      expect(() => loadLocalState()).toThrow(
+        /Cannot read .*state\.json.*EACCES/,
+      );
+
+      fs.chmodSync(statePath(), 0o600);
+      expect(fs.readdirSync(tmpDir)).toEqual(["state.json"]);
+      expect(fs.readFileSync(statePath(), "utf-8")).toBe("precious");
+    });
+
+    it("stops when the file is damaged and cannot be backed up", () => {
+      fs.writeFileSync(statePath(), "{invalid json");
+      fs.chmodSync(tmpDir, 0o500);
+      try {
+        expect(() => loadLocalState()).toThrow("could not be backed up");
+      } finally {
+        fs.chmodSync(tmpDir, 0o700);
+      }
+    });
+
+    it("backs the same damaged file up once, however often it is loaded", () => {
+      fs.writeFileSync(statePath(), "{invalid json");
+      loadLocalState();
+      loadLocalState();
+      const backups = fs
+        .readdirSync(tmpDir)
+        .filter((f) => f.includes(".corrupt."));
+      expect(backups).toHaveLength(1);
+      expect(fs.readFileSync(path.join(tmpDir, backups[0]), "utf-8")).toBe(
+        "{invalid json",
+      );
     });
   });
 

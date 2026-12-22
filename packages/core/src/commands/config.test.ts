@@ -423,6 +423,17 @@ describe("config command", () => {
       expect(preferences.persistence).toBe("gist");
     });
 
+    it("fails without touching a state file it cannot read (#438)", () => {
+      writeState(makeState({ languages: ["go"] }));
+      const file = path.join(tempDir, "state.json");
+      fs.chmodSync(file, 0o000);
+
+      expect(() => runConfigSet("minStars", "7")).toThrow("Cannot read");
+
+      fs.chmodSync(file, 0o600);
+      expect(readState().preferences.languages).toEqual(["go"]);
+    });
+
     describe("validation", () => {
       it("should reject unknown keys", () => {
         writeState(makeState());

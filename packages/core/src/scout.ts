@@ -1145,7 +1145,8 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         // tombstone-aware merge preserves both sides, mirroring gist mode.
         this.state = mergeStates(this.state, loadLocalState());
         saveLocalState(this.state);
-      } catch {
+      } catch (err) {
+        warn("scout", `State was not saved: ${errorMessage(err)}`);
         return false;
       }
     }

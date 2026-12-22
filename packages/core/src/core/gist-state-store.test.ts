@@ -170,6 +170,22 @@ describe("GistStateStore", () => {
       }
     });
 
+    it("does not replace a state cache it cannot read (#438)", async () => {
+      const cachePath = path.join(tempDir, "state-cache.json");
+      fs.writeFileSync(cachePath, "precious");
+      fs.chmodSync(cachePath, 0o000);
+      const octokit = makeOctokit({
+        list: vi.fn().mockResolvedValue({ data: [] }),
+        create: vi.fn().mockResolvedValue({ data: { id: "new-id" } }),
+      });
+
+      const result = await new GistStateStore(octokit).bootstrap();
+
+      expect(result.gistId).toBe("new-id");
+      fs.chmodSync(cachePath, 0o600);
+      expect(fs.readFileSync(cachePath, "utf-8")).toBe("precious");
+    });
+
     it("stops searching after a short page (account fully scanned)", async () => {
       const octokit = makeOctokit({
         list: vi.fn().mockResolvedValue({
