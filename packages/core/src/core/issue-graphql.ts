@@ -12,8 +12,8 @@
  * deleted issue, a permission error on one repo, or a non-fatal GraphQL blip).
  *
  * Scope is deliberately limited to the `issues.get` fields. The other vetting
- * calls (timeline-based PR detection, claim scanning, project health,
- * contribution guidelines) stay REST — batching those has pagination-semantics
+ * calls (linked-PR detection, claim scanning, project health,
+ * contribution guidelines) stay per issue — batching those has pagination-semantics
  * divergence risk and is left as a follow-up.
  */
 

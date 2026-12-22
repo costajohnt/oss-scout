@@ -867,32 +867,28 @@ describe("IssueVetter", () => {
         vi.mocked(checkNoExistingPR).mockImplementation(
           actual.checkNoExistingPR,
         );
-        const mentionEvent = {
-          event: "cross-referenced",
-          source: {
-            issue: {
-              number: 99,
-              state: "open",
-              html_url: "https://github.com/owner/repo/pull/99",
-              user: { login: "someone-else" },
-              pull_request: { url: "u", merged_at: null },
-            },
-          },
-        };
         function octokitWithMention(): Octokit {
           const octokit = makeMockOctokit();
-          (
-            octokit as unknown as {
-              issues: { listEventsForTimeline: ReturnType<typeof vi.fn> };
-            }
-          ).issues.listEventsForTimeline = vi
-            .fn()
-            .mockResolvedValue({ data: [mentionEvent] });
           (
             octokit as unknown as { graphql: ReturnType<typeof vi.fn> }
           ).graphql = vi.fn().mockResolvedValue({
             repository: {
-              issue: { closedByPullRequestsReferences: { nodes: [] } },
+              issue: {
+                closedByPullRequestsReferences: { nodes: [] },
+                timelineItems: {
+                  nodes: [
+                    {
+                      source: {
+                        number: 99,
+                        state: "OPEN",
+                        url: "https://github.com/owner/repo/pull/99",
+                        updatedAt: "2020-01-01T00:00:00Z",
+                        author: { login: "someone-else" },
+                      },
+                    },
+                  ],
+                },
+              },
             },
           });
           return octokit;

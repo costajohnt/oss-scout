@@ -122,7 +122,7 @@ The starred strategy is skipped when your GitHub REST search quota is critically
 |---------|-------------|-----------|
 | Personalized to your history | No | Yes — prioritizes repos you've contributed to |
 | Checks if issue is claimed | No | Yes — checks assignees and scans comments for claim phrases |
-| Checks for existing PRs | No | Yes — uses timeline API |
+| Checks for existing PRs | No | Yes — closing references and open PRs that mention it |
 | Project health check | No | Yes — commit recency, stars, CONTRIBUTING.md |
 | Viability scoring | No | Yes — 0-100 with transparent factors |
 | Rate limit aware | No | Yes — adaptive budget, never wastes quota |
@@ -134,7 +134,7 @@ Every issue candidate goes through 6 parallel checks:
 
 | Check | What it detects | Method |
 |-------|----------------|--------|
-| Existing PRs | Someone already submitted a fix | Timeline API |
+| Existing PRs | A PR closes the issue, or an open PR in the repo mentions it | Closing references and issue timeline |
 | Claimed | Assigned to someone else, or "I'm working on this" in comments | Assignees, comment text scanning |
 | Project health | Is the repo active and maintained? | Commit history, stars, forks |
 | Clear requirements | Can you actually implement this? | Body analysis (steps, code blocks) |

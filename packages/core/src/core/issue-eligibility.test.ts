@@ -33,10 +33,6 @@ vi.mock("./http-cache.js", () => ({
   ),
 }));
 
-vi.mock("./pagination.js", () => ({
-  paginateAll: vi.fn(),
-}));
-
 import {
   checkNoExistingPR,
   checkNotClaimed,
@@ -45,10 +41,7 @@ import {
   bodyClaimsIssue,
   commentClaimsIssue,
 } from "./issue-eligibility.js";
-import { paginateAll } from "./pagination.js";
 import type { Octokit } from "@octokit/rest";
-
-const mockPaginateAll = vi.mocked(paginateAll);
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -80,256 +73,118 @@ function makeMockOctokit(overrides: Record<string, unknown> = {}): Octokit {
 // ── checkNoExistingPR ─────────────────────────────────────────────
 
 describe("checkNoExistingPR", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  const pr = (
+    number: number,
+    state: "OPEN" | "CLOSED" | "MERGED",
+    over: { repo?: string; author?: string; updatedAt?: string } = {},
+  ) => ({
+    number,
+    state,
+    url: `https://github.com/${over.repo ?? "owner/repo"}/pull/${number}`,
+    updatedAt: over.updatedAt ?? new Date().toISOString(),
+    author: { login: over.author ?? `user${number}` },
   });
+  type PR = ReturnType<typeof pr>;
 
-  it("returns passed:true and linkedPR:null when no PRs are linked", async () => {
-    mockPaginateAll.mockResolvedValue([]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 1);
-    expect(result.passed).toBe(true);
-    expect(result.inconclusive).toBeUndefined();
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("returns passed:false and surfaces linkedPR metadata for an open linked PR", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 99,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/99",
-            user: { login: "alice" },
-            pull_request: { url: "some-url", merged_at: null },
-          },
-        },
+  const response = (closing: PR[], mentions: PR[], nameWithOwner?: string) => ({
+    repository: {
+      nameWithOwner,
+      issue: {
+        closedByPullRequestsReferences: { nodes: closing },
+        timelineItems: { nodes: mentions.map((source) => ({ source })) },
       },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 42);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toEqual({
-      number: 99,
-      author: "alice",
-      state: "open",
-      merged: false,
-      url: "https://github.com/owner/repo/pull/99",
+    },
+  });
+  const check = (graphql: ReturnType<typeof vi.fn>, username?: string) =>
+    checkNoExistingPR(makeMockOctokit({ graphql }), "owner", "repo", 1, {
+      username,
+    });
+  const checkWith = (closing: PR[], mentions: PR[], username?: string) =>
+    check(vi.fn().mockResolvedValue(response(closing, mentions)), username);
+
+  it("passes when nothing links to the issue", async () => {
+    expect(await checkWith([], [])).toEqual({ passed: true, linkedPR: null });
+  });
+
+  it.each([
+    ["OPEN", "open", false],
+    ["MERGED", "closed", true],
+    ["CLOSED", "closed", false],
+  ] as const)("reports a %s closing PR", async (state, expected, merged) => {
+    expect(await checkWith([pr(9, state)], [])).toMatchObject({
+      passed: false,
+      linkedPR: { number: 9, author: "user9", state: expected, merged },
     });
   });
 
-  it("returns passed:false and marks linkedPR.merged when a merged PR is found", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 12,
-            state: "closed",
-            html_url: "https://github.com/owner/repo/pull/12",
-            user: { login: "bob" },
-            pull_request: { url: "some-url", merged_at: "2026-01-01" },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 10);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toEqual({
-      number: 12,
-      author: "bob",
-      state: "closed",
-      merged: true,
-      url: "https://github.com/owner/repo/pull/12",
-    });
-  });
-
-  it("classifies a closed-but-unmerged linked PR as state:closed merged:false", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 7,
-            state: "closed",
-            html_url: "https://github.com/owner/repo/pull/7",
-            user: { login: "carol" },
-            pull_request: { url: "some-url", merged_at: null },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 7);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toMatchObject({
-      number: 7,
-      author: "carol",
-      state: "closed",
-      merged: false,
-    });
-  });
-
-  it("returns the first linked PR when multiple exist", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 1,
-            state: "closed",
-            html_url: "https://github.com/owner/repo/pull/1",
-            user: { login: "first" },
-            pull_request: { url: "u1", merged_at: null },
-          },
-        },
-      },
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 2,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/2",
-            user: { login: "second" },
-            pull_request: { url: "u2", merged_at: null },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.linkedPR).toMatchObject({ number: 1, author: "first" });
-  });
-
-  it("returns linkedPR:null when timeline event is missing user.login", async () => {
-    // pull_request present (so the count still flips passed:false) but
-    // user.login is missing — defensive fallback should yield null metadata.
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 99,
-            html_url: "https://github.com/owner/repo/pull/99",
-            pull_request: { url: "some-url" },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 8);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("returns linkedPR:null when timeline event is missing html_url", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 99,
-            user: { login: "alice" },
-            pull_request: { url: "some-url" },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 8);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("returns passed:true and inconclusive:true on API error", async () => {
-    mockPaginateAll.mockRejectedValue(new Error("API timeout"));
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.passed).toBe(true);
-    expect(result.inconclusive).toBe(true);
-    expect(result.reason).toContain("API timeout");
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("propagates 401 auth errors instead of swallowing", async () => {
-    mockPaginateAll.mockRejectedValue(httpError(401, "Unauthorized"));
-    const octokit = makeMockOctokit();
-    await expect(
-      checkNoExistingPR(octokit, "owner", "repo", 1),
-    ).rejects.toThrow("Unauthorized");
-  });
-
-  it("propagates 429 rate-limit errors instead of swallowing", async () => {
-    mockPaginateAll.mockRejectedValue(
-      httpError(429, "API rate limit exceeded"),
+  it("names the open closing PR, not an older merged or mentioning one (#417)", async () => {
+    const result = await checkWith(
+      [pr(2, "CLOSED"), pr(3, "MERGED"), pr(4, "OPEN")],
+      [pr(1, "OPEN"), pr(4, "OPEN")],
     );
-    const octokit = makeMockOctokit();
-    await expect(
-      checkNoExistingPR(octokit, "owner", "repo", 1),
-    ).rejects.toThrow("rate limit");
+    expect(result.linkedPR?.number).toBe(4);
   });
 
-  it("returns passed:true when timeline is empty", async () => {
-    mockPaginateAll.mockResolvedValue([]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 99);
-    expect(result.passed).toBe(true);
-    expect(result.linkedPR).toBeNull();
+  it.each(["MERGED", "CLOSED"] as const)(
+    "ignores a %s PR that only mentions the issue (#417)",
+    async (state) => {
+      expect((await checkWith([], [pr(5, state)])).passed).toBe(true);
+    },
+  );
+
+  it("reports an open PR in this repo that only mentions the issue", async () => {
+    expect(await checkWith([], [pr(5, "OPEN")])).toMatchObject({
+      passed: false,
+      linkedPR: { number: 5, state: "open" },
+    });
   });
 
-  it("populates linkedPR.updatedAt from source.issue.updated_at", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 50,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/50",
-            updated_at: "2026-04-01T12:00:00Z",
-            user: { login: "alice" },
-            pull_request: { url: "u", merged_at: null },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.linkedPR?.updatedAt).toBe("2026-04-01T12:00:00Z");
+  it("prefers the user's own open mention, then an active one", async () => {
+    const stalled = pr(5, "OPEN", { updatedAt: "2020-01-01T00:00:00Z" });
+    const mentions = [stalled, pr(6, "OPEN"), pr(7, "OPEN", { author: "Me" })];
+    expect((await checkWith([], mentions, "me")).linkedPR?.number).toBe(7);
+    expect((await checkWith([], mentions)).linkedPR?.number).toBe(6);
+    expect((await checkWith([], [stalled])).linkedPR?.number).toBe(5);
   });
 
-  it("leaves linkedPR.updatedAt undefined when source data lacks updated_at", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 51,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/51",
-            user: { login: "alice" },
-            pull_request: { url: "u", merged_at: null },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.linkedPR).not.toBeNull();
-    expect(result.linkedPR?.updatedAt).toBeUndefined();
+  it("ignores PRs from other repos (#417)", async () => {
+    const downstream = { repo: "someone/downstream" };
+    const sibling = { repo: "owner/other" };
+    expect(
+      (
+        await checkWith(
+          [pr(1, "MERGED", downstream)],
+          [pr(2, "OPEN", downstream), pr(3, "OPEN", sibling)],
+        )
+      ).passed,
+    ).toBe(true);
+    // A closing PR in a sibling repo of the same owner is real work.
+    expect((await checkWith([pr(4, "OPEN", sibling)], [])).passed).toBe(false);
+  });
+
+  it("recognises same-repo PRs after a rename", async () => {
+    const renamed = pr(5, "OPEN", { repo: "New-Owner/new-name" });
+    const result = await check(
+      vi.fn().mockResolvedValue(response([], [renamed], "new-owner/New-Name")),
+    );
+    expect(result.passed).toBe(false);
+  });
+
+  it("uses partial data when one source could not be read", async () => {
+    const result = await check(
+      vi.fn().mockRejectedValue(
+        Object.assign(new Error("Resource protected by SAML"), {
+          data: response([pr(9, "MERGED")], []),
+        }),
+      ),
+    );
+    expect(result.linkedPR?.number).toBe(9);
   });
 });
-
-// ── checkNoExistingPR: closingOnly (complexIssues) ────────────────
 
 describe("checkNoExistingPR with closingOnly", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockPaginateAll.mockResolvedValue([]);
   });
 
   type Node = {
@@ -368,30 +223,11 @@ describe("checkNoExistingPR with closingOnly", () => {
       .graphql;
   }
 
-  it("walks the timeline and never queries closing PRs by default", async () => {
-    const octokit = octokitWithClosingPRs([closingNode({ number: 1 })]);
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 1);
-    expect(mockPaginateAll).toHaveBeenCalledTimes(1);
-    expect(graphqlOf(octokit)).not.toHaveBeenCalled();
-    // The closing PR above is invisible to the timeline path
-    expect(result.passed).toBe(true);
-  });
-
-  it("walks the timeline when closingOnly is explicitly false", async () => {
-    const octokit = octokitWithClosingPRs([closingNode({ number: 1 })]);
-    await checkNoExistingPR(octokit, "owner", "repo", 1, {
-      closingOnly: false,
-    });
-    expect(mockPaginateAll).toHaveBeenCalledTimes(1);
-    expect(graphqlOf(octokit)).not.toHaveBeenCalled();
-  });
-
-  it("queries closedByPullRequestsReferences and skips the timeline when closingOnly", async () => {
+  it("queries closing PRs with one GraphQL call", async () => {
     const octokit = octokitWithClosingPRs([]);
     await checkNoExistingPR(octokit, "owner", "repo", 42, {
       closingOnly: true,
     });
-    expect(mockPaginateAll).not.toHaveBeenCalled();
     const graphql = graphqlOf(octokit);
     expect(graphql).toHaveBeenCalledTimes(1);
     const [query, variables] = graphql.mock.calls[0];
@@ -440,24 +276,6 @@ describe("checkNoExistingPR with closingOnly", () => {
       merged: false,
       url: "https://github.com/owner/repo/pull/7",
       updatedAt: "2026-04-01T12:00:00Z",
-    });
-  });
-
-  it("lets a MERGED closing PR decide over an OPEN one, whatever the order", async () => {
-    const octokit = octokitWithClosingPRs([
-      closingNode({ number: 8, state: "OPEN" }),
-      closingNode({ number: 3, state: "MERGED", author: { login: "bob" } }),
-    ]);
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 1, {
-      closingOnly: true,
-    });
-    expect(result.passed).toBe(false);
-    // state "closed" + merged true is how a merged PR is encoded
-    expect(result.linkedPR).toMatchObject({
-      number: 3,
-      author: "bob",
-      state: "closed",
-      merged: true,
     });
   });
 
@@ -542,7 +360,6 @@ describe("checkNoExistingPR with closingOnly", () => {
     expect(result.inconclusive).toBe(true);
     expect(result.reason).toContain("GraphQL timeout");
     expect(result.linkedPR).toBeNull();
-    expect(mockPaginateAll).not.toHaveBeenCalled();
   });
 
   it("propagates a 401 from the GraphQL call", async () => {
@@ -571,7 +388,6 @@ describe("checkNoExistingPR with closingOnly", () => {
 describe("checkNoExistingPR with closingOnly: open mentions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockPaginateAll.mockResolvedValue([]);
   });
 
   type PRNode = {
@@ -644,7 +460,7 @@ describe("checkNoExistingPR with closingOnly: open mentions", () => {
     await closingOnly(octokit);
     const [query] = graphqlOf(octokit).mock.calls[0];
     expect(query).toContain(
-      "timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 30)",
+      "timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 100)",
     );
     expect(query).toContain("... on CrossReferencedEvent");
     expect(query).toContain(

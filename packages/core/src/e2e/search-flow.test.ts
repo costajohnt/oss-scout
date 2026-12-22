@@ -132,6 +132,9 @@ const { fakeOctokit } = vi.hoisted(() => {
           }
           return res;
         }
+        if (typeof query === "string" && query.includes("linkedPRs")) {
+          return { repository: { issue: {} } };
+        }
         if (typeof query === "string" && query.includes("repoMergeStats")) {
           return {
             merged: { issueCount: 8 },
@@ -178,7 +181,6 @@ const { fakeOctokit } = vi.hoisted(() => {
           html_url: "https://github.com/test-org/test-repo/issues/7",
         },
       }),
-      listEventsForTimeline: vi.fn().mockResolvedValue({ data: [] }),
       listComments: vi.fn().mockResolvedValue({ data: [] }),
       listForRepo: vi.fn().mockResolvedValue({ data: [] }),
     },

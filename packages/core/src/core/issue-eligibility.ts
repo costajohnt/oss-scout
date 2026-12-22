@@ -7,7 +7,6 @@
  */
 
 import { Octokit } from "@octokit/rest";
-import { paginateAll } from "./pagination.js";
 import { errorMessage, rethrowIfFatal } from "./errors.js";
 import { warn } from "./logger.js";
 import {
@@ -21,6 +20,7 @@ import {
 } from "./search-budget.js";
 import type { CheckResult, LinkedPR } from "./types.js";
 import { isLinkedPRStalled } from "./linked-pr.js";
+import { parseGitHubUrl } from "./utils.js";
 
 /**
  * Result of the existing-PR check, including metadata for the first linked PR
@@ -36,74 +36,6 @@ export type ExistingPRCheckResult = CheckResult & {
    */
   openMentions?: LinkedPR[];
 };
-
-/** Shape of a cross-referenced PR event from the GitHub issue timeline API. */
-type CrossRefEvent = {
-  event?: string;
-  source?: {
-    issue?: {
-      number?: number;
-      state?: string;
-      html_url?: string;
-      updated_at?: string;
-      user?: { login?: string };
-      pull_request?: { merged_at?: string | null };
-    };
-  };
-};
-
-function isLinkedPREvent(e: CrossRefEvent): boolean {
-  return e.event === "cross-referenced" && !!e.source?.issue?.pull_request;
-}
-
-/**
- * Build a LinkedPR from a cross-referenced timeline event's source.issue.
- * Returns null if required fields are missing — and warns, because callers
- * only invoke this after asserting the event is a linked-PR event, so a
- * null return signals API shape drift, not absent data.
- */
-function buildLinkedPRFromTimelineEvent(
-  e: CrossRefEvent,
-  context: { owner: string; repo: string; issueNumber: number },
-): LinkedPR | null {
-  const issue = e.source?.issue;
-  const ctx = `${context.owner}/${context.repo}#${context.issueNumber}`;
-  if (!issue || typeof issue.number !== "number") {
-    warn(
-      MODULE,
-      `Cross-referenced timeline event for ${ctx} missing source.issue.number — possible API shape drift`,
-    );
-    return null;
-  }
-  const author = issue.user?.login;
-  if (!author) {
-    warn(
-      MODULE,
-      `Cross-referenced PR #${issue.number} for ${ctx} has no user.login (deleted user?) — skipping linkedPR metadata`,
-    );
-    return null;
-  }
-  const url = issue.html_url;
-  if (!url) {
-    warn(
-      MODULE,
-      `Cross-referenced PR #${issue.number} for ${ctx} missing html_url — skipping linkedPR metadata`,
-    );
-    return null;
-  }
-  // updatedAt is read directly from the timeline event's source.issue
-  // (issue.updated_at is exposed on the cross-reference payload), so no
-  // extra pulls.get round-trip is needed. Left undefined when absent —
-  // isLinkedPRStalled treats missing data as not-stalled.
-  return {
-    number: issue.number,
-    author,
-    state: issue.state === "closed" ? "closed" : "open",
-    merged: !!issue.pull_request?.merged_at,
-    url,
-    updatedAt: issue.updated_at,
-  };
-}
 
 const MODULE = "issue-eligibility";
 
@@ -334,8 +266,10 @@ type ClosingPRNode = {
   author?: { login?: string } | null;
 };
 
-type ClosingPRsResponse = {
+type LinkedPRsResponse = {
   repository?: {
+    /** Canonical name; differs from the queried one after a rename. */
+    nameWithOwner?: string;
     issue?: {
       closedByPullRequestsReferences?: { nodes?: (ClosingPRNode | null)[] };
       // `source` is `{}` when the cross-reference came from an issue.
@@ -358,95 +292,67 @@ function toLinkedPR(pr: ClosingPRNode): LinkedPR {
   };
 }
 
-/** Which closing PR decides the verdict: merged, then open, then closed. */
-const CLOSING_PR_RANK = { MERGED: 0, OPEN: 1, CLOSED: 2 } as const;
-
 /**
- * Existing-PR check that counts only PRs that close the issue ("Fixes #N" or
- * a manual link), not every PR that mentions it. One GraphQL call.
- *
- * Open PRs that only mention the issue are not a block, with one exception:
- * the user's own ("Part of #N" on a branch already in flight) is. Other
- * people's recent ones come back as `openMentions`.
+ * Which closing PR decides the verdict. Open first: it is the live
+ * competition, and the one worth naming (#417).
  */
-async function checkNoClosingPR(
+const CLOSING_PR_RANK = { OPEN: 0, MERGED: 1, CLOSED: 2 } as const;
+
+/** One GraphQL call: the PRs that close the issue, and those that mention it. */
+async function fetchLinkedPRs(
   octokit: Octokit,
   owner: string,
   repo: string,
   issueNumber: number,
-  username: string,
-): Promise<ExistingPRCheckResult> {
-  const data = await octokit.graphql<ClosingPRsResponse>(
-    `query closingPRs($owner: String!, $repo: String!, $number: Int!) {
-      repository(owner: $owner, name: $repo) {
-        issue(number: $number) {
-          closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
-            nodes { number state url updatedAt author { login } }
-          }
-          timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 30) {
-            nodes {
-              ... on CrossReferencedEvent {
-                source {
-                  ... on PullRequest { number state url updatedAt author { login } }
+): Promise<LinkedPRsResponse> {
+  try {
+    return await octokit.graphql<LinkedPRsResponse>(
+      `query linkedPRs($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) {
+          nameWithOwner
+          issue(number: $number) {
+            closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
+              nodes { number state url updatedAt author { login } }
+            }
+            timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 100) {
+              nodes {
+                ... on CrossReferencedEvent {
+                  source {
+                    ... on PullRequest { number state url updatedAt author { login } }
+                  }
                 }
               }
             }
           }
         }
-      }
-    }`,
-    { owner, repo, number: issueNumber },
-  );
-  const issue = data.repository?.issue;
-  if (!issue) {
-    // No issue and no error: nothing was checked, so do not report a pass.
-    return {
-      passed: true,
-      inconclusive: true,
-      reason: "issue not returned by GraphQL",
-      linkedPR: null,
-    };
+      }`,
+      { owner, repo, number: issueNumber },
+    );
+  } catch (error) {
+    rethrowIfFatal(error);
+    // One unreadable source (a private repo, say) fails the call but keeps
+    // the rest in `.data`.
+    const partial = (error as { data?: LinkedPRsResponse | null }).data;
+    if (partial?.repository?.issue) return partial;
+    throw error;
   }
-  const nodes = (issue.closedByPullRequestsReferences?.nodes ?? []).filter(
-    (n): n is ClosingPRNode => n != null,
-  );
-  if (nodes.length > 0) {
-    const pr = [...nodes].sort(
-      (a, b) => CLOSING_PR_RANK[a.state] - CLOSING_PR_RANK[b.state],
-    )[0] as ClosingPRNode;
-    return { passed: false, linkedPR: toLinkedPR(pr) };
-  }
-
-  const openMentions = (issue.timelineItems?.nodes ?? [])
-    .map((n) => n?.source)
-    .filter(
-      (s): s is ClosingPRNode =>
-        s?.state === "OPEN" &&
-        typeof s.number === "number" &&
-        typeof s.url === "string",
-    )
-    .map(toLinkedPR);
-  const own = openMentions.find(
-    (pr) =>
-      username !== "" && pr.author.toLowerCase() === username.toLowerCase(),
-  );
-  if (own) return { passed: false, linkedPR: own };
-  const active = openMentions.filter((pr) => !isLinkedPRStalled(pr));
-  return {
-    passed: true,
-    linkedPR: null,
-    ...(active.length > 0 ? { openMentions: active } : {}),
-  };
 }
 
 /**
- * Check whether an open PR already exists for the given issue.
- * Uses the timeline API (REST) to detect cross-referenced PRs, avoiding
- * the Search API's strict 30 req/min rate limit.
+ * Check whether a PR already covers the issue. In order:
  *
- * `closingOnly` switches to closing references: a PR that only mentions the
- * issue no longer counts. Long-lived issues collect mentions, and under the
- * default rule the oldest one decides the verdict.
+ * 1. A PR that closes it ("Fixes #N" or a manual link): open, then merged,
+ *    then closed. Merged and closed ones are hard skips for the caller, so a
+ *    PR that only mentions the issue never gets there (#417).
+ * 2. An open PR that only mentions it, the user's own first.
+ *
+ * Mentions from other repos are ignored: "works around upstream#N" in a
+ * downstream project says nothing about this issue. Closing PRs may come
+ * from a sibling repo of the same owner.
+ *
+ * With `closingOnly`, only the user's own mention ("Part of #N" on a branch
+ * already in flight) blocks; other people's recent ones come back as
+ * `openMentions`.
  */
 export async function checkNoExistingPR(
   octokit: Octokit,
@@ -456,47 +362,60 @@ export async function checkNoExistingPR(
   opts: { closingOnly?: boolean; username?: string } = {},
 ): Promise<ExistingPRCheckResult> {
   try {
-    if (opts.closingOnly) {
-      return await checkNoClosingPR(
-        octokit,
-        owner,
-        repo,
-        issueNumber,
-        opts.username ?? "",
-      );
-    }
-    // Use the timeline API (REST, not Search) to detect linked PRs.
-    // This avoids consuming GitHub Search API quota (30 req/min limit).
-    // Timeline captures formally linked PRs via cross-referenced events
-    // but may miss PRs that only mention the issue number without a formal
-    // link — an acceptable trade-off since most PRs use "Fixes #N" syntax.
-    const timeline = await paginateAll((page) =>
-      octokit.issues.listEventsForTimeline({
-        owner,
-        repo,
-        issue_number: issueNumber,
-        per_page: 100,
-        page,
-      }),
+    const { repository } = await fetchLinkedPRs(
+      octokit,
+      owner,
+      repo,
+      issueNumber,
     );
-
-    // Single pass: count linked-PR events and capture metadata for the
-    // first valid one, so consumers can classify (own vs. competing,
-    // open vs. closed-unmerged) without a separate fetch.
-    let linkedPRCount = 0;
-    let linkedPR: LinkedPR | null = null;
-    for (const event of timeline) {
-      const e = event as CrossRefEvent;
-      if (!isLinkedPREvent(e)) continue;
-      linkedPRCount++;
-      linkedPR ??= buildLinkedPRFromTimelineEvent(e, {
-        owner,
-        repo,
-        issueNumber,
-      });
+    const issue = repository?.issue;
+    if (!issue) {
+      // No issue and no error: nothing was checked, so do not report a pass.
+      return {
+        passed: true,
+        inconclusive: true,
+        reason: "issue not returned by GraphQL",
+        linkedPR: null,
+      };
     }
+    const issueRepo = (
+      repository.nameWithOwner ?? `${owner}/${repo}`
+    ).toLowerCase();
+    const issueOwner = issueRepo.split("/")[0];
 
-    return { passed: linkedPRCount === 0, linkedPR };
+    const closing = (issue.closedByPullRequestsReferences?.nodes ?? [])
+      .filter((n): n is ClosingPRNode => n != null)
+      .filter((n) => parseGitHubUrl(n.url)?.owner.toLowerCase() === issueOwner)
+      .sort((a, b) => CLOSING_PR_RANK[a.state] - CLOSING_PR_RANK[b.state])[0];
+    if (closing) return { passed: false, linkedPR: toLinkedPR(closing) };
+
+    const openMentions = (issue.timelineItems?.nodes ?? [])
+      .map((n) => n?.source)
+      .filter(
+        (s): s is ClosingPRNode =>
+          s?.state === "OPEN" &&
+          typeof s.number === "number" &&
+          typeof s.url === "string",
+      )
+      .filter((s) => {
+        const pr = parseGitHubUrl(s.url);
+        return pr && `${pr.owner}/${pr.repo}`.toLowerCase() === issueRepo;
+      })
+      .map(toLinkedPR);
+    const username = (opts.username ?? "").toLowerCase();
+    const active = openMentions.filter((pr) => !isLinkedPRStalled(pr));
+    const blocking =
+      openMentions.find(
+        (pr) => username !== "" && pr.author.toLowerCase() === username,
+      ) ?? (opts.closingOnly ? undefined : (active[0] ?? openMentions[0]));
+    if (blocking) return { passed: false, linkedPR: blocking };
+    return {
+      passed: true,
+      linkedPR: null,
+      ...(opts.closingOnly && active.length > 0
+        ? { openMentions: active }
+        : {}),
+    };
   } catch (error) {
     rethrowIfFatal(error);
     const errMsg = errorMessage(error);

@@ -70,8 +70,7 @@ packages/core/src/
 │   ├── bootstrap.ts      # First-run: fetch starred repos + PR history
 │   ├── utils.ts          # URL parsing, token detection, extractRepoFromUrl
 │   ├── logger.ts         # Debug/info/warn logger (stderr)
-│   ├── errors.ts         # Error hierarchy + strategy documentation
-│   └── pagination.ts     # Auto-pagination helper
+│   └── errors.ts         # Error hierarchy + strategy documentation
 ├── formatters/
 │   ├── json.ts           # JSON output formatter (--json envelope)
 │   ├── human.ts          # Human-readable terminal output

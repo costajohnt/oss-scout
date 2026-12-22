@@ -644,7 +644,7 @@ export class IssueVetter {
     // Linked-PR lifecycle gate (#249 part B): a merged linked PR means the
     // issue is resolved; a closed-unmerged one means the attempt was
     // abandoned/rejected. Both are hard skips. (state === "closed" && merged
-    // is how buildLinkedPRFromTimelineEvent encodes a merged PR.)
+    // is how the eligibility check encodes a merged PR.)
     const linkedPRMerged = !!linkedPR && linkedPR.merged;
     const linkedPRClosed =
       !!linkedPR && linkedPR.state === "closed" && !linkedPR.merged;
