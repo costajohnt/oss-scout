@@ -255,6 +255,8 @@ export interface SyncResult {
   stillOpen: number;
   /** Could not be checked (parse failure or transient API error). */
   errors: number;
+  /** Set only when the changes above could not be saved (#439). */
+  persistFailed?: true;
 }
 
 /** A saved result whose availability status changed since the last vet-list (#165). */

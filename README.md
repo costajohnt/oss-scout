@@ -480,6 +480,7 @@ Automatically filtered out:
 ├── category-mapping        Project categories to GitHub topic mapping
 ├── http-cache              ETag response caching, in-flight deduplication
 ├── gist-state-store        Gist-backed persistence with conflict resolution
+├── state-merge             Merge rules for each state field and preference
 └── ScoutState (Zod)        Preferences, repo scores, PR history, saved results
 ```
 

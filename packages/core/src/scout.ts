@@ -871,8 +871,8 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
 
     this.state.openPRs = remaining;
     this.dirty = true;
-    await this.checkpoint();
-    return result;
+    const persisted = await this.checkpoint();
+    return persisted ? result : { ...result, persistFailed: true };
   }
 
   /**

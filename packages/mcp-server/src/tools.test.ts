@@ -142,6 +142,18 @@ describe("registerTools", () => {
       expect(result.content[0].text).toContain("failed to persist");
     });
 
+    it("sync warns when its changes were not saved (#439)", async () => {
+      const handler = getToolHandler(server, "sync");
+      const text = async () =>
+        ((await handler({}, {})) as { content: Array<{ text: string }> })
+          .content[0].text;
+      expect(await text()).not.toContain("persistWarning");
+      vi.mocked(scout.syncOpenPRs).mockResolvedValue({
+        persistFailed: true,
+      } as Awaited<ReturnType<OssScout["syncOpenPRs"]>>);
+      expect(await text()).toContain("persistWarning");
+    });
+
     // #212: the JSON tools (search, scout-features, config-set) used to await
     // checkpoint() and discard the boolean, silently swallowing a persist
     // failure. They now carry a top-level persistWarning field on failure.

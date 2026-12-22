@@ -4,7 +4,7 @@
  * scores. Cheaper than a full bootstrap; meant for periodic / daily runs.
  */
 
-import { withScout } from "./with-scout.js";
+import { persistScout, withScout } from "./with-scout.js";
 import type { ScoutState } from "../core/schemas.js";
 import type { SyncResult } from "../core/types.js";
 
@@ -13,9 +13,13 @@ export async function runSync(options?: {
 }): Promise<SyncResult> {
   // syncOpenPRs checkpoints itself, but in the CLI's non-gist mode the scout
   // is built with `persistence: "provided"`, where checkpoint() is a no-op —
-  // only withScout's persist epilogue writes ~/.oss-scout/state.json. Without
-  // it, sync reported success while discarding every update (#275).
-  return withScout(options?.state, (scout) => scout.syncOpenPRs(), {
-    persist: true,
+  // only persistScout writes ~/.oss-scout/state.json. Without it, sync
+  // reported success while discarding every update (#275).
+  return withScout(options?.state, async (scout) => {
+    const result = await scout.syncOpenPRs();
+    // persistScout retries a failed gist push and prints a warning, so its
+    // outcome is the one to report (#439).
+    const persisted = await persistScout(scout);
+    return { ...result, persistFailed: persisted ? undefined : true };
   });
 }

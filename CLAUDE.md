@@ -66,6 +66,7 @@ packages/core/src/
 │   ├── github.ts         # Throttled Octokit client
 │   ├── http-cache.ts     # ETag response caching, in-flight deduplication
 │   ├── gist-state-store.ts # Gist-backed persistence with conflict resolution
+│   ├── state-merge.ts    # Per-field merge rules, per-key preference timestamps
 │   ├── local-state.ts    # Local file persistence (~/.oss-scout/state.json)
 │   ├── bootstrap.ts      # First-run: fetch starred repos + PR history
 │   ├── utils.ts          # URL parsing, token detection, extractRepoFromUrl

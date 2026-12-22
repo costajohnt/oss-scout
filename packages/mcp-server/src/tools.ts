@@ -16,8 +16,8 @@ const TOOL_TIMEOUT_MS = 300000;
 
 // Surfaced on the JSON envelope when scout.checkpoint() returns false (#212).
 // The skip tool reports this inline because it returns a short status line;
-// the JSON tools (search, scout-features, config-set) carry it as a top-level
-// field so a persist failure isn't silently swallowed.
+// the JSON tools (search, scout-features, config-set, sync) carry it as a
+// top-level field so a persist failure isn't silently swallowed.
 const PERSIST_WARNING =
   "Checkpoint failed: changes were applied in memory but could not be persisted. They may be lost when the server restarts.";
 
@@ -294,7 +294,16 @@ export function registerTools(server: McpServer, scout: OssScout): void {
       try {
         const result = await withTimeout(scout.syncOpenPRs());
         return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                withPersistWarning(result, !result.persistFailed),
+                null,
+                2,
+              ),
+            },
+          ],
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

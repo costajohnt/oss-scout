@@ -466,9 +466,9 @@ function skipRank(skip: SkippedIssue): number {
 
 /**
  * Union by URL. A permanent skip is never replaced by a temporary one (#445),
- * nor a manual one by the vetter's; otherwise the newer entry wins. Deletions are applied to each
- * copy first, so removing a permanent skip still removes it, and a newer
- * temporary copy is judged on its own.
+ * nor a manual one by the vetter's; otherwise the newer entry wins. Deletions
+ * are applied to each copy first, so removing a permanent skip still removes
+ * it, and a newer temporary copy is judged on its own.
  */
 function mergeSkippedIssues(
   local: ScoutState,

@@ -21,13 +21,15 @@ const GIST_SYNC_WARNING =
 /**
  * Merge the scout's state into the local file and push the gist checkpoint, warning to
  * stderr if the gist push failed (local save still succeeded).
+ * @returns false when the gist push failed.
  */
-export async function persistScout(scout: OssScout): Promise<void> {
+export async function persistScout(scout: OssScout): Promise<boolean> {
   scout.saveLocal();
   const persisted = await scout.checkpoint();
   if (!persisted) {
     console.error(GIST_SYNC_WARNING);
   }
+  return persisted;
 }
 
 export interface WithScoutOptions {

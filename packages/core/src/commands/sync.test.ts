@@ -79,6 +79,23 @@ describe("runSync", () => {
     expect(fakeScout.saveLocal).toHaveBeenCalledOnce();
   });
 
+  it("reports a failed gist sync, and only the final outcome (#439)", async () => {
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    fakeScout.checkpoint.mockResolvedValueOnce(false);
+    expect((await runSync()).persistFailed).toBe(true);
+    expect(stderr).toHaveBeenCalledWith(
+      expect.stringContaining("gist sync failed"),
+    );
+
+    // The scout's own push failed, but the retry went through.
+    fakeScout.syncOpenPRs.mockResolvedValueOnce({
+      ...syncResult,
+      persistFailed: true,
+    });
+    expect((await runSync()).persistFailed).toBeUndefined();
+    stderr.mockRestore();
+  });
+
   it("still checkpoints for gist-mode scouts", async () => {
     await runSync();
     expect(fakeScout.checkpoint).toHaveBeenCalled();
