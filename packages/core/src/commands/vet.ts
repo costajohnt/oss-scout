@@ -3,7 +3,7 @@
  */
 
 import { withScout } from "./with-scout.js";
-import type { ProjectHealth } from "../core/types.js";
+import type { IssueCandidate, ProjectHealth } from "../core/types.js";
 import type { IssueVettingResult, ScoutState } from "../core/schemas.js";
 import {
   ISSUE_URL_PATTERN,
@@ -23,6 +23,11 @@ export interface VetOutput {
   reasonsToApprove: string[];
   reasonsToSkip: string[];
   complexityUnlocked?: true;
+  /** 0-100, the same score search results carry. */
+  viabilityScore: number;
+  antiLLMPolicy: IssueCandidate["antiLLMPolicy"];
+  /** Null when SLM triage is off or failed. */
+  slmTriage: IssueCandidate["slmTriage"];
   projectHealth: ProjectHealth;
   vettingResult: IssueVettingResult;
 }
@@ -50,6 +55,9 @@ export async function runVet(options: VetCommandOptions): Promise<VetOutput> {
       reasonsToApprove: candidate.reasonsToApprove,
       reasonsToSkip: candidate.reasonsToSkip,
       complexityUnlocked: candidate.complexityUnlocked,
+      viabilityScore: candidate.viabilityScore,
+      antiLLMPolicy: candidate.antiLLMPolicy,
+      slmTriage: candidate.slmTriage,
       projectHealth: candidate.projectHealth,
       vettingResult: candidate.vettingResult,
     };

@@ -39,12 +39,15 @@ vi.mock("./core/local-state.js", async (importOriginal) => {
 // (search/features/vetList) never touch the real ~/.oss-scout/cache in tests.
 vi.mock("./core/http-cache.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./core/http-cache.js")>();
+  const entries = new Map<string, string>();
   return {
     ...actual,
     getHttpCache: () =>
-      ({ evictStale: () => 0 }) as unknown as ReturnType<
-        typeof actual.getHttpCache
-      >,
+      ({
+        evictStale: () => 0,
+        set: (key: string, etag: string) => entries.set(key, etag),
+        getEntryIfFresh: (key: string) => entries.get(key) ?? null,
+      }) as unknown as ReturnType<typeof actual.getHttpCache>,
   };
 });
 
@@ -735,6 +738,19 @@ describe("OssScout", () => {
     });
   });
 
+  it("getReposWithClosedPRs lists each rejecting repo once (#431)", () => {
+    const closed = (n: number) => ({
+      url: `https://github.com/org/repo/pull/${n}`,
+      title: "t",
+      closedAt: "2026-01-01T00:00:00Z",
+    });
+    const scout = new OssScout(
+      "test-token",
+      makeState({ closedPRs: [closed(1), closed(2)] }),
+    );
+    expect(scout.getReposWithClosedPRs()).toEqual(["org/repo"]);
+  });
+
   describe("getReposWithMergedPRs", () => {
     it("sorts by merge count descending", () => {
       const scout = makeScout();
@@ -883,6 +899,153 @@ describe("OssScout.features", () => {
         count: 10,
       }),
     );
+  });
+
+  it("passes the skip list to feature discovery (#419)", async () => {
+    vi.mocked(discoverFeatures).mockResolvedValue({
+      quickWins: [],
+      biggerBets: [],
+      anchorRepos: [],
+      message: null,
+    });
+    const scout = new OssScout("test-token", makeState());
+    const url = "https://github.com/foo/bar/issues/9";
+    scout.skipIssue(url);
+    await scout.features();
+    expect(vi.mocked(discoverFeatures).mock.lastCall![0].skippedUrls).toEqual(
+      new Set([url]),
+    );
+  });
+
+  it("records when a run started, also when it fails (#419)", async () => {
+    const started = "2026-06-01T10:00:00.000Z";
+    vi.useFakeTimers({ now: new Date(started) });
+    const failLater = async () => {
+      vi.setSystemTime(new Date("2026-06-01T10:05:00Z"));
+      throw new ValidationError("nothing found");
+    };
+    try {
+      vi.mocked(discoverFeatures).mockImplementationOnce(failLater);
+      const features = new OssScout("test-token", makeState());
+      await expect(features.features()).rejects.toThrow("nothing found");
+      expect(features.getState().lastSearchAt).toBe(started);
+      expect(features.isDirty()).toBe(true);
+
+      vi.setSystemTime(new Date(started));
+      const spy = vi
+        .spyOn(IssueDiscovery.prototype, "searchIssues")
+        .mockImplementationOnce(failLater);
+      const search = new OssScout("test-token", makeState());
+      await expect(search.search()).rejects.toThrow("nothing found");
+      expect(search.getState().lastSearchAt).toBe(started);
+      expect(search.isDirty()).toBe(true);
+      spy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("puts issues the vetter ruled out on the skip list (#429)", async () => {
+    vi.mocked(discoverFeatures).mockImplementation(async (opts) => {
+      opts.onSkipped?.({
+        issue: {
+          url: "https://github.com/foo/bar/issues/3",
+          repo: "foo/bar",
+          number: 3,
+          title: "done",
+        },
+        recommendation: "skip",
+        reasonsToSkip: ["Linked PR already merged"],
+      } as never);
+      return {
+        quickWins: [],
+        biggerBets: [],
+        anchorRepos: [],
+        message: null,
+      };
+    });
+    const scout = new OssScout("test-token", makeState());
+    await scout.features();
+    expect(scout.getSkippedIssues()).toMatchObject([
+      { url: "https://github.com/foo/bar/issues/3", permanent: true },
+    ]);
+    expect(scout.getSavedResults()).toEqual([]);
+  });
+
+  it("complexIssues warm: retries only transient skips, and not again within a day", async () => {
+    const TRANSIENT = "https://github.com/foo/bar/issues/41";
+    const PERMANENT = "https://github.com/foo/bar/issues/42";
+    const skip = (url: string, reason: string, permanent: boolean) => ({
+      url,
+      repo: "foo/bar",
+      number: 1,
+      title: "t",
+      skippedAt: new Date().toISOString(),
+      reason,
+      permanent,
+    });
+    const seen: ReadonlySet<string>[] = [];
+    vi.mocked(discoverFeatures).mockImplementation(async (opts) => {
+      seen.push(opts.skippedUrls!);
+      if (!opts.skippedUrls!.has(TRANSIENT)) {
+        opts.onSkipped?.({
+          issue: { url: TRANSIENT, repo: "foo/bar", number: 1, title: "t" },
+          recommendation: "skip",
+          reasonsToSkip: ["Has existing PR"],
+        } as never);
+      }
+      return { quickWins: [], biggerBets: [], anchorRepos: [], message: null };
+    });
+    const scout = new OssScout(
+      "test-token",
+      makeState({
+        preferences: { complexIssues: "warm" } as never,
+        mergedPRs: [
+          {
+            url: "https://github.com/foo/bar/pull/9",
+            title: "merged",
+            mergedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        skippedIssues: [
+          skip(TRANSIENT, "Has existing PR", false),
+          skip(PERMANENT, "Linked PR already merged", true),
+        ],
+      }),
+    );
+    await scout.features();
+    await scout.features();
+    expect(seen.map((s) => [...s].sort())).toEqual([
+      [PERMANENT],
+      [TRANSIENT, PERMANENT],
+    ]);
+  });
+
+  it("does not write CONTRIBUTING.md text to state (#412)", () => {
+    const vettingResult = {
+      contributionGuidelines: { rawContent: "CONTRIBUTING TEXT" },
+    };
+    const candidate = (n: number, recommendation: string) =>
+      ({
+        issue: {
+          url: `https://github.com/foo/bar/issues/${n}`,
+          repo: "foo/bar",
+          number: n,
+          title: "t",
+          labels: [],
+          vettingResult,
+        },
+        vettingResult,
+        recommendation,
+        reasonsToSkip: [],
+        viabilityScore: 80,
+        searchPriority: "normal",
+      }) as never;
+    const scout = new OssScout("test-token", makeState());
+    scout.saveResults([candidate(1, "approve"), candidate(2, "skip")]);
+    expect(scout.getSavedResults()).toHaveLength(1);
+    expect(scout.getSkippedIssues()).toHaveLength(1);
+    expect(JSON.stringify(scout.getState())).not.toContain("CONTRIBUTING TEXT");
   });
 
   it("per-call overrides take precedence over preferences", async () => {

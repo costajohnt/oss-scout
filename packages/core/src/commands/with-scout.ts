@@ -12,6 +12,8 @@
 import { buildCommandScout } from "./command-scout.js";
 import { requireGitHubToken, getGitHubToken } from "../core/utils.js";
 import { loadLocalState, saveLocalState } from "../core/local-state.js";
+import { errorMessage } from "../core/errors.js";
+import { warn } from "../core/logger.js";
 import type { OssScout } from "../scout.js";
 import type { ScoutState } from "../core/schemas.js";
 
@@ -31,7 +33,7 @@ export async function persistScout(scout: OssScout): Promise<void> {
 }
 
 export interface WithScoutOptions {
-  /** Persist via persistScout after fn resolves. Default false. */
+  /** Persist via persistScout after fn, also when it throws. Default false. */
   persist?: boolean;
   /**
    * Require a GitHub token (throws if absent). Default true. Skip-list
@@ -55,7 +57,23 @@ export async function withScout<T>(
   const resolvedState = state ?? loadLocalState();
   const scout = await buildCommandScout(resolvedState, token);
 
-  const result = await fn(scout);
+  let result: T;
+  try {
+    result = await fn(scout);
+  } catch (err) {
+    // A failed run still changed state worth keeping: its start time (#419)
+    // and the rotation cursors, which advance even when a phase found nothing
+    // (#249 follow-up). A save problem must not hide the original error.
+    if (persist && scout.isDirty()) {
+      await persistScout(scout).catch((saveErr: unknown) =>
+        warn(
+          "with-scout",
+          `Could not save state after a failed run: ${errorMessage(saveErr)}`,
+        ),
+      );
+    }
+    throw err;
+  }
 
   if (persist) {
     await persistScout(scout);

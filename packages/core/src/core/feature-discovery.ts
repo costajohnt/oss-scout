@@ -16,20 +16,54 @@ import type { Octokit } from "@octokit/rest";
 import type { RepoScore, Horizon } from "./schemas.js";
 import type { IssueCandidate } from "./types.js";
 import type { IssueVetter } from "./issue-vetting.js";
-import { errorMessage, rethrowIfFatal } from "./errors.js";
-import { warn } from "./logger.js";
-import { sleep, extractRepoFromUrl } from "./utils.js";
+import {
+  errorMessage,
+  getHttpStatusCode,
+  isRateLimitError,
+  OssScoutError,
+  rethrowIfFatal,
+} from "./errors.js";
+import { info, warn } from "./logger.js";
+import { extractRepoFromUrl } from "./utils.js";
 import { fetchRoadmapIssueRefs } from "./roadmap.js";
 import {
   cachedSearchIssues,
   interleaveArrays,
   languageQualifier,
 } from "./search-phases.js";
+import { queryRepos } from "./warm-repos.js";
 
 const MODULE = "feature-discovery";
 
-/** Delay between per-repo issue lists, mirroring search-phases.INTER_QUERY_DELAY_MS. */
-const INTER_REPO_DELAY_MS = 2000;
+/**
+ * Anchor repos per GraphQL query. The throttling plugin sends one GraphQL
+ * request a second, so batching is what makes a long anchor list fast (#452).
+ * With 50 issues each, five of the busiest public repos stay within GitHub's
+ * per-query resource limit; 100 each does not.
+ */
+const REPOS_PER_QUERY = 5;
+
+/**
+ * Open unassigned issues read per anchor repo, most recently updated first.
+ * Labels are matched here, not in the query, because GitHub can only filter on
+ * exact label names.
+ */
+const ISSUES_PER_REPO = 50;
+
+/**
+ * Matches of one repo that count toward "enough to vet". A low number keeps
+ * one busy repo from ending the walk before the others are read.
+ */
+const MATCHES_COUNTED_PER_REPO = 3;
+
+/** Batches in a row without one readable repo before the walk gives up. */
+const MAX_DEAD_BATCHES = 2;
+
+/** Ceiling on issues vetted per run, whatever count is asked for. */
+const MAX_VETS = 60;
+
+/** Vets in flight at once, as in the search pipeline. */
+const VET_CONCURRENCY = 3;
 
 /** Minimum viability score for a feature candidate to surface — same as scout search. */
 const MIN_VIABILITY_SCORE = 40;
@@ -64,6 +98,42 @@ export const BIGGER_BET_LABELS = new Set([
   "proposal",
 ]);
 
+/** Lower-case words of a label, one space apart, whatever separates them. */
+function labelWords(label: string): string {
+  return label
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+/**
+ * True when `label` contains `term` as whole words: "type: new feature" and
+ * "kind/feature-request" both carry "feature".
+ */
+function labelHasTerm(label: string, term: string): boolean {
+  return ` ${labelWords(label)} `.includes(` ${labelWords(term)} `);
+}
+
+/**
+ * True when the label, or its value after a prefix such as "type:" or "kind/",
+ * is one of FEATURE_EXCLUSION_LABELS. Matching by word would also exclude "not
+ * a bug" and "needs documentation".
+ */
+function isExclusionLabel(label: string): boolean {
+  const value = label.split(/[:/]/).pop()!;
+  return [...FEATURE_EXCLUSION_LABELS].some(
+    (term) =>
+      labelWords(label) === labelWords(term) ||
+      labelWords(value) === labelWords(term),
+  );
+}
+
+/** True when any label contains any of the terms. */
+function hasLabelTerm(labels: string[], terms: Iterable<string>): boolean {
+  const list = [...terms];
+  return labels.some((l) => list.some((t) => labelHasTerm(l, t)));
+}
+
 /**
  * Classify an issue into "quick-win" or "bigger-bet" based on
  * maintainer-commitment signals (milestone presence, label set, ROADMAP.md
@@ -76,10 +146,9 @@ export function classifyHorizon(input: {
   isOnRoadmap?: boolean;
 }): Horizon {
   if (input.hasMilestone || input.isOnRoadmap) return "bigger-bet";
-  for (const label of input.labels) {
-    if (BIGGER_BET_LABELS.has(label.toLowerCase())) return "bigger-bet";
-  }
-  return "quick-win";
+  return hasLabelTerm(input.labels, BIGGER_BET_LABELS)
+    ? "bigger-bet"
+    : "quick-win";
 }
 
 /** A vetted issue candidate stamped with its horizon classification. */
@@ -133,7 +202,7 @@ export function splitByHorizon(
   };
 }
 
-/** Feature labels used to filter issues. Any-of match. */
+/** Feature labels used to filter issues. Any-of match, by whole words. */
 export const FEATURE_LABELS = [
   "enhancement",
   "feature",
@@ -203,10 +272,19 @@ export const NO_ANCHORS_MESSAGE =
 export const NO_RESULTS_MESSAGE =
   "No open feature opportunities in your anchor repos right now. Check back next week, or try `scout search` for fix-mode work.";
 
+/** For an empty list when the run ended with issues or repos left to check. */
+const stoppedEarlyMessage = (
+  vetted: number,
+  issuesLeft: number,
+  reposLeft: number,
+): string =>
+  `None of the ${vetted} feature issues checked qualified. ${issuesLeft} more issues and ${reposLeft} anchor repos were not checked.`;
+
 export interface FeatureSearchResult {
   quickWins: FeatureCandidate[];
   biggerBets: FeatureCandidate[];
   anchorRepos: string[];
+  /** Why the list is empty, or what could not be read. Null when complete. */
   message: string | null;
 }
 
@@ -227,6 +305,10 @@ export interface DiscoverFeaturesOptions {
   aiPolicyBlocklist?: string[];
   /** Drop candidates from repos below this star count, like search does. */
   minStars?: number;
+  /** Issue URLs on the user's skip list; dropped before vetting (#419). */
+  skippedUrls?: ReadonlySet<string>;
+  /** Called with each issue the vetter ruled out; those are never returned. */
+  onSkipped?: (candidate: FeatureCandidate) => void;
 }
 
 /**
@@ -256,6 +338,15 @@ function buildRepoExclusionFilter(opts: {
   };
 }
 
+/** Keeps feature issues the user has not skipped. URLs compare case-insensitively. */
+function buildIssueItemFilter(
+  skippedUrls: ReadonlySet<string> = new Set(),
+): (item: RawIssueItem) => boolean {
+  const skipped = new Set([...skippedUrls].map((u) => u.toLowerCase()));
+  return (item) =>
+    isFeatureIssue(item) && !skipped.has(item.html_url.toLowerCase());
+}
+
 interface RawIssueItem {
   html_url: string;
   title?: string;
@@ -277,17 +368,153 @@ function extractLabels(item: RawIssueItem): string[] {
 }
 
 function isFeatureIssue(item: RawIssueItem): boolean {
-  const labels = extractLabels(item).map((l) => l.toLowerCase());
-  if (labels.length === 0) return false;
-  if (labels.some((l) => FEATURE_EXCLUSION_LABELS.has(l))) return false;
-  return labels.some((l) => (FEATURE_LABELS as readonly string[]).includes(l));
+  const labels = extractLabels(item);
+  return hasLabelTerm(labels, FEATURE_LABELS) && !labels.some(isExclusionLabel);
+}
+
+interface FeatureIssueNode {
+  number: number;
+  url: string;
+  title: string;
+  createdAt: string;
+  milestone: { number: number } | null;
+  comments: { totalCount: number };
+  reactions: { totalCount: number };
+  labels: { nodes: ({ name: string } | null)[] | null } | null;
+}
+
+interface FeatureRepoNode {
+  isArchived?: boolean;
+  stargazerCount?: number;
+  issues: { nodes: (FeatureIssueNode | null)[] | null } | null;
+}
+
+const FEATURE_REPO_FIELDS = `isArchived
+        stargazerCount
+        issues(first: ${ISSUES_PER_REPO}, states: OPEN, filterBy: { assignee: null }, orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes {
+            number
+            url
+            title
+            createdAt
+            milestone { number }
+            comments { totalCount }
+            reactions { totalCount }
+            labels(first: 20) { nodes { name } }
+          }
+        }`;
+
+/**
+ * Open, unassigned issues of each repo, or the error that kept it from being
+ * read. GraphQL because the REST issues list mixes in pull requests, which
+ * fill the page in a busy repo (#429). A repo that no longer exists, is
+ * archived or is below `minStars` has no issues. A repo that failed next to
+ * others is read once more on its own, so one that breaks its query does not
+ * hide its neighbours. `queryFailed` means GitHub answered none of it, as
+ * opposed to refusing single repos.
+ */
+async function listOpenIssues(
+  octokit: Octokit,
+  repos: string[],
+  minStars: number,
+  isRetry = false,
+): Promise<{ lists: Array<RawIssueItem[] | Error>; queryFailed: boolean }> {
+  let data: Record<string, FeatureRepoNode | null | undefined> = {};
+  let errorTypes = new Map<string, string>();
+  let queryError: Error | null = null;
+  try {
+    ({ data, errorTypes } = await queryRepos<FeatureRepoNode>(
+      octokit,
+      repos,
+      FEATURE_REPO_FIELDS,
+      isRetry,
+    ));
+  } catch (err: unknown) {
+    rethrowIfFatal(err);
+    queryError = err instanceof Error ? err : new Error(String(err));
+  }
+
+  let queryFailed = queryError !== null;
+  const lists: Array<RawIssueItem[] | Error> = [];
+  for (const [i, repo] of repos.entries()) {
+    const type = errorTypes.get(`r${i}`);
+    const node = data[`r${i}`];
+    const nodes = node?.issues?.nodes;
+    if (type === "NOT_FOUND") {
+      warn(MODULE, `${repo} no longer exists or is not visible to this token`);
+      lists.push([]);
+    } else if (type === "FORBIDDEN") {
+      lists.push(
+        Object.assign(new Error("GitHub denied access (FORBIDDEN)"), {
+          status: 403,
+        }),
+      );
+    } else if (nodes && type === undefined) {
+      const usable = !node.isArchived && !(node.stargazerCount! < minStars);
+      lists.push(
+        usable ? nodes.flatMap((n) => (n ? [toRawIssueItem(n)] : [])) : [],
+      );
+    } else if (repos.length > 1) {
+      const solo = await listOpenIssues(octokit, [repo], minStars, true);
+      lists.push(...solo.lists);
+      queryFailed &&= solo.queryFailed;
+    } else {
+      lists.push(
+        queryError ?? new Error(type ?? "GitHub returned no issue list"),
+      );
+    }
+  }
+  return { lists, queryFailed };
+}
+
+function toRawIssueItem(node: FeatureIssueNode): RawIssueItem {
+  return {
+    html_url: node.url,
+    title: node.title,
+    labels: (node.labels?.nodes ?? []).flatMap((l) => (l ? [l] : [])),
+    comments: node.comments.totalCount,
+    reactions: { total_count: node.reactions.totalCount },
+    milestone: node.milestone,
+    created_at: node.createdAt,
+    number: node.number,
+  };
+}
+
+/**
+ * Failures of one step over several repos, queries or issues. All failing is
+ * an outage and throws, so it cannot read as "nothing found"; some failing
+ * yields a sentence for the result's message (#429).
+ */
+function incompleteNote(
+  action: string,
+  unit: string,
+  errors: unknown[],
+  total: number,
+): string | null {
+  if (errors.length === 0) return null;
+  const last = errors[errors.length - 1];
+  if (errors.length === total) {
+    // The status keeps resolveErrorCode right when every request was forbidden.
+    const status = getHttpStatusCode(last);
+    const shared = errors.every((e) => getHttpStatusCode(e) === status);
+    throw Object.assign(
+      new OssScoutError(
+        `Could not ${action} any of ${total} ${unit}: ${errorMessage(last)}`,
+        "FEATURES_UNAVAILABLE",
+      ),
+      { status: shared ? status : undefined },
+    );
+  }
+  const note = `Could not ${action} ${errors.length} of ${total} ${unit}, so this list may be incomplete.`;
+  warn(MODULE, note);
+  return note;
 }
 
 /**
  * Extract feature signals from a raw issue, vet it, and classify its horizon.
  * Shared by the anchor (discoverFeatures) and broad (discoverFeaturesBroad)
- * paths (#157). Returns null when vetting fails for this item so the caller
- * can skip it; fatal errors (auth/rate-limit) propagate.
+ * paths (#157). Returns null when the repo is below the star floor; vetting
+ * errors propagate to the caller.
  *
  * `roadmapRefs` is only supplied by the anchor path: when present, the roadmap
  * signal is threaded into both the vet call and the horizon classifier exactly
@@ -313,22 +540,15 @@ async function vetAndClassify(
     typeof item.number === "number" &&
     roadmapRefs.has(item.number);
 
-  let candidate;
-  try {
-    candidate = await vetter.vetIssue(item.html_url, {
-      featureSignals: {
-        reactions,
-        comments,
-        hasMilestone,
-        wontfixNoContributor,
-        ...(useRoadmap ? { onRoadmap } : {}),
-      },
-    });
-  } catch (err: unknown) {
-    rethrowIfFatal(err);
-    warn(MODULE, `vet failed for ${item.html_url}: ${errorMessage(err)}`);
-    return null;
-  }
+  const candidate = await vetter.vetIssue(item.html_url, {
+    featureSignals: {
+      reactions,
+      comments,
+      hasMilestone,
+      wontfixNoContributor,
+      ...(useRoadmap ? { onRoadmap } : {}),
+    },
+  });
 
   // Same rule as search: a failed health check keeps the candidate, since its
   // star count is unknown. The count comes from the vet, so a repo that grows
@@ -349,6 +569,126 @@ async function vetAndClassify(
   return { ...candidate, horizon };
 }
 
+interface VetItem {
+  item: RawIssueItem;
+  roadmapRefs?: ReadonlySet<number>;
+}
+
+interface VetOptions {
+  vetter: IssueVetter;
+  count: number;
+  minStars?: number;
+  splitRatio?: number;
+  onSkipped?: (candidate: FeatureCandidate) => void;
+}
+
+/** What one run has vetted so far. */
+interface VetRun {
+  passing: FeatureCandidate[];
+  failures: unknown[];
+  vetted: number;
+  /** The rate limit that cut the run short. */
+  rateLimit: unknown;
+}
+
+const newVetRun = (): VetRun => ({
+  passing: [],
+  failures: [],
+  vetted: 0,
+  rateLimit: null,
+});
+
+/**
+ * Keeps a rate limit on the run and returns true, so the caller can stop and
+ * still return what passed. Throws a 401. Anything else is the caller's.
+ */
+function endsRun(run: VetRun, err: unknown): boolean {
+  if (!isRateLimitError(err)) {
+    rethrowIfFatal(err);
+    return false;
+  }
+  run.rateLimit = err;
+  return true;
+}
+
+/**
+ * Vet the issues and keep the ones neither ruled out nor below the score
+ * floor. Stops at a rate limit. Shared by the anchor and broad paths.
+ */
+async function vetItems(
+  items: VetItem[],
+  run: VetRun,
+  opts: VetOptions,
+): Promise<void> {
+  if (items.length > 0) info(MODULE, `Vetting ${items.length} issues...`);
+  for (let i = 0; i < items.length; i += VET_CONCURRENCY) {
+    const batch = items.slice(i, i + VET_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      batch.map(({ item, roadmapRefs }) =>
+        vetAndClassify(item, opts.vetter, opts.minStars ?? 0, roadmapRefs),
+      ),
+    );
+    run.vetted += batch.length;
+    let limited = false;
+    for (const [j, outcome] of settled.entries()) {
+      if (outcome.status === "rejected") {
+        const err: unknown = outcome.reason;
+        if (endsRun(run, err)) {
+          limited = true;
+          continue;
+        }
+        warn(
+          MODULE,
+          `vet failed for ${batch[j]!.item.html_url}: ${errorMessage(err)}`,
+        );
+        // Deleted since it was listed: a miss, not a sign of an outage.
+        const status = getHttpStatusCode(err);
+        if (status !== 404 && status !== 410) run.failures.push(err);
+        continue;
+      }
+      const candidate = outcome.value;
+      if (!candidate) continue;
+      if (candidate.recommendation === "skip") {
+        opts.onSkipped?.(candidate);
+        continue;
+      }
+      // Drop low-viability results — same threshold as scout search.
+      if (candidate.viabilityScore >= MIN_VIABILITY_SCORE) {
+        run.passing.push(candidate);
+      }
+    }
+    if (limited) return;
+  }
+}
+
+/**
+ * Split what passed by horizon and say what is missing. Throws the rate limit
+ * when it left nothing to return. `notes` carries what the listing step could
+ * not read.
+ */
+function finishRun(
+  run: VetRun,
+  opts: VetOptions,
+  emptyMessage: string,
+  notes: Array<string | null>,
+): Omit<FeatureSearchResult, "anchorRepos"> {
+  if (run.rateLimit && run.passing.length === 0) throw run.rateLimit;
+  const split = splitByHorizon(run.passing, opts.count, opts.splitRatio);
+  const message = [
+    split.quickWins.length + split.biggerBets.length === 0
+      ? emptyMessage
+      : null,
+    ...notes,
+    incompleteNote("vet", "issues", run.failures, run.vetted),
+    run.rateLimit
+      ? `Stopped early, so this list may be incomplete: ${errorMessage(run.rateLimit)}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return { ...split, message: message || null };
+}
+
 /**
  * Orchestrate `scout features`: anchor resolution → per-repo issue listing
  * → feature-signal extraction → vetting → horizon classification → bucket split.
@@ -357,8 +697,10 @@ async function vetAndClassify(
  * with a human-friendly message when no anchors qualify or no candidates pass
  * the viability threshold.
  *
- * Auth (401) and rate-limit errors propagate. Per-repo and per-issue failures
- * degrade gracefully via `warn`.
+ * Auth errors (401) propagate. A rate limit ends the run: what passed until
+ * then is returned with a note in `message`, and it throws when nothing did.
+ * Per-repo and per-issue failures are named in `message`, and throw when every
+ * repo or issue failed.
  */
 export async function discoverFeatures(
   opts: DiscoverFeaturesOptions,
@@ -377,65 +719,114 @@ export async function discoverFeatures(
     };
   }
 
-  const candidates: FeatureCandidate[] = [];
+  const includeIssue = buildIssueItemFilter(opts.skippedUrls);
+  const run = newVetRun();
+  const failures: unknown[] = [];
+  let queue: VetItem[] = [];
+  let reposRead = 0;
+  let matchesCounted = 0;
+  let deadBatches = 0;
 
-  for (let i = 0; i < anchorRepos.length; i++) {
-    if (i > 0) await sleep(INTER_REPO_DELAY_MS);
-    const [owner, repo] = anchorRepos[i].split("/");
-    // Issues list and roadmap fetch run in parallel — roadmap scraping (#95)
-    // adds at most one extra GET per anchor repo and the result is reused
-    // across every issue in this loop iteration.
-    let response;
-    let roadmapRefs: Set<number>;
-    try {
-      const [listResp, refs] = await Promise.all([
-        opts.octokit.issues.listForRepo({
-          owner,
-          repo,
-          state: "open",
-          sort: "updated",
-          direction: "desc",
-          per_page: 20,
-        }),
-        fetchRoadmapIssueRefs(opts.octokit, owner, repo),
-      ]);
-      response = listResp;
-      roadmapRefs = refs;
-    } catch (err: unknown) {
-      rethrowIfFatal(err);
-      warn(
-        MODULE,
-        `failed to list issues for ${anchorRepos[i]}: ${errorMessage(err)}`,
-      );
-      continue;
-    }
-
-    const items = (response.data as RawIssueItem[]).filter(
-      (it) => !it.pull_request && !it.assignee && isFeatureIssue(it),
+  const readBatch = async (batch: string[]): Promise<VetItem[][]> => {
+    const { lists, queryFailed } = await listOpenIssues(
+      opts.octokit,
+      batch,
+      opts.minStars ?? 0,
     );
+    const matches = await Promise.all(
+      lists.map(async (list, j) => {
+        if (list instanceof Error) {
+          warn(
+            MODULE,
+            `failed to list issues for ${batch[j]}: ${errorMessage(list)}`,
+          );
+          return [];
+        }
+        const items = list.filter(includeIssue);
+        if (items.length === 0) return [];
+        // Roadmap scraping (#95) is only worth its probes for a repo with
+        // something to classify; the refs serve every issue of that repo.
+        const [owner, repo] = batch[j]!.split("/");
+        const roadmapRefs = await fetchRoadmapIssueRefs(
+          opts.octokit,
+          owner!,
+          repo!,
+        );
+        return items.map((item) => ({ item, roadmapRefs }));
+      }),
+    );
+    failures.push(...lists.filter((l) => l instanceof Error));
+    deadBatches = queryFailed ? deadBatches + 1 : 0;
+    return matches;
+  };
 
-    for (const item of items) {
-      const candidate = await vetAndClassify(
-        item,
-        opts.vetter,
-        opts.minStars ?? 0,
-        roadmapRefs,
-      );
-      if (candidate) candidates.push(candidate);
+  info(MODULE, `Reading issues in ${anchorRepos.length} anchor repos...`);
+  // Three vets per wanted result leaves room for rejects. When more than that
+  // are rejected, later rounds read and vet further, up to MAX_VETS.
+  let target = Math.min(Math.max(opts.count * 3, 10), MAX_VETS);
+  for (;;) {
+    const found: VetItem[][] = [];
+    while (
+      !run.rateLimit &&
+      reposRead < anchorRepos.length &&
+      matchesCounted < target
+    ) {
+      const batch = anchorRepos.slice(reposRead, reposRead + REPOS_PER_QUERY);
+      try {
+        found.push(...(await readBatch(batch)));
+      } catch (err: unknown) {
+        // What was read can still be vetted: that is mostly another quota.
+        if (endsRun(run, err)) break;
+        throw err;
+      }
+      reposRead += batch.length;
+      for (const m of found.slice(-batch.length)) {
+        matchesCounted += Math.min(m.length, MATCHES_COUNTED_PER_REPO);
+      }
+      info(MODULE, `Read ${reposRead} of ${anchorRepos.length} anchor repos`);
+      if (deadBatches >= MAX_DEAD_BATCHES) {
+        // The API is down; the repos not tried count as failed too.
+        const last = failures[failures.length - 1];
+        failures.push(...anchorRepos.slice(reposRead).map(() => last));
+        reposRead = anchorRepos.length;
+      }
     }
+    // The repos take turns, so no single one uses up the vets.
+    queue = interleaveArrays([queue, ...found]);
+    await vetItems(queue.splice(0, target - run.vetted), run, opts);
+    const exhausted = queue.length === 0 && reposRead === anchorRepos.length;
+    if (
+      run.rateLimit ||
+      exhausted ||
+      run.failures.length === run.vetted ||
+      run.passing.length >= opts.count ||
+      run.vetted >= MAX_VETS
+    ) {
+      break;
+    }
+    target = Math.min(target * 2, MAX_VETS);
   }
 
-  // Drop low-viability results — same threshold as scout search.
-  const passing = candidates.filter(
-    (c) => c.viabilityScore >= MIN_VIABILITY_SCORE,
-  );
-
-  const split = splitByHorizon(passing, opts.count, opts.splitRatio);
-  const total = split.quickWins.length + split.biggerBets.length;
+  const unread = anchorRepos.length - reposRead;
   return {
-    ...split,
+    ...finishRun(
+      run,
+      opts,
+      queue.length > 0 || unread > 0
+        ? stoppedEarlyMessage(run.vetted, queue.length, unread)
+        : NO_RESULTS_MESSAGE,
+      [
+        run.rateLimit && run.passing.length === 0
+          ? null
+          : incompleteNote(
+              "list issues in",
+              "anchor repos",
+              failures,
+              reposRead,
+            ),
+      ],
+    ),
     anchorRepos,
-    message: total === 0 ? NO_RESULTS_MESSAGE : null,
   };
 }
 
@@ -460,6 +851,10 @@ export interface DiscoverFeaturesBroadOptions {
   splitRatio?: number;
   /** Maximum search results to vet (default 30). */
   maxToVet?: number;
+  /** Issue URLs on the user's skip list; dropped before vetting (#419). */
+  skippedUrls?: ReadonlySet<string>;
+  /** Called with each issue the vetter ruled out; those are never returned. */
+  onSkipped?: (candidate: FeatureCandidate) => void;
 }
 
 const DEFAULT_BROAD_MAX_TO_VET = 30;
@@ -545,8 +940,10 @@ export function buildBroadFeatureSearchQueries(opts: {
  * relationships and so wouldn't qualify under the default `scout features`
  * anchor-based path.
  *
- * Auth (401) and rate-limit errors propagate; per-issue vet failures
- * degrade gracefully.
+ * Auth errors (401) propagate. A rate limit ends the run: what passed until
+ * then is returned with a note in `message`, and it throws when nothing did.
+ * Other failures of a query or a vet are named in `message`, and throw when
+ * all of them failed.
  */
 export async function discoverFeaturesBroad(
   opts: DiscoverFeaturesBroadOptions,
@@ -558,70 +955,60 @@ export async function discoverFeaturesBroad(
   });
   const maxToVet = opts.maxToVet ?? DEFAULT_BROAD_MAX_TO_VET;
 
-  let items: RawIssueItem[];
-  try {
-    // cachedSearchIssues pays the budget tracker and the 15-minute search
-    // cache; this was previously the only Search API call in the pipeline
-    // outside that infrastructure (#121). Runtime items keep the rich
-    // fields (milestone, reactions, ...) the narrow cache type omits.
-    const perQuery: RawIssueItem[][] = [];
-    for (const query of queries) {
-      const data = await cachedSearchIssues(opts.octokit, {
+  // cachedSearchIssues pays the budget tracker and the 15-minute search
+  // cache; this was previously the only Search API call in the pipeline
+  // outside that infrastructure (#121). Runtime items keep the rich
+  // fields (milestone, reactions, ...) the narrow cache type omits.
+  const perQuery: RawIssueItem[][] = [];
+  const failures: unknown[] = [];
+  const run = newVetRun();
+  for (const query of queries) {
+    let data;
+    try {
+      data = await cachedSearchIssues(opts.octokit, {
         q: query,
         sort: "interactions",
         order: "desc",
         per_page: maxToVet,
       });
-      perQuery.push(data.items as unknown as RawIssueItem[]);
+    } catch (err: unknown) {
+      // What was found can still be vetted: search has a quota of its own.
+      if (endsRun(run, err)) break;
+      warn(MODULE, `broad feature search failed: ${errorMessage(err)}`);
+      failures.push(err);
+      continue;
     }
-    // The languages take turns, so the cut to maxToVet covers all of them (#418).
-    const merged = [
-      ...new Map(
-        interleaveArrays(perQuery).map((raw) => [raw.html_url, raw]),
-      ).values(),
-    ];
-    // The queries already carry -repo:/-org: exclusions; the blocklist is
-    // filtered here instead so it can't blow GitHub's query-length/operator
-    // limits, and the post-filter also backstops the query path (#307).
-    const includeRepo = buildRepoExclusionFilter(opts);
-    items = merged
-      .filter((it) => !it.pull_request && !it.assignee && isFeatureIssue(it))
-      .filter((it) => {
-        const repo = extractRepoFromUrl(it.html_url);
-        return repo === null || includeRepo(repo);
-      })
-      .slice(0, maxToVet);
-  } catch (err: unknown) {
-    rethrowIfFatal(err);
-    warn(MODULE, `broad feature search failed: ${errorMessage(err)}`);
-    return {
-      quickWins: [],
-      biggerBets: [],
-      anchorRepos: [],
-      message: NO_BROAD_RESULTS_MESSAGE,
-    };
+    perQuery.push(data.items as unknown as RawIssueItem[]);
   }
+  // The languages take turns, so the cut to maxToVet covers all of them (#418).
+  const merged = [
+    ...new Map(
+      interleaveArrays(perQuery).map((raw) => [raw.html_url, raw]),
+    ).values(),
+  ];
+  const note = incompleteNote("run", "searches", failures, queries.length);
+  // The queries already carry -repo:/-org: exclusions; the blocklist is
+  // filtered here instead so it can't blow GitHub's query-length/operator
+  // limits, and the post-filter also backstops the query path (#307).
+  const includeRepo = buildRepoExclusionFilter(opts);
+  const includeIssue = buildIssueItemFilter(opts.skippedUrls);
+  const items = merged
+    .filter((it) => !it.pull_request && !it.assignee && includeIssue(it))
+    .filter((it) => {
+      const repo = extractRepoFromUrl(it.html_url);
+      return repo === null || includeRepo(repo);
+    })
+    .slice(0, maxToVet);
 
-  const candidates: FeatureCandidate[] = [];
-  for (const item of items) {
-    // No roadmapRefs: roadmap scraping is per-repo and deliberately skipped
-    // on the broad path to keep it cheap. Anchor mode keeps the bonus.
-    const candidate = await vetAndClassify(
-      item,
-      opts.vetter,
-      opts.minStars ?? 0,
-    );
-    if (candidate) candidates.push(candidate);
-  }
-
-  const passing = candidates.filter(
-    (c) => c.viabilityScore >= MIN_VIABILITY_SCORE,
+  // No roadmapRefs: roadmap scraping is per-repo and deliberately skipped
+  // on the broad path to keep it cheap. Anchor mode keeps the bonus.
+  await vetItems(
+    items.map((item) => ({ item })),
+    run,
+    opts,
   );
-  const split = splitByHorizon(passing, opts.count, opts.splitRatio);
-  const total = split.quickWins.length + split.biggerBets.length;
   return {
-    ...split,
+    ...finishRun(run, opts, NO_BROAD_RESULTS_MESSAGE, [note]),
     anchorRepos: [],
-    message: total === 0 ? NO_BROAD_RESULTS_MESSAGE : null,
   };
 }

@@ -143,6 +143,11 @@ export interface ScoutStateReader {
   getReposWithMergedPRs(): string[];
   /** Repos where the user has at least one open PR. */
   getReposWithOpenPRs(): string[];
+  /**
+   * Repos that closed at least one of the user's PRs without merging it.
+   * Optional so existing implementations keep compiling; absent reads as none.
+   */
+  getReposWithClosedPRs?(): string[];
   /** User's starred repos (from GitHub). */
   getStarredRepos(): string[];
   /** Preferred project categories from user preferences. */
@@ -887,9 +892,7 @@ export class IssueVetter {
    * - Everything, when the GitHub username is unknown: the GraphQL `author:`
    *   filter needs a concrete login and the REST path falls back to `@me`.
    */
-  private async prefetchMergedPRCounts(
-    issueRefs: MergedPRRepoRef[],
-  ): Promise<void> {
+  async prefetchMergedPRCounts(issueRefs: MergedPRRepoRef[]): Promise<void> {
     const username = this.stateReader.getGitHubUsername?.() ?? "";
     if (!username) return;
 
