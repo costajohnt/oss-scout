@@ -1,6 +1,9 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import type { Octokit } from "@octokit/rest";
-import type { HttpCache } from "./http-cache.js";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { HttpCache } from "./http-cache.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
 import {
   evaluateSeedHealth,
@@ -203,23 +206,56 @@ describe("passesSeedHealthGate first response", () => {
     expect(listComments).not.toHaveBeenCalled();
   });
 
-  it("skips the signal on a 404 or rate limit instead of dropping", async () => {
-    for (const err of [
-      httpError("Not Found", 404),
-      httpError("API rate limit exceeded", 429),
-    ]) {
-      const { octokit } = mockOctokit(prs(3), err);
-      expect(await gate(octokit)).toBe(true);
+  it("skips the signal on a failed check, without caching the pass (#415)", async () => {
+    for (const status of [404, 502]) {
+      const { octokit, list } = mockOctokit(
+        prs(3),
+        httpError("no luck", status),
+      );
+      const cache = memoryCache();
+      const run = () => passesSeedHealthGate(octokit, "o/r", ago(400), cache);
+      expect(await run()).toBe(true);
+      expect(await run()).toBe(true);
+      expect(list).toHaveBeenCalledTimes(2);
     }
   });
 
-  it("propagates auth errors", async () => {
-    const { octokit } = mockOctokit(prs(3), httpError("Bad credentials", 401));
-    await expect(gate(octokit)).rejects.toThrow("Bad credentials");
+  it("propagates auth errors and rate limits", async () => {
+    for (const [message, status] of [
+      ["Bad credentials", 401],
+      ["API rate limit exceeded", 429],
+    ] as const) {
+      const { octokit } = mockOctokit(prs(3), httpError(message, status));
+      await expect(gate(octokit)).rejects.toThrow(message);
+    }
   });
 });
 
 describe("passesSeedHealthGate", () => {
+  it("keeps the verdict for 7 days across the daily eviction (#415)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oss-scout-seeds-"));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const cache = new HttpCache(dir);
+      const list = vi.fn().mockResolvedValue({ data: [recentPR()] });
+      const octokit = { pulls: { list } } as unknown as Octokit;
+      const run = async (days: number) => {
+        vi.setSystemTime(Date.now() + days * 24 * 60 * 60 * 1000);
+        cache.evictStale();
+        await passesSeedHealthGate(octokit, "o/r", daysAgo(400), cache);
+      };
+      await run(0);
+      await run(3);
+      await run(3);
+      expect(list).toHaveBeenCalledTimes(1);
+      await run(2);
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("caches the verdict so the PR list is read once", async () => {
     const list = vi.fn().mockResolvedValue({ data: [recentPR()] });
     const octokit = { pulls: { list } } as unknown as Octokit;
@@ -493,7 +529,7 @@ describe("fetchDependencySeedRepos", () => {
     expect(wait).toHaveBeenCalledTimes(2);
   });
 
-  it("skips a report that never becomes ready and caches nothing", async () => {
+  it("keeps the URL of a report that is not ready for the next run (#415)", async () => {
     const wait = vi.fn(async () => {});
     const sboms: Record<string, unknown> = {
       "me/app": [notReady],
@@ -508,15 +544,61 @@ describe("fetchDependencySeedRepos", () => {
     ).resolves.toMatchObject({ repos: [] });
     expect(wait).toHaveBeenCalledTimes(SBOM_REPORT_ATTEMPTS - 1);
 
-    // Nothing cached: the next run asks again and picks up the ready report.
+    // The next run picks up the report instead of requesting a new one.
     sboms["me/app"] = sbom("https://github.com/dep/good");
     request.mockClear();
     await expect(
       fetchDependencySeedRepos(octokit, new Set(), 0, cache, wait),
     ).resolves.toMatchObject({ repos: ["dep/good"] });
-    expect(request.mock.calls.map(([route]) => route)).toContain(
-      "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report",
-    );
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0]).toContain("/fetch-report/abc");
+  });
+
+  it("requests a new report once a pending one is old or gone (#415)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oss-scout-seeds-"));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const sboms: Record<string, unknown> = {
+        "me/app": [notReady],
+        "me/cli": httpError("Not Found", 404),
+        "me/gone": httpError("Not Found", 404),
+      };
+      const { octokit, request } = mockOctokit(sboms);
+      const cache = new HttpCache(dir);
+      const run = async () => {
+        request.mockClear();
+        await fetchDependencySeedRepos(octokit, new Set(), 0, cache, noWait);
+        return request.mock.calls.filter(([route]) =>
+          route.endsWith("generate-report"),
+        ).length;
+      };
+      expect(await run()).toBe(3);
+      expect(await run()).toBe(0); // still generating
+      vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
+      cache.evictStale();
+      expect(await run()).toBe(1); // polled once more, then replaced
+      expect(request.mock.calls[0]![0]).toContain("/fetch-report/abc");
+      sboms["me/app"] = httpError("Gone", 410);
+      await expect(run()).resolves.toBe(1);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not take a 403 on the report download for a disabled graph (#415)", async () => {
+    const sboms: Record<string, unknown> = {
+      "me/app": [httpError("Forbidden", 403)],
+      "me/cli": httpError("Not Found", 404),
+      "me/gone": httpError("Not Found", 404),
+    };
+    const { octokit } = mockOctokit(sboms);
+    const cache = memoryCache();
+    const run = () =>
+      fetchDependencySeedRepos(octokit, new Set(), 0, cache, noWait);
+    expect((await run()).repos).toEqual([]);
+    sboms["me/app"] = sbom("https://github.com/dep/good");
+    expect((await run()).repos).toEqual(["dep/good"]);
   });
 
   it("returns nothing on a rate limit and propagates auth errors", async () => {
