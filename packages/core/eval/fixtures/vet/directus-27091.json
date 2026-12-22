@@ -18,7 +18,10 @@
     ],
     "state": "closed",
     "createdAt": "2026-04-10T15:17:40Z",
-    "updatedAtObserved": "2026-06-28T03:46:06Z"
+    "updatedAtObserved": "2026-06-28T03:46:06Z",
+    "updatedAtVetTime": "2026-04-12T07:39:02Z",
+    "authorLogin": "AlexGaillard",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 36409,

@@ -8,12 +8,7 @@
 import { Octokit } from "@octokit/rest";
 import { daysBetween } from "./utils.js";
 import { type ContributionGuidelines, type ProjectHealth } from "./types.js";
-import {
-  errorMessage,
-  getHttpStatusCode,
-  isRateLimitError,
-  rethrowIfFatal,
-} from "./errors.js";
+import { errorMessage, rethrowIfFatal } from "./errors.js";
 import { warn } from "./logger.js";
 import {
   getHttpCache,
@@ -21,7 +16,7 @@ import {
   cachedTimeBased,
   versionedCacheKey,
 } from "./http-cache.js";
-import { probeRepoFile } from "./probe-repo-file.js";
+import { probeContributingGuide } from "./probe-repo-file.js";
 
 const MODULE = "repo-health";
 
@@ -172,15 +167,22 @@ export async function checkProjectHealth(
               headers,
             }) as Promise<{
               data: Array<{
-                commit?: { author?: { date?: string } | null } | null;
+                commit?: {
+                  author?: { date?: string } | null;
+                  committer?: { date?: string } | null;
+                } | null;
               }>;
               headers: Record<string, string>;
             }>,
         );
 
         const lastCommit = commits[0];
+        // Committer date, not author date: a commit written weeks ago and
+        // rebase-merged today is activity today (#431).
         const lastCommitAt =
-          lastCommit?.commit?.author?.date || repoData.pushed_at;
+          lastCommit?.commit?.committer?.date ||
+          lastCommit?.commit?.author?.date ||
+          repoData.pushed_at;
         const daysSinceLastCommit = daysBetween(new Date(lastCommitAt));
 
         const ciStatus: "passing" | "failing" | "unknown" = "unknown";
@@ -224,9 +226,8 @@ export async function checkProjectHealth(
 // ── Contribution guidelines ──
 
 /**
- * Fetch and parse CONTRIBUTING.md (or variants) from a GitHub repo.
- * Probes multiple paths in parallel: CONTRIBUTING.md, .github/CONTRIBUTING.md,
- * docs/CONTRIBUTING.md, contributing.md. Results are cached for CACHE_TTL_MS.
+ * Fetch and parse a repo's contribution guide, wherever GitHub finds it (see
+ * probeContributingGuide). Results are cached for CACHE_TTL_MS.
  */
 export async function fetchContributionGuidelines(
   octokit: Octokit,
@@ -265,56 +266,46 @@ async function fetchContributionGuidelinesUncached(
 ): Promise<ContributionGuidelines | undefined> {
   const cacheKey = `${owner}/${repo}`;
 
-  const filesToCheck = [
-    "CONTRIBUTING.md",
-    ".github/CONTRIBUTING.md",
-    "docs/CONTRIBUTING.md",
-    "contributing.md",
-  ];
-
-  // Probe all paths in parallel — take the first success in priority order.
-  // probeRepoFile rethrows 401/rate-limit, so those still surface here as
-  // rejected results for the pre-scan below; 404s and 5xx come back as a null
-  // text (the primitive warns on 5xx, so no extra warn is needed here).
-  const results = await Promise.allSettled(
-    filesToCheck.map((file) => probeRepoFile(octokit, owner, repo, file)),
+  const { text, transient } = await probeContributingGuide(
+    octokit,
+    owner,
+    repo,
   );
-
-  // Pre-scan: auth/rate-limit must propagate even if a faster probe succeeded —
-  // otherwise a path-restricted token that 401s on .github/CONTRIBUTING.md but
-  // wins on CONTRIBUTING.md would silently hide the auth misconfiguration.
-  for (const result of results) {
-    if (result.status !== "rejected") continue;
-    if (
-      getHttpStatusCode(result.reason) === 401 ||
-      isRateLimitError(result.reason)
-    ) {
-      throw result.reason;
-    }
-  }
-
-  for (const result of results) {
-    if (result.status === "fulfilled" && result.value.text) {
-      const guidelines = parseContributionGuidelines(result.value.text);
-      guidelinesCache.set(cacheKey, { guidelines, fetchedAt: Date.now() });
-      pruneCache();
-      return guidelines;
-    }
-  }
+  const guidelines = text ? parseContributionGuidelines(text) : undefined;
 
   // Cache the negative result too, unless a probe failed transiently (5xx,
   // network): a blip must not pin "no CONTRIBUTING" for an hour (audit L8).
-  const transient = results.some(
-    (r) => r.status === "fulfilled" && r.value.transient,
-  );
-  if (!transient) {
-    guidelinesCache.set(cacheKey, {
-      guidelines: undefined,
-      fetchedAt: Date.now(),
-    });
+  if (guidelines || !transient) {
+    guidelinesCache.set(cacheKey, { guidelines, fetchedAt: Date.now() });
     pruneCache();
   }
-  return undefined;
+  return guidelines;
+}
+
+// Word boundary matters: a bare substring check matches "class", "clang", etc.
+const CLA = String.raw`(?:cla|contributor license agreement)\b`;
+const CLA_MENTION = new RegExp(String.raw`\b${CLA}`);
+/** "no CLA is required", "you don't need to sign a CLA", "a CLA is not required". */
+const CLA_NEGATED = new RegExp(
+  [
+    String.raw`\bno (?:(?:signed|formal|separate|additional) )?${CLA}`,
+    String.raw`(?:\bnot|n't) (?:(?:currently|yet) )?(?:require|need|have|use|ask)\b[^.]{0,60}\b${CLA}`,
+    String.raw`\b${CLA}[^.]{0,40}(?:\bnot|n't) (?:(?:currently|be) )?(?:required|needed|necessary|require|need)\b`,
+  ].join("|"),
+);
+/** "You don't need to sign the CLA again", "... for typo fixes": it exists. */
+const CLA_EXCEPTION = /\b(?:again|if|unless|until|for|when)\b/;
+
+/** True when some sentence mentions a CLA without ruling it out. */
+function requiresCla(lowerContent: string): boolean {
+  return lowerContent
+    .split(/[.!?]\s|\n[ \t]*\n/)
+    .map((sentence) => sentence.replace(/\s+/g, " "))
+    .some(
+      (sentence) =>
+        CLA_MENTION.test(sentence) &&
+        (!CLA_NEGATED.test(sentence) || CLA_EXCEPTION.test(sentence)),
+    );
 }
 
 /**
@@ -354,23 +345,23 @@ function parseContributionGuidelines(content: string): ContributionGuidelines {
     }
   }
 
+  // Whole names only, so "perspective" is not RSpec (#440). The "rc" suffix
+  // covers ".eslintrc" and ".prettierrc".
+  const mentions = (tool: string): boolean =>
+    new RegExp(`(?<![a-z])${tool}(?:rc)?(?![a-z])`).test(lowerContent);
+
   // Detect test framework
-  if (lowerContent.includes("jest")) guidelines.testFramework = "Jest";
-  else if (lowerContent.includes("rspec")) guidelines.testFramework = "RSpec";
-  else if (lowerContent.includes("pytest")) guidelines.testFramework = "pytest";
-  else if (lowerContent.includes("mocha")) guidelines.testFramework = "Mocha";
+  if (mentions("jest")) guidelines.testFramework = "Jest";
+  else if (mentions("rspec")) guidelines.testFramework = "RSpec";
+  else if (mentions("pytest")) guidelines.testFramework = "pytest";
+  else if (mentions("mocha")) guidelines.testFramework = "Mocha";
 
   // Detect linter
-  if (lowerContent.includes("eslint")) guidelines.linter = "ESLint";
-  else if (lowerContent.includes("rubocop")) guidelines.linter = "RuboCop";
-  else if (lowerContent.includes("prettier")) guidelines.formatter = "Prettier";
+  if (mentions("eslint")) guidelines.linter = "ESLint";
+  else if (mentions("rubocop")) guidelines.linter = "RuboCop";
+  else if (mentions("prettier")) guidelines.formatter = "Prettier";
 
-  // Detect CLA requirement. Word boundary matters: a bare substring check
-  // matches "class", "clang", "clarify", etc. and flags nearly every doc.
-  if (
-    /\bcla\b/.test(lowerContent) ||
-    lowerContent.includes("contributor license agreement")
-  ) {
+  if (requiresCla(lowerContent)) {
     guidelines.claRequired = true;
   }
 

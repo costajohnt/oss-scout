@@ -24,6 +24,8 @@ function makeResult(overrides: ResultOverrides = {}): VetEvalResult {
         state: "open",
         createdAt: "2026-01-01T00:00:00Z",
         updatedAtObserved: "2026-01-01T00:00:00Z",
+        updatedAtVetTime: "2026-01-01T00:00:00Z",
+        authorIsBot: false,
       },
       repoMeta: { stars: 10, forks: 1 },
       vetTimeFacts: {
@@ -48,6 +50,7 @@ function makeResult(overrides: ResultOverrides = {}): VetEvalResult {
     },
     clearRequirements: true,
     recommendation: "approve",
+    reasonsToSkip: [],
     viabilityScore: 90,
     pursued: true,
     verdictGrade: "correct",

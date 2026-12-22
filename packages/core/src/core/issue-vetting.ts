@@ -16,6 +16,7 @@ import {
   type IssueCandidate,
   type ProjectCategory,
   type ProjectHealth,
+  type AntiLLMPolicyResult,
   type ScoutPreferences,
   type ScoutState,
   type MergedPRRecord,
@@ -40,7 +41,9 @@ import {
   checkNotClaimed,
   checkUserMergedPRsInRepo,
   analyzeRequirements,
-  commentClaimsIssue,
+  bodyClaimsIssue,
+  type ClaimCheckResult,
+  type ExistingPRCheckResult,
 } from "./issue-eligibility.js";
 import {
   checkProjectHealth,
@@ -96,10 +99,16 @@ const DECIDED_LABEL_VETO =
 
 /**
  * Labels and title words that say the work is not settled, whoever filed it:
- * a roadmap or tracking issue, an RFC, a question, something blocked.
+ * a roadmap or tracking issue, an RFC, something blocked.
  */
 const UNDECIDED_MARKER =
-  /\b(?:tracking|epic|meta|rfc|roadmap|blocked|on[- ]hold|question|discussion|support|needs?[- ](?:info|design|discussion|triage|decision))\b/i;
+  /\b(?:tracking|epic|rfc|roadmap|blocked|on[- ]hold|needs?[- ](?:info|design|discussion|triage|decision))\b/i;
+
+/**
+ * More undecided markers, for labels only: "support" as a label is a help
+ * request, while the title "Add support for Python 3.14" is decided work.
+ */
+const UNDECIDED_LABEL = /\b(?:meta|question|discussion|support)\b/i;
 
 /**
  * Feature-mode signals supplied by the caller (orchestrator) — the vetter
@@ -263,12 +272,23 @@ export interface RecommendationInput {
   existingPRReason?: string;
   claimInconclusive: boolean;
   claimReason?: string;
+  /** Age in days of a lapsed claim: passes, with a note to ask first (#448). */
+  staleClaimDays?: number;
+  /** A closing PR merged before the issue was reopened. */
+  mergedBeforeReopen?: number;
   mergedCountInconclusive: boolean;
+  /** An AI-policy probe failed, so "no policy found" proves nothing (#416). */
+  aiPolicyInconclusive?: boolean;
   effectiveMergedCount: number;
   orgName: string;
   orgHasMergedPRs: boolean;
   matchesCategory: boolean;
   issueClosed: boolean;
+  /**
+   * clearRequirements comes from who filed or accepted the issue, not from
+   * its body (`complexIssues: warm`).
+   */
+  maintainerDecided?: boolean;
   /** noExistingPR && notClaimed && projectActive && clearRequirements. */
   passedAllChecks: boolean;
   /**
@@ -304,6 +324,21 @@ export interface RecommendationOutput {
 }
 
 /**
+ * True when any check could not be completed. Such a vet is never approved,
+ * and never cached: that would pin a transient failure for the whole TTL.
+ */
+function hasInconclusiveChecks(input: RecommendationInput): boolean {
+  return (
+    input.projectCheckFailed ||
+    input.existingPRInconclusive ||
+    input.claimInconclusive ||
+    input.mergedCountInconclusive ||
+    !!input.aiPolicyInconclusive ||
+    input.repoAcceptsContributions === null
+  );
+}
+
+/**
  * Derive the human-readable notes, approve/skip reasons, and the final
  * recommendation from a vet's check results. Pure: no I/O, no state reads — the
  * caller computes the inputs and threads them in. Extracted from vetIssue so
@@ -328,6 +363,14 @@ export function deriveRecommendation(
             : "Existing PR found for this issue",
     );
   if (!input.notClaimed) notes.push("Issue appears to be claimed by someone");
+  else if (input.staleClaimDays !== undefined)
+    notes.push(
+      `Claimed ${Math.round(input.staleClaimDays / 30)} months ago, no open PR; ask first`,
+    );
+  if (input.mergedBeforeReopen !== undefined)
+    notes.push(
+      `Reopened after PR #${input.mergedBeforeReopen} was merged; check what that fix missed`,
+    );
   if (input.existingPRInconclusive) {
     notes.push(
       `Could not verify absence of existing PRs: ${input.existingPRReason || "API error"}`,
@@ -345,6 +388,8 @@ export function deriveRecommendation(
   } else if (!input.projectIsActive) {
     notes.push("Project may be inactive");
   }
+  if (input.aiPolicyInconclusive)
+    notes.push("Could not verify the repo's AI contribution policy");
   if (!input.clearRequirements) notes.push("Issue requirements are unclear");
   if (!input.contributionGuidelinesFound)
     notes.push("No CONTRIBUTING.md found");
@@ -425,13 +470,7 @@ export function deriveRecommendation(
 
   // Downgrade an "approve" when any check was inconclusive — "approve" should
   // only be given when checks actually passed, not when they were skipped.
-  const hasInconclusiveChecks =
-    input.projectCheckFailed ||
-    input.existingPRInconclusive ||
-    input.claimInconclusive ||
-    input.mergedCountInconclusive ||
-    input.repoAcceptsContributions === null;
-  if (recommendation === "approve" && hasInconclusiveChecks) {
+  if (recommendation === "approve" && hasInconclusiveChecks(input)) {
     recommendation = "needs_review";
     notes.push(
       "Recommendation downgraded: one or more checks were inconclusive",
@@ -442,7 +481,147 @@ export function deriveRecommendation(
     if (recommendation === "approve") recommendation = "needs_review";
   }
 
+  if (input.maintainerDecided)
+    notes.push(
+      "Requirements taken as decided: maintainer-filed or triage-accepted",
+    );
+
   return { notes, reasonsToApprove, reasonsToSkip, recommendation };
+}
+
+/** What a vet found out about an issue and its repo, before any judgment. */
+export interface VetFacts {
+  issue: Pick<
+    PrefetchedIssueCore,
+    | "title"
+    | "body"
+    | "labels"
+    | "state"
+    | "authorLogin"
+    | "authorIsBot"
+    | "authorLooksLikeBot"
+    | "authorIsMaintainer"
+  >;
+  /** The configured GitHub username; empty when unknown. */
+  username: string;
+  existingPRCheck: ExistingPRCheckResult;
+  /** Fails for a claim comment or an assignee other than the user. */
+  claimCheck: ClaimCheckResult;
+  projectHealth: ProjectHealth;
+  contributionGuidelinesFound: boolean;
+  antiLLMPolicy: AntiLLMPolicyResult;
+  /** The user's merged PRs in the repo; null when the count failed. */
+  mergedPRCount: number | null;
+  orgName: string;
+  orgHasMergedPRs: boolean;
+  matchesCategory: boolean;
+  /** complexIssues is "warm" and the user has a merged PR in the repo. */
+  complexityUnlocked: boolean;
+}
+
+/**
+ * Turn the facts of a vet into the input of deriveRecommendation. Pure. The
+ * vet eval calls this too, so a rule added here is measured there (#428).
+ */
+export function buildRecommendationInput(facts: VetFacts): RecommendationInput {
+  const { issue, username, existingPRCheck, claimCheck, projectHealth } = facts;
+  const isUser = (login: string | undefined): boolean =>
+    username !== "" && login?.toLowerCase() === username.toLowerCase();
+  const noExistingPR = existingPRCheck.passed;
+  const linkedPR = existingPRCheck.linkedPR;
+
+  // An old claim lapses only when nothing came of it: with an open PR it
+  // still stands (#448).
+  const staleClaimDays = claimCheck.staleClaimDays;
+  const notClaimed =
+    claimCheck.passed &&
+    !(staleClaimDays !== undefined && linkedPR?.state === "open");
+
+  // Takeability: signals that the issue is spoken for even with no
+  // assignee, linked PR or claiming comment. Both read the issue itself, so
+  // they cost no API calls.
+  const isOwnIssue = isUser(issue.authorLogin);
+  let notTakeableReason: string | undefined;
+  if (issue.authorIsBot) {
+    notTakeableReason = "Filed by a bot account";
+  } else if (!isOwnIssue && bodyClaimsIssue(issue.body)) {
+    notTakeableReason = "Reporter offered to send the fix";
+  }
+  const cautionReasons: string[] = [];
+  if (!issue.authorIsBot && issue.authorLooksLikeBot)
+    cautionReasons.push("Author login looks like a bot");
+  const openMentions = existingPRCheck.openMentions ?? [];
+  if (openMentions.length > 0)
+    cautionReasons.push(
+      `Open PR ${openMentions.map((pr) => `#${pr.number}`).join(", ")} mentions this issue`,
+    );
+  if (facts.antiLLMPolicy.matched)
+    cautionReasons.push(
+      `AI contribution policy in ${facts.antiLLMPolicy.sourceFile ?? "repo docs"}`,
+    );
+
+  // In an unlocked repo, who filed or accepted the issue stands in for
+  // code in the body: a maintainer's prose spec is a decided piece of work.
+  // Not for an empty body, and not when a label or the title says the
+  // work is still open (a tracking issue, an RFC, something blocked).
+  const bodyIsClear = analyzeRequirements(issue.body);
+  const maintainerDecided =
+    facts.complexityUnlocked &&
+    !bodyIsClear &&
+    issue.body.trim().length >= 50 &&
+    ![issue.title, ...issue.labels].some((t) => UNDECIDED_MARKER.test(t)) &&
+    !issue.labels.some((l) => UNDECIDED_LABEL.test(l)) &&
+    ((!!issue.authorIsMaintainer && !isOwnIssue) ||
+      issue.labels.some(
+        (l) => DECIDED_LABEL.test(l) && !DECIDED_LABEL_VETO.test(l),
+      ));
+  const clearRequirements = bodyIsClear || maintainerDecided;
+
+  return {
+    noExistingPR,
+    // The user's own open PR means "you're already on it", not competition
+    // (#166).
+    ownPR:
+      !noExistingPR &&
+      linkedPR?.state === "open" &&
+      !linkedPR.merged &&
+      isUser(linkedPR.author),
+    // Linked-PR lifecycle gate (#249 part B): merged means the issue is
+    // resolved, closed-unmerged that the attempt was abandoned or rejected.
+    // Both are hard skips. A merged PR has state "closed" and merged true.
+    linkedPRMerged: !!linkedPR?.merged,
+    linkedPRClosed: linkedPR?.state === "closed" && !linkedPR.merged,
+    notClaimed,
+    clearRequirements,
+    maintainerDecided,
+    contributionGuidelinesFound: facts.contributionGuidelinesFound,
+    projectIsActive: projectHealth.checkFailed ? false : projectHealth.isActive,
+    projectCheckFailed: !!projectHealth.checkFailed,
+    projectFailureReason: projectHealth.failureReason,
+    existingPRInconclusive: !!existingPRCheck.inconclusive,
+    existingPRReason: existingPRCheck.reason,
+    staleClaimDays,
+    mergedBeforeReopen: existingPRCheck.mergedBeforeReopen,
+    claimInconclusive: !!claimCheck.inconclusive,
+    claimReason: claimCheck.reason,
+    mergedCountInconclusive: facts.mergedPRCount === null,
+    aiPolicyInconclusive: !!facts.antiLLMPolicy.inconclusive,
+    effectiveMergedCount: facts.mergedPRCount ?? 0,
+    orgName: facts.orgName,
+    orgHasMergedPRs: facts.orgHasMergedPRs,
+    matchesCategory: facts.matchesCategory,
+    issueClosed: issue.state === "closed",
+    // A failed health check neither penalizes nor credits the repo here;
+    // projectCheckFailed blocks the approve.
+    passedAllChecks:
+      noExistingPR &&
+      notClaimed &&
+      (projectHealth.checkFailed || projectHealth.isActive) &&
+      clearRequirements,
+    repoAcceptsContributions: repoAcceptsContributionsFromHealth(projectHealth),
+    notTakeableReason,
+    cautionReasons,
+  };
 }
 
 export class IssueVetter {
@@ -540,6 +719,11 @@ export class IssueVetter {
     const complexityUnlocked = complexMode === "warm" && hasMergedPRsInRepo;
 
     const username = this.stateReader.getGitHubUsername?.() ?? "";
+    // Anyone else assigned means the issue is taken, whatever the comments
+    // say (#424). The user's own assignment is not a claim against them.
+    const assignedToOther = (core.assignees ?? []).some(
+      (login) => login.toLowerCase() !== username.toLowerCase(),
+    );
 
     // Run all vetting checks in parallel — delegates to standalone functions
     const [
@@ -553,7 +737,16 @@ export class IssueVetter {
         closingOnly: complexityUnlocked,
         username,
       }),
-      checkNotClaimed(this.octokit, owner, repo, number, core.commentCount),
+      assignedToOther
+        ? ({ passed: false } as ClaimCheckResult)
+        : checkNotClaimed(
+            this.octokit,
+            owner,
+            repo,
+            number,
+            core.commentCount,
+            username,
+          ),
       checkProjectHealth(this.octokit, owner, repo),
       fetchContributionGuidelines(this.octokit, owner, repo),
       hasMergedPRsInRepo
@@ -579,122 +772,10 @@ export class IssueVetter {
       { contributingText: contributionGuidelines?.rawContent },
     );
 
-    const noExistingPR = existingPRCheck.passed;
-    const notClaimed = claimCheck.passed;
-
-    // Is the linked PR the user's own open PR (#166)? If so the issue is
-    // "you're already on it", not competition. (`username` is read above.)
-
-    // Takeability: signals that the issue is spoken for even with no
-    // assignee, linked PR or claiming comment. Both read the issue itself, so
-    // they cost no API calls.
-    const isOwnIssue =
-      username !== "" &&
-      core.authorLogin?.toLowerCase() === username.toLowerCase();
-    let notTakeableReason: string | undefined;
-    if (core.authorIsBot) {
-      notTakeableReason = "Filed by a bot account";
-    } else if (!isOwnIssue && commentClaimsIssue(core.body)) {
-      notTakeableReason = "Reporter offered to send the fix";
-    }
-    const cautionReasons: string[] = [];
-    if (!core.authorIsBot && core.authorLooksLikeBot)
-      cautionReasons.push("Author login looks like a bot");
-    const openMentions = existingPRCheck.openMentions ?? [];
-    if (openMentions.length > 0)
-      cautionReasons.push(
-        `Open PR ${openMentions.map((pr) => `#${pr.number}`).join(", ")} mentions this issue`,
-      );
-    if (antiLLMPolicy.matched)
-      cautionReasons.push(
-        `AI contribution policy in ${antiLLMPolicy.sourceFile ?? "repo docs"}`,
-      );
-    const linkedPR = existingPRCheck.linkedPR;
-    const ownPR =
-      !noExistingPR &&
-      !!linkedPR &&
-      linkedPR.state === "open" &&
-      !linkedPR.merged &&
-      username !== "" &&
-      linkedPR.author.toLowerCase() === username.toLowerCase();
-    // Linked-PR lifecycle gate (#249 part B): a merged linked PR means the
-    // issue is resolved; a closed-unmerged one means the attempt was
-    // abandoned/rejected. Both are hard skips. (state === "closed" && merged
-    // is how buildLinkedPRFromTimelineEvent encodes a merged PR.)
-    const linkedPRMerged = !!linkedPR && linkedPR.merged;
-    const linkedPRClosed =
-      !!linkedPR && linkedPR.state === "closed" && !linkedPR.merged;
-
-    // Analyze issue quality
-    const bodyIsClear = analyzeRequirements(core.body);
-    // In an unlocked repo, who filed or accepted the issue stands in for
-    // code in the body: a maintainer's prose spec is a decided piece of work.
-    // Not for an empty body, and not when a label or the title says the
-    // work is still open (a tracking issue, an RFC, something blocked).
-    const maintainerDecided =
-      complexityUnlocked &&
-      !bodyIsClear &&
-      core.body.trim().length >= 50 &&
-      ![core.title, ...core.labels].some((t) => UNDECIDED_MARKER.test(t)) &&
-      ((!!core.authorIsMaintainer && !isOwnIssue) ||
-        core.labels.some(
-          (l) => DECIDED_LABEL.test(l) && !DECIDED_LABEL_VETO.test(l),
-        ));
-    const clearRequirements = bodyIsClear || maintainerDecided;
-
-    // When the health check itself failed (API error), use a neutral default:
-    // don't penalize the repo as inactive, but don't credit it as active either.
-    const projectActive = projectHealth.checkFailed
-      ? true
-      : projectHealth.isActive;
-
-    // Repo-intrinsic merge-acceptance gate (#248/#249/#1575): does this repo
-    // merge PR-based contributions at all? A high-star repo that merges nothing
-    // is exactly the spam case that used to get auto-approved. Independent of
-    // our own contribution history, unlike effectiveMergedCount below.
-    const repoAcceptsContributions =
-      repoAcceptsContributionsFromHealth(projectHealth);
-
-    const vettingResult: IssueVettingResult = {
-      passedAllChecks:
-        noExistingPR && notClaimed && projectActive && clearRequirements,
-      checks: {
-        noExistingPR,
-        notClaimed,
-        projectActive,
-        clearRequirements,
-        contributionGuidelinesFound: !!contributionGuidelines,
-      },
-      contributionGuidelines,
-      linkedPR: existingPRCheck.linkedPR,
-      notes: [],
-    };
-
-    // Create tracked issue. It holds a reference to vettingResult, whose
-    // notes are filled in by deriveRecommendation below.
-    const trackedIssue: TrackedIssue = {
-      id: core.id,
-      url: issueUrl,
-      repo: repoFullName,
-      number,
-      title: core.title,
-      status: "candidate",
-      labels: core.labels,
-      createdAt: core.createdAt,
-      updatedAt: core.updatedAt,
-      vetted: true,
-      vettingResult,
-    };
-
-    // Effective merged PR count: prefer local state (authoritative if present),
-    // fall back to live GitHub API count to detect contributions made before
-    // using oss-scout. null means the live check transiently failed: score as
-    // 0 but treat the result as inconclusive so it is not cached.
-    const mergedCountInconclusive =
-      !hasMergedPRsInRepo && userMergedPRCount === null;
-    const effectiveMergedCount = hasMergedPRsInRepo
-      ? 1
-      : (userMergedPRCount ?? 0);
+    // Merged PR count: prefer local state (authoritative if present), fall
+    // back to the live GitHub count to detect contributions made before using
+    // oss-scout. null means the live check transiently failed.
+    const mergedPRCount = hasMergedPRsInRepo ? 1 : userMergedPRCount;
 
     // Org-level affinity (user has merged PRs in another repo under same org).
     const orgName = repoFullName.split("/")[0];
@@ -710,55 +791,51 @@ export class IssueVetter {
       this.stateReader.getProjectCategories(),
     );
 
-    // GitHub answers 200 for closed issues, so without an explicit state
-    // check a closed issue would vet as still available (#120).
-    const issueClosed = core.state === "closed";
-
-    // Never cache a verdict built on inconclusive/failed checks (e.g. a
-    // transient 5xx): that would pin a degraded result for the whole TTL.
-    const hasInconclusiveChecks =
-      projectHealth.checkFailed ||
-      !!existingPRCheck.inconclusive ||
-      !!claimCheck.inconclusive ||
-      mergedCountInconclusive ||
-      repoAcceptsContributions === null;
-
+    const input = buildRecommendationInput({
+      issue: core,
+      username,
+      existingPRCheck,
+      claimCheck,
+      projectHealth,
+      contributionGuidelinesFound: !!contributionGuidelines,
+      antiLLMPolicy,
+      mergedPRCount,
+      orgName,
+      orgHasMergedPRs,
+      matchesCategory,
+      complexityUnlocked,
+    });
+    const { noExistingPR, notClaimed, clearRequirements } = input;
     const { notes, reasonsToApprove, reasonsToSkip, recommendation } =
-      deriveRecommendation({
+      deriveRecommendation(input);
+
+    const vettingResult: IssueVettingResult = {
+      passedAllChecks: input.passedAllChecks,
+      checks: {
         noExistingPR,
-        ownPR,
-        linkedPRMerged,
-        linkedPRClosed,
         notClaimed,
+        projectActive: projectHealth.checkFailed || projectHealth.isActive,
         clearRequirements,
-        contributionGuidelinesFound: !!contributionGuidelines,
-        projectIsActive: projectHealth.checkFailed
-          ? false
-          : projectHealth.isActive,
-        projectCheckFailed: !!projectHealth.checkFailed,
-        projectFailureReason: projectHealth.failureReason,
-        existingPRInconclusive: !!existingPRCheck.inconclusive,
-        existingPRReason: existingPRCheck.inconclusive
-          ? existingPRCheck.reason
-          : undefined,
-        claimInconclusive: !!claimCheck.inconclusive,
-        claimReason: claimCheck.inconclusive ? claimCheck.reason : undefined,
-        mergedCountInconclusive,
-        effectiveMergedCount,
-        orgName,
-        orgHasMergedPRs,
-        matchesCategory,
-        issueClosed,
-        passedAllChecks: vettingResult.passedAllChecks,
-        repoAcceptsContributions,
-        notTakeableReason,
-        cautionReasons,
-      });
-    vettingResult.notes = notes;
-    if (maintainerDecided)
-      notes.push(
-        "Requirements taken as decided: maintainer-filed or triage-accepted",
-      );
+        contributionGuidelinesFound: input.contributionGuidelinesFound,
+      },
+      contributionGuidelines,
+      linkedPR: existingPRCheck.linkedPR,
+      notes,
+    };
+
+    const trackedIssue: TrackedIssue = {
+      id: core.id,
+      url: issueUrl,
+      repo: repoFullName,
+      number,
+      title: core.title,
+      status: "candidate",
+      labels: core.labels,
+      createdAt: core.createdAt,
+      updatedAt: core.updatedAt,
+      vetted: true,
+      vettingResult,
+    };
 
     // Calculate repo quality bonus from star/fork counts. A failed health
     // check carries no counts (#158), so the bonus is 0 in that case.
@@ -784,7 +861,7 @@ export class IssueVetter {
       issueUpdatedAt: core.updatedAt,
       closedWithoutMergeCount:
         this.stateReader.getClosedWithoutMergeCount?.(repoFullName) ?? 0,
-      mergedPRCount: effectiveMergedCount,
+      mergedPRCount: input.effectiveMergedCount,
       orgHasMergedPRs,
       repoQualityBonus,
       matchesPreferredCategory: matchesCategory,
@@ -793,7 +870,7 @@ export class IssueVetter {
 
     const starredRepos = this.stateReader.getStarredRepos();
     let searchPriority: SearchPriority = "normal";
-    if (effectiveMergedCount > 0) {
+    if (input.effectiveMergedCount > 0) {
       searchPriority = "merged_pr";
     } else if (starredRepos.includes(repoFullName)) {
       searchPriority = "starred";
@@ -818,7 +895,7 @@ export class IssueVetter {
 
     const result: IssueCandidate = {
       issue: trackedIssue,
-      issueState: issueClosed ? "closed" : "open",
+      issueState: input.issueClosed ? "closed" : "open",
       vettingResult,
       projectHealth,
       antiLLMPolicy,
@@ -835,11 +912,10 @@ export class IssueVetter {
     };
 
     // Cache the vetting result to avoid redundant API calls on repeated
-    // searches — but never cache results built on inconclusive/failed checks
-    // (e.g. a transient 5xx): that would pin a degraded verdict for the whole
-    // TTL. Next vet retries instead. Mirrors the error-path rule in
+    // searches — but never results built on inconclusive checks. Next vet
+    // retries instead. Mirrors the error-path rule in
     // issue-eligibility's checkUserMergedPRsInRepo.
-    if (!hasInconclusiveChecks) {
+    if (!hasInconclusiveChecks(input)) {
       cache.set(cacheKey, "", result);
     }
 
@@ -861,6 +937,12 @@ export class IssueVetter {
       repo,
       issue_number: number,
     });
+    // GitHub's issues API also answers for pull request numbers (#439).
+    if (ghIssue.pull_request) {
+      throw new ValidationError(
+        `Not an issue: https://github.com/${owner}/${repo}/pull/${number} is a pull request`,
+      );
+    }
     return {
       id: ghIssue.id,
       title: ghIssue.title,
@@ -880,6 +962,7 @@ export class IssueVetter {
       authorIsMaintainer: MAINTAINER_ASSOCIATIONS.has(
         ghIssue.author_association ?? "",
       ),
+      assignees: (ghIssue.assignees ?? []).map((a) => a.login),
     };
   }
 

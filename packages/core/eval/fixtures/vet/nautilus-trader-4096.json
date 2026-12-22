@@ -11,7 +11,10 @@
     "labels": ["bug", "wontfix"],
     "state": "closed",
     "createdAt": "2026-05-19T10:25:11Z",
-    "updatedAtObserved": "2026-05-20T00:54:31Z"
+    "updatedAtObserved": "2026-05-20T00:54:31Z",
+    "updatedAtVetTime": "2026-05-19T23:58:56Z",
+    "authorLogin": "Baerenstein",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 24464,

@@ -34,7 +34,7 @@ export function buildReport(summary: VetEvalSummary, meta: ReportMeta): string {
   lines.push(`# oss-scout vet eval — ${meta.date}`);
   lines.push("");
   lines.push(
-    `Model: oss-scout deterministic vet/scoring algorithm (\`deriveRecommendation\` + ` +
+    `Model: oss-scout deterministic vet/scoring algorithm (\`buildRecommendationInput\` + \`deriveRecommendation\` + ` +
       `\`calculateViabilityScore\`, current \`main\`). No LLM in the default vet path — ` +
       `see "Honest limits" below for what this does and doesn't mean.`,
   );
@@ -95,7 +95,7 @@ export function buildReport(summary: VetEvalSummary, meta: ReportMeta): string {
   for (const r of summary.measurable) {
     lines.push(
       `| ${r.fixture.id} | ${r.fixture.outcome.label} | ${r.fixture.expectedVerdict} | ` +
-        `${r.recommendation} | ${r.viabilityScore} | ${gradeIcon[r.verdictGrade]} ${r.verdictGrade} |`,
+        `${r.recommendation} | ${r.viabilityScore} | ${gradeIcon[r.verdictGrade]} ${r.verdictGrade}${r.fixture.knownMiss ? " (known miss)" : ""} |`,
     );
   }
   lines.push("");

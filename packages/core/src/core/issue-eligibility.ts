@@ -7,7 +7,6 @@
  */
 
 import { Octokit } from "@octokit/rest";
-import { paginateAll } from "./pagination.js";
 import { errorMessage, rethrowIfFatal } from "./errors.js";
 import { warn } from "./logger.js";
 import {
@@ -21,6 +20,7 @@ import {
 } from "./search-budget.js";
 import type { CheckResult, LinkedPR } from "./types.js";
 import { isLinkedPRStalled } from "./linked-pr.js";
+import { daysBetween, parseGitHubUrl } from "./utils.js";
 
 /**
  * Result of the existing-PR check, including metadata for the first linked PR
@@ -35,113 +35,165 @@ export type ExistingPRCheckResult = CheckResult & {
    * be fixing it in pieces ("Part of #N").
    */
   openMentions?: LinkedPR[];
+  /**
+   * The newest closing PR that was merged before the issue was reopened. Not
+   * a block: its fix did not hold.
+   */
+  mergedBeforeReopen?: number;
 };
-
-/** Shape of a cross-referenced PR event from the GitHub issue timeline API. */
-type CrossRefEvent = {
-  event?: string;
-  source?: {
-    issue?: {
-      number?: number;
-      state?: string;
-      html_url?: string;
-      updated_at?: string;
-      user?: { login?: string };
-      pull_request?: { merged_at?: string | null };
-    };
-  };
-};
-
-function isLinkedPREvent(e: CrossRefEvent): boolean {
-  return e.event === "cross-referenced" && !!e.source?.issue?.pull_request;
-}
-
-/**
- * Build a LinkedPR from a cross-referenced timeline event's source.issue.
- * Returns null if required fields are missing — and warns, because callers
- * only invoke this after asserting the event is a linked-PR event, so a
- * null return signals API shape drift, not absent data.
- */
-function buildLinkedPRFromTimelineEvent(
-  e: CrossRefEvent,
-  context: { owner: string; repo: string; issueNumber: number },
-): LinkedPR | null {
-  const issue = e.source?.issue;
-  const ctx = `${context.owner}/${context.repo}#${context.issueNumber}`;
-  if (!issue || typeof issue.number !== "number") {
-    warn(
-      MODULE,
-      `Cross-referenced timeline event for ${ctx} missing source.issue.number — possible API shape drift`,
-    );
-    return null;
-  }
-  const author = issue.user?.login;
-  if (!author) {
-    warn(
-      MODULE,
-      `Cross-referenced PR #${issue.number} for ${ctx} has no user.login (deleted user?) — skipping linkedPR metadata`,
-    );
-    return null;
-  }
-  const url = issue.html_url;
-  if (!url) {
-    warn(
-      MODULE,
-      `Cross-referenced PR #${issue.number} for ${ctx} missing html_url — skipping linkedPR metadata`,
-    );
-    return null;
-  }
-  // updatedAt is read directly from the timeline event's source.issue
-  // (issue.updated_at is exposed on the cross-reference payload), so no
-  // extra pulls.get round-trip is needed. Left undefined when absent —
-  // isLinkedPRStalled treats missing data as not-stalled.
-  return {
-    number: issue.number,
-    author,
-    state: issue.state === "closed" ? "closed" : "open",
-    merged: !!issue.pull_request?.merged_at,
-    url,
-    updatedAt: issue.updated_at,
-  };
-}
 
 const MODULE = "issue-eligibility";
 
 /**
  * Claim detection, applied per clause (sentence). Plain substring matching
  * flagged questions ("is anyone working on it?") and negations ("no one is
- * working on this") as claims. Rules:
+ * working on this") as claims. Rules for comments:
  *
- * - A clause ending in "?" is never a claim, EXCEPT a permission request
- *   ("can I work on this?"), which is the author asking to take the issue.
- * - A declarative clause with an indefinite or negated subject (anyone,
- *   someone, nobody, not, ...) is never a claim.
- * - Otherwise declarative claim patterns match, including third-person
- *   ("Bob is working on it" means the issue is taken).
+ * - A clause ending in "?" is never a claim, EXCEPT a request to have the
+ *   issue ("can I work on this?", "could you assign this to me?") or stated
+ *   intent ("I'd like to work on this, is it free?").
+ * - A negation ahead of the claim, or handing the issue back, cancels it.
+ * - "working on this" needs a subject. First person counts, and so does a
+ *   third person ("Bob is working on it" means the issue is taken), unless
+ *   that subject is indefinite, negated or hypothetical.
+ *
+ * An issue body gets a narrower set (see bodyClaimsIssue): there "working on
+ * this" usually means "functioning".
+ *
+ * All input is attacker-controlled. Clauses have their whitespace collapsed
+ * first, and no pattern puts an unbounded run at an unanchored start, so
+ * matching stays linear in the text length.
  */
+
 /**
- * Object that refers to the issue at hand: this/it/that, "the <thing>",
- * "#123", "issue ...". Deliberately excludes "a <thing>" ("can I work on a
- * repro?" introduces new work, it does not claim the issue). The numeric
- * branch requires the # prefix: a bare number collides with quantity idioms
- * ("can I take 5 minutes"). Residual misses: gerund objects ("work on
- * fixing the bug") and bare numbers ("work on 126").
+ * Text beyond this is not matched. A backstop for the linear-time rule above:
+ * GitHub allows 65,536 characters, and anyone can write them (#444).
  */
-const ISSUE_OBJECT = String.raw`(?:this\b|it\b|that\b|the\b|#\d+|issue\b)`;
+const MAX_MATCH_CHARS = 20_000;
+
+/** What the issue at hand gets called: "this bug", "the task". */
+const THING =
+  "(?:issue|one|bug|feature|task|ticket|problem|fix|improvement|enhancement|request|typo)";
+
+/** What may follow "this" when it stands for the issue, not "this page". */
+const AFTER_THIS = String.raw`(?= ?(?:$|[^\w\s]|(?:${THING}|\w+ly|myself|already|too|also|now|right|today|tonight|tomorrow|this|next|over|soon|asap|atm|later|first|again|and|but|so|or|if|as|since|because|unless|until|after|before|while|when|once|with|for|in|on|at|by|from|via|using|during|please|pls|plz|thanks|thank)\b))`;
+
+/** "it"/"this"/"that" standing for the issue at hand. */
+const THIS_ISSUE = String.raw`(?:it\b(?! (?:into|up with|would|will|is|was)\b)|(?:this|that)\b${AFTER_THIS})`;
+
+/**
+ * Object of a claim in a comment: THIS_ISSUE, "the [auth] <thing>", "#123",
+ * "issue ...". Deliberately excludes "a <thing>" ("can I work on a repro?"
+ * introduces new work, it does not claim the issue) and "the" with any other
+ * noun ("the screenshots", "the title of this issue"). The numeric branch
+ * requires the # prefix: a bare number collides with quantity idioms ("can I
+ * take 5 minutes"). Residual misses: gerund objects ("work on fixing the
+ * bug") and bare numbers ("work on 126").
+ */
+const ISSUE_OBJECT = String.raw`(?:${THIS_ISSUE}|the (?:(?!(?:of|in|on|for|to|from|this|that)\b)[\w-]+ ){0,2}(?:${THING}|module|item|part|implementation)\b(?! (?:title|description|templates?|tracker|labels?|list)\b)|#\d+|issue\b)`;
+
+/**
+ * Object of a claim in an issue body. A match there is a hard skip, and bug
+ * reports say "I'll fix it by pinning lodash" about their own project, so
+ * the object has to end the statement.
+ */
+const BODY_END = String.raw`(?= ?(?:$|[^\w\s]|(?:myself|if|once)\b))`;
+const BODY_THIS = String.raw`this\b(?: ${THING}\b)?${BODY_END}`;
+const BODY_OBJECT = String.raw`(?:(?:it|that)\b${BODY_END}|${BODY_THIS})`;
+
+const TAKE_ON = "(?:take(?: on| up)?|work on|tackle|pick up)";
+const PICK_THIS_UP = String.raw`(?:pick|take) (?:this|it|that)(?: ${THING})? up\b(?! with\b)`;
+
+/** "I'll / I'd like to ... <take|fix|work on> <object>". */
+function intentPattern(intent: string, action: string): RegExp {
+  return new RegExp(
+    String.raw`\bi ?(?:${intent}) (?:(?:also|gladly|definitely|now|just) )?(?:\w+ and )?(?:${action})`,
+  );
+}
+
+const FIRM_INTENT = "'ll|will|(?:'d|would) (?:like|love) to";
 
 /** Explicit first-person claims; not subject to the subject guard. */
 const FIRST_PERSON_CLAIM_PATTERNS: readonly RegExp[] = [
-  new RegExp(String.raw`\bi\s*(?:'ll|will) take ${ISSUE_OBJECT}`),
-  new RegExp(
-    String.raw`\bi\s*(?:'d|would) (?:like|love) to work on ${ISSUE_OBJECT}`,
+  /\bi ?(?:'m|am) on it\b/,
+  /\bi ?(?:'ll|will) submit a pr\b/,
+];
+
+/**
+ * Asking to take the issue counts as a claim even phrased as a question.
+ * `end` is what may follow "assign me": not "assign me the correct role";
+ * `endToMe` the same for "assign this to me".
+ */
+function requestPatterns(object: string, end: string, endToMe = ""): RegExp[] {
+  const assigned = `(?:${end}| (?:(?:to|for|on) )?${object})`;
+  const assignMe = String.raw`assign (?:(?:(?:this|it|that|the|#\d+)(?: ${THING})?|issue #?\d+) to me\b${endToMe}|me\b${assigned})`;
+  return [
+    new RegExp(
+      String.raw`\b(?:can|may|could) i (?:please )?${TAKE_ON} ${object}`,
+    ),
+    new RegExp(
+      String.raw`\b(?:please|pls|plz|kindly|feel free to|(?:can|could|would|will) (?:you|someone|anyone|we)(?: please| kindly)?) ${assignMe}`,
+    ),
+    new RegExp(String.raw`\b${assignMe}\W{1,3}(?:please|pls|plz)\b`),
+    new RegExp(
+      String.raw`\b(?:can|could|may) i (?:please )?(?:be|get) assigned\b${assigned}`,
+    ),
+    new RegExp(
+      String.raw`\bi ?(?:'d|would) (?:like|love) to be assigned\b${assigned}`,
+    ),
+    new RegExp(
+      String.raw`\b(?:can|could|may) (?:this|it)(?: issue)? (?:please )?be assigned to me\b${endToMe}`,
+    ),
+    new RegExp(String.raw`^\W*${assignMe}`),
+  ];
+}
+
+const COMMENT_REQUEST_PATTERNS: readonly RegExp[] = [
+  ...requestPatterns(ISSUE_OBJECT, AFTER_THIS),
+  new RegExp(String.raw`\b(?:can|may|could) i (?:please )?${PICK_THIS_UP}`),
+  // Bot commands: the "take" action and zulipbot. For Prow see claimantsIn.
+  /^\/take\b/,
+  /^@zulipbot claim\b/,
+];
+
+/**
+ * Stated intent, a claim even when the sentence goes on to ask something:
+ * "I'd like to work on this, is it available?"
+ */
+const COMMENT_INTENT_PATTERNS: readonly RegExp[] = [
+  intentPattern(
+    `${FIRM_INTENT}|(?:'m|am) (?:going|planning) to|want to|wanna|plan to`,
+    `(?:${TAKE_ON}|fix|implement|handle) ${ISSUE_OBJECT}|${PICK_THIS_UP}`,
   ),
-  // "I'd like to investigate and fix this", "I'd love to tackle it".
   new RegExp(
-    String.raw`\bi\s*(?:'d|would) (?:like|love) to (?:\w+ and )?(?:fix|tackle|take on|pick up|implement) ${ISSUE_OBJECT}`,
+    String.raw`\bi ?(?:'m|am|'d be|would be) (?:(?:also|very|really) )?interested in (?:working on|fixing|taking) ${ISSUE_OBJECT}`,
   ),
-  /\bi\s*(?:'m|am) on it\b/,
-  /\bi\s*(?:'ll|will) submit a pr\b/,
-  /\bassigned to me\b/,
+];
+
+const COMMENT_CLAIM_PATTERNS: readonly RegExp[] = [
+  ...FIRST_PERSON_CLAIM_PATTERNS,
+  new RegExp(
+    String.raw`\bi can (?:${TAKE_ON} ${ISSUE_OBJECT}|${PICK_THIS_UP})`,
+  ),
+  new RegExp(String.raw`(?:^\W*|\bi ?(?:'m|am) )claiming ${THIS_ISSUE}`),
+  /\b(?:this|it|issue|#\d+) (?:(?:is|was|has been|should be|got) )?(?:(?:already|now|currently) )?assigned to me\b/,
+];
+
+const BODY_REQUEST_PATTERNS: readonly RegExp[] = requestPatterns(
+  BODY_OBJECT,
+  BODY_END,
+  `(?:${BODY_END}|(?= so\\b))`,
+);
+
+const BODY_INTENT_PATTERNS: readonly RegExp[] = [
+  intentPattern(FIRM_INTENT, `(?:${TAKE_ON}|fix|implement) ${BODY_OBJECT}`),
+];
+
+const BODY_CLAIM_PATTERNS: readonly RegExp[] = [
+  ...FIRST_PERSON_CLAIM_PATTERNS,
+  new RegExp(
+    String.raw`(?:^|[^\w ] ?|\b(?:and|so|hi) )i ?(?:'m|am|'ll be|will be) (?:(?:currently|already|actively|now) ){0,2}working on (?:${BODY_THIS}|(?:a|the) (?:pr|fix|patch|pull request) for (?:it\b${BODY_END}|${BODY_THIS}))`,
+  ),
 ];
 
 /**
@@ -150,7 +202,7 @@ const FIRST_PERSON_CLAIM_PATTERNS: readonly RegExp[] = [
  * "Happy to...") so "anyone willing to submit a PR" stays an invitation, and
  * the verb list excludes "accept"/"review"/"test" for the same reason.
  */
-const OFFER_SUBJECT = String.raw`(?:^\s*|\b(?:i\s*(?:'m|am|'d be|would be|'ll be|will be)|we\s*(?:'re|are|'d be|would be|'ll be|will be))\s+(?:(?:really|very|more than|absolutely|also)\s+)?)`;
+const OFFER_SUBJECT = String.raw`(?:^|\b(?:i ?(?:'m|am|'d be|would be|'ll be|will be)|we ?(?:'re|are|'d be|would be|'ll be|will be)) (?:(?:really|very|more than|absolutely|also) )?)`;
 const OFFER_PATTERNS: readonly RegExp[] = [
   new RegExp(
     String.raw`${OFFER_SUBJECT}(?:happy|glad|willing|keen) to (?:open|send|submit|make|put up|raise|contribute|write) (?:a |the |an )?(?:[\w-]+ ){0,2}(?:pr|pull request|patch|fix)\b`,
@@ -158,62 +210,214 @@ const OFFER_PATTERNS: readonly RegExp[] = [
   new RegExp(
     String.raw`${OFFER_SUBJECT}(?:happy|glad|willing|keen) to (?:have a go|take a stab)\b`,
   ),
-  /\bi can (?:send|open|submit|put up) (?:this |it )?(?:as )?(?:a |the )?(?:pr|pull request|patch|fix)\b/,
-  /\bi\s*(?:'ll|will) (?:open|send|put up|raise) a (?:pr|pull request)\b/,
-  /\bi\s*(?:'d|would) love to contribute (?:this|it|a fix|the fix)\b/,
+  // Not "I can open a PR in the UI and the page 404s".
+  /\bi can (?:send|open|submit|put up) (?:this |it )?(?:as )?(?:a |the )?(?:pr|pull request|patch|fix)\b(?= ?(?:$|[^\w\s]|(?:if|once|when|for|with|that|soon|later|today|tomorrow|to (?:fix|add|address|implement))\b))/,
+  /\bi ?(?:'ll|will) (?:open|send|put up|raise) a (?:pr|pull request)\b/,
+  /\bi ?(?:'d|would) love to contribute (?:this|it|a fix|the fix)\b/,
   /\bi plan to (?:make|send|submit|open) (?:a |the )?(?:[\w-]+ ){0,2}(?:pr|pull request|fix|change)\b/,
 ];
 
-/** Negations and hedges that turn an offer into a non-offer. */
-const OFFER_VETO = /\bnot\b|n't\b|\bbut\b|\bunless\b/;
+/**
+ * Negations and hedges that turn an offer into a non-offer, and the form
+ * field answered "I am willing to submit a PR: No".
+ */
+const OFFER_VETO = /\bnot\b|n't\b|\bbut\b|\bunless\b|:\W{0,5}no\b/;
+
+const WORKING_ADVERBS =
+  "(?:(?:currently|already|also|actively|still|now|just|started|begun|began) ){0,3}";
+const WORKING_ON = String.raw`working on (?:${THIS_ISSUE}|#\d+|(?:a|the) (?:[\w-]+ )?(?:fix|pr|patch|pull request)\b)`;
 
 /**
- * Text the writer did not author as a statement: unchecked issue-form
- * checkboxes ("- [ ] I'm willing to submit a PR"), HTML comments left from
- * templates, blockquotes and fenced code.
+ * "I'm working on this", "I'll start working on it", or the same with the
+ * subject dropped ("Working on it now", "Hi all, started working on a fix").
+ * The auxiliary and adverb lists leave out "not", "stopped" and "no longer",
+ * so those never match.
  */
-function stripNonStatements(body: string): string {
-  return body
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/^\s*[-*] \[ \].*$/gm, " ")
-    .replace(/^\s*>.*$/gm, " ");
+const FIRST_PERSON_WORKING = new RegExp(
+  String.raw`(?:\b(?:i|we)(?: ?(?:'m|'re|'ve|'ll|'d|am|are|was|were|have|will|would|want to|plan to))?(?: (?:like to|love to|going to|planning to|planning on))?(?: (?:be|been|start))? |^\W*|[,:;(] ?)${WORKING_ADVERBS}${WORKING_ON}`,
+);
+const FIRST_PERSON_VETO =
+  /\b(?:if|before|when|whenever|while|whether|until|unless)\b/;
+
+/** "Bob is working on it". */
+const THIRD_PERSON_WORKING = new RegExp(
+  String.raw`\w(?: (?:is|are|was|has been|have been)|'s|'re) ${WORKING_ADVERBS}${WORKING_ON}`,
+);
+/** Indefinite, negated or hypothetical lead-ins, and "it is working on ...". */
+const THIRD_PERSON_VETO =
+  /\b(?:anyone|anybody|someone|somebody|who|whoever|nobody|no[- ]?one|no other|not|if|whether|before|stopped|no longer)\b|n't\b|\b(?:it|this|that|which|what|everything|nothing)$/;
+
+/**
+ * "I don't think I will work on this": the negation has to stand right before
+ * the claim. One further off is about something else ("since this isn't
+ * assigned I'd like to work on this").
+ */
+const NEGATED_LEAD_IN =
+  /(?:\b(?:do not|don't|doesn't) (?:think|believe|want|plan)|\bnot sure|\bnot going to|\bnever said|\bdoubt|\bcannot|\bcan't)(?: (?:that|if|whether))? ?\S?$/;
+
+/** The writer hands the issue itself back, not "feel free to take a look". */
+const GIVES_UP = new RegExp(
+  [
+    String.raw`(?<!\bnot )\b(?:gave|giving) up(?= on ${THIS_ISSUE}|[^\w ]|$)`,
+    String.raw`\bfeel free to (?:take|grab|pick(?: up)?|work on) (?:${THIS_ISSUE}|over\b)`,
+    String.raw`\b(?:this|it)(?: ${THING})?(?: is|'s) (?:\w+ )?up for grabs\b`,
+    String.raw`(?:^\W*|\b(?:i|we) ?(?:'m|am|'re|are) )(?:no longer working on ${THIS_ISSUE}|not working on (?:this|it) any ?more\b)`,
+    String.raw`\bdon't have (?:the )?time (?:for|to) .{0,40}\bany ?more\b`,
+    String.raw`\b(?:someone|somebody|anyone)(?: else)? can take (?:${THIS_ISSUE}|over\b)`,
+    String.raw`\bwon't get to (?:it|this)\W*$`,
+  ].join("|"),
+);
+/** The same as a bot command. With a name, it is about that person. */
+const UNASSIGN_ME = /^(?:\/unassign\b(?!.*@)|@zulipbot (?:abandon|unclaim)\b)/;
+
+/** Said to a claimant by someone else: the issue is theirs, or no longer. */
+const RESERVES = /\b(?:reserved for|assigned to|is working on)\b/;
+const RELEASES =
+  /(?<!not |n't )\bunassign|\bup for grabs\b|\b(?:anyone|someone else) can take\b|\binactivity\b|\bno updates?\b/;
+/** "If I go quiet, feel free to take it", "you will be unassigned in 4 days". */
+const CONDITIONAL = /\b(?:if|unless|before|will|would|may|might)\b|'ll\b/;
+
+/** Text up to and including the first character of the match. */
+function leadIn(clause: string, match: RegExpExecArray): string {
+  return clause.slice(0, match.index + 1);
+}
+
+/** A pattern matches and nothing ahead of it negates it. */
+function asserts(clause: string, patterns: readonly RegExp[]): boolean {
+  return patterns.some((p) => {
+    const match = p.exec(clause);
+    return !!match && !NEGATED_LEAD_IN.test(leadIn(clause, match));
+  });
+}
+
+function saysTheyWorkOnIssue(clause: string): boolean {
+  const first = FIRST_PERSON_WORKING.exec(clause);
+  if (first) {
+    const lead = leadIn(clause, first);
+    if (!FIRST_PERSON_VETO.test(lead) && !NEGATED_LEAD_IN.test(lead))
+      return true;
+  }
+  return false;
+}
+
+/** "@bob is working on it": bob. Without a handle, whoever wrote it. */
+function someoneElseWorking(clause: string): string | undefined {
+  const match = THIRD_PERSON_WORKING.exec(clause);
+  if (!match) return undefined;
+  const lead = leadIn(clause, match);
+  if (THIRD_PERSON_VETO.test(lead)) return undefined;
+  return /@([\w-]+)$/.exec(lead)?.[1] ?? AUTHOR;
+}
+
+function offersFix(clause: string): boolean {
+  return !OFFER_VETO.test(clause) && OFFER_PATTERNS.some((p) => p.test(clause));
 }
 
 /**
- * Generic "working on ..." phrasings. These also match third-person claims
- * ("Bob is working on it"), so they need the subject guard below to avoid
- * flagging indefinite or negated subjects.
+ * Split text into normalized clauses, dropping what the writer did not author
+ * as a statement: unchecked issue-form checkboxes ("- [ ] I'm willing to
+ * submit a PR"), HTML comments left from templates, code, blockquotes and
+ * quoted phrases ("please don't write \"I'll take this\"").
  */
-const GENERIC_WORKING_PATTERNS: readonly RegExp[] = [
-  /\bworking on (?:this|it)\b/,
-  /\bworking on a (?:fix|pr)\b/,
-];
-
-/** Asking to take the issue counts as a claim even phrased as a question. */
-const PERMISSION_CLAIM_PATTERN = new RegExp(
-  String.raw`\b(?:can|may|could) i (?:work on|take) ${ISSUE_OBJECT}`,
-);
-
-/** Subjects/negations that make a "working on ..." clause a non-claim. */
-const NON_CLAIM_SUBJECTS =
-  /\b(?:anyone|anybody|someone|somebody|who|whoever|nobody|no[- ]?one|not)\b/;
-
-/** True when a single comment body claims the issue. */
-export function commentClaimsIssue(body: string): boolean {
-  const clauses = stripNonStatements(body)
+function statementClauses(text: string): string[] {
+  return text
+    .slice(0, MAX_MATCH_CHARS)
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+    .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " ")
+    .replace(/`[^`\n]*`/g, " ")
+    .replace(/^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[[ \t]?\].*$/gm, " ")
+    .replace(/^[ \t]*>.*$/gm, " ")
+    .replace(/["“][^"“”\n]*["”]/g, " ")
+    .replace(/[‘’ʼ]/g, "'")
     .toLowerCase()
-    .split(/(?<=[.!?])|\n+/);
-  for (const clause of clauses) {
-    if (PERMISSION_CLAIM_PATTERN.test(clause)) return true;
-    if (clause.trimEnd().endsWith("?")) continue;
-    if (FIRST_PERSON_CLAIM_PATTERNS.some((p) => p.test(clause))) return true;
-    if (!OFFER_VETO.test(clause) && OFFER_PATTERNS.some((p) => p.test(clause)))
-      return true;
-    if (NON_CLAIM_SUBJECTS.test(clause)) continue;
-    if (GENERIC_WORKING_PATTERNS.some((p) => p.test(clause))) return true;
+    .split(/(?<=[.!?])(?![.!?])|\n+/)
+    .map((clause) => clause.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+function isQuestion(clause: string): boolean {
+  return /\?[.!?]*$/.test(clause);
+}
+
+/** Stands for the comment's writer among the claimants it names. */
+const AUTHOR = "";
+
+function mentionsIn(clause: string): string[] {
+  return (clause.match(/@[\w-]+/g) ?? []).map((name) => name.slice(1));
+}
+
+/** Who a clause says has, or asks to have, the issue. */
+function claimantsIn(clause: string): string[] {
+  if (/^\/assign\b/.test(clause)) {
+    const names = mentionsIn(clause).filter((name) => name !== "me");
+    return names.length > 0 ? names : [AUTHOR];
   }
-  return false;
+  if (COMMENT_REQUEST_PATTERNS.some((p) => p.test(clause))) return [AUTHOR];
+  if (GIVES_UP.test(clause)) return [];
+  if (asserts(clause, COMMENT_INTENT_PATTERNS)) return [AUTHOR];
+  if (isQuestion(clause)) return [];
+  if (
+    asserts(clause, COMMENT_CLAIM_PATTERNS) ||
+    offersFix(clause) ||
+    saysTheyWorkOnIssue(clause)
+  )
+    return [AUTHOR];
+  const other = someoneElseWorking(clause);
+  return other === undefined ? [] : [other];
+}
+
+/** Lowercase logins, or AUTHOR, by what a comment does to their claim. */
+interface ClaimChanges {
+  claimed: Set<string>;
+  renewed: Set<string>;
+  released: Set<string>;
+}
+
+function readClaimChanges(comment: string): ClaimChanges {
+  const claimed = new Set<string>();
+  const renewed = new Set<string>();
+  const released = new Set<string>();
+  // Whom the text speaks to: "Hi @bob!" covers the sentences below it.
+  let addressed: string[] = [];
+  for (const clause of statementClauses(comment)) {
+    const mentions = mentionsIn(clause);
+    if (mentions.length > 0) addressed = mentions;
+    // The last word counts: "I was on this. Feel free to take it."
+    for (const name of claimantsIn(clause)) {
+      claimed.add(name);
+      released.delete(name);
+    }
+    if (isQuestion(clause) || CONDITIONAL.test(clause)) continue;
+    const ended = RELEASES.test(clause) ? [...addressed] : [];
+    if (UNASSIGN_ME.test(clause) || GIVES_UP.test(clause)) ended.push(AUTHOR);
+    for (const name of ended) {
+      claimed.delete(name);
+      released.add(name);
+    }
+    if (RESERVES.test(clause)) addressed.forEach((name) => renewed.add(name));
+  }
+  return { claimed, renewed, released };
+}
+
+/** True when a single comment claims the issue. */
+export function commentClaimsIssue(comment: string): boolean {
+  return readClaimChanges(comment).claimed.size > 0;
+}
+
+/**
+ * True when the reporter claims the issue, or offers the fix, in its body.
+ * Stricter than commentClaimsIssue because a match is a hard skip: only
+ * first-person statements about "this" count, and a hedge ("..., but I don't
+ * know Rust") cancels them.
+ */
+export function bodyClaimsIssue(body: string): boolean {
+  return statementClauses(body).some((clause) => {
+    if (BODY_REQUEST_PATTERNS.some((p) => p.test(clause))) return true;
+    if (OFFER_VETO.test(clause)) return false;
+    if (BODY_INTENT_PATTERNS.some((p) => p.test(clause))) return true;
+    if (isQuestion(clause)) return false;
+    return offersFix(clause) || BODY_CLAIM_PATTERNS.some((p) => p.test(clause));
+  });
 }
 
 /** A PR that will close the issue on merge, from GraphQL. */
@@ -222,17 +426,25 @@ type ClosingPRNode = {
   state: "OPEN" | "CLOSED" | "MERGED";
   url: string;
   updatedAt?: string;
+  /** Set for merged PRs too. */
+  closedAt?: string | null;
   author?: { login?: string } | null;
 };
 
-type ClosingPRsResponse = {
+type LinkedPRsResponse = {
   repository?: {
+    /** Canonical name; differs from the queried one after a rename. */
+    nameWithOwner?: string;
     issue?: {
-      closedByPullRequestsReferences?: { nodes?: (ClosingPRNode | null)[] };
+      // Null when GraphQL could read only part of the issue.
+      closedByPullRequestsReferences?: {
+        nodes?: (ClosingPRNode | null)[] | null;
+      } | null;
       // `source` is `{}` when the cross-reference came from an issue.
       timelineItems?: {
-        nodes?: ({ source?: Partial<ClosingPRNode> | null } | null)[];
-      };
+        nodes?: ({ source?: Partial<ClosingPRNode> | null } | null)[] | null;
+      } | null;
+      reopened?: { nodes?: ({ createdAt?: string } | null)[] | null } | null;
     } | null;
   } | null;
 };
@@ -249,95 +461,81 @@ function toLinkedPR(pr: ClosingPRNode): LinkedPR {
   };
 }
 
-/** Which closing PR decides the verdict: merged, then open, then closed. */
-const CLOSING_PR_RANK = { MERGED: 0, OPEN: 1, CLOSED: 2 } as const;
+/** The open PR worth naming: the user's own, then an active one. */
+function pickOpenPR(prs: LinkedPR[], username: string): LinkedPR | undefined {
+  return (
+    prs.find((pr) => isBy(pr, username)) ??
+    prs.find((pr) => !isLinkedPRStalled(pr)) ??
+    prs[0]
+  );
+}
 
-/**
- * Existing-PR check that counts only PRs that close the issue ("Fixes #N" or
- * a manual link), not every PR that mentions it. One GraphQL call.
- *
- * Open PRs that only mention the issue are not a block, with one exception:
- * the user's own ("Part of #N" on a branch already in flight) is. Other
- * people's recent ones come back as `openMentions`.
- */
-async function checkNoClosingPR(
+function isBy(pr: LinkedPR, username: string): boolean {
+  return username !== "" && pr.author.toLowerCase() === username.toLowerCase();
+}
+
+/** One GraphQL call: the PRs that close the issue, and those that mention it. */
+async function fetchLinkedPRs(
   octokit: Octokit,
   owner: string,
   repo: string,
   issueNumber: number,
-  username: string,
-): Promise<ExistingPRCheckResult> {
-  const data = await octokit.graphql<ClosingPRsResponse>(
-    `query closingPRs($owner: String!, $repo: String!, $number: Int!) {
-      repository(owner: $owner, name: $repo) {
-        issue(number: $number) {
-          closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
-            nodes { number state url updatedAt author { login } }
-          }
-          timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 30) {
-            nodes {
-              ... on CrossReferencedEvent {
-                source {
-                  ... on PullRequest { number state url updatedAt author { login } }
+): Promise<LinkedPRsResponse> {
+  try {
+    return await octokit.graphql<LinkedPRsResponse>(
+      `query linkedPRs($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) {
+          nameWithOwner
+          issue(number: $number) {
+            closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
+              nodes { number state url updatedAt closedAt author { login } }
+            }
+            reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 1) {
+              nodes { ... on ReopenedEvent { createdAt } }
+            }
+            timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 100) {
+              nodes {
+                ... on CrossReferencedEvent {
+                  source {
+                    ... on PullRequest { number state url updatedAt author { login } }
+                  }
                 }
               }
             }
           }
         }
-      }
-    }`,
-    { owner, repo, number: issueNumber },
-  );
-  const issue = data.repository?.issue;
-  if (!issue) {
-    // No issue and no error: nothing was checked, so do not report a pass.
-    return {
-      passed: true,
-      inconclusive: true,
-      reason: "issue not returned by GraphQL",
-      linkedPR: null,
-    };
+      }`,
+      { owner, repo, number: issueNumber },
+    );
+  } catch (error) {
+    rethrowIfFatal(error);
+    // One unreadable source (a private repo, say) fails the call but keeps
+    // the rest in `.data`.
+    const partial = (error as { data?: LinkedPRsResponse | null }).data;
+    if (partial?.repository?.issue) return partial;
+    throw error;
   }
-  const nodes = (issue.closedByPullRequestsReferences?.nodes ?? []).filter(
-    (n): n is ClosingPRNode => n != null,
-  );
-  if (nodes.length > 0) {
-    const pr = [...nodes].sort(
-      (a, b) => CLOSING_PR_RANK[a.state] - CLOSING_PR_RANK[b.state],
-    )[0] as ClosingPRNode;
-    return { passed: false, linkedPR: toLinkedPR(pr) };
-  }
-
-  const openMentions = (issue.timelineItems?.nodes ?? [])
-    .map((n) => n?.source)
-    .filter(
-      (s): s is ClosingPRNode =>
-        s?.state === "OPEN" &&
-        typeof s.number === "number" &&
-        typeof s.url === "string",
-    )
-    .map(toLinkedPR);
-  const own = openMentions.find(
-    (pr) =>
-      username !== "" && pr.author.toLowerCase() === username.toLowerCase(),
-  );
-  if (own) return { passed: false, linkedPR: own };
-  const active = openMentions.filter((pr) => !isLinkedPRStalled(pr));
-  return {
-    passed: true,
-    linkedPR: null,
-    ...(active.length > 0 ? { openMentions: active } : {}),
-  };
 }
 
 /**
- * Check whether an open PR already exists for the given issue.
- * Uses the timeline API (REST) to detect cross-referenced PRs, avoiding
- * the Search API's strict 30 req/min rate limit.
+ * Check whether a PR already covers the issue. In order:
  *
- * `closingOnly` switches to closing references: a PR that only mentions the
- * issue no longer counts. Long-lived issues collect mentions, and under the
- * default rule the oldest one decides the verdict.
+ * 1. A PR that closes it ("Fixes #N" or a manual link): open, then merged,
+ *    then closed. Merged and closed ones are hard skips for the caller, so a
+ *    PR that only mentions the issue never gets there (#417), and neither
+ *    does one from before a reopen that followed a merge: that fix did not
+ *    hold.
+ * 2. An open PR that only mentions it.
+ *
+ * Of several open PRs the user's own is named first, then an active one.
+ *
+ * Mentions from other repos are ignored: "works around upstream#N" in a
+ * downstream project says nothing about this issue. Closing PRs may come
+ * from a sibling repo of the same owner.
+ *
+ * With `closingOnly`, only the user's own mention ("Part of #N" on a branch
+ * already in flight) blocks; other people's recent ones come back as
+ * `openMentions`.
  */
 export async function checkNoExistingPR(
   octokit: Octokit,
@@ -347,47 +545,90 @@ export async function checkNoExistingPR(
   opts: { closingOnly?: boolean; username?: string } = {},
 ): Promise<ExistingPRCheckResult> {
   try {
-    if (opts.closingOnly) {
-      return await checkNoClosingPR(
-        octokit,
-        owner,
-        repo,
-        issueNumber,
-        opts.username ?? "",
-      );
-    }
-    // Use the timeline API (REST, not Search) to detect linked PRs.
-    // This avoids consuming GitHub Search API quota (30 req/min limit).
-    // Timeline captures formally linked PRs via cross-referenced events
-    // but may miss PRs that only mention the issue number without a formal
-    // link — an acceptable trade-off since most PRs use "Fixes #N" syntax.
-    const timeline = await paginateAll((page) =>
-      octokit.issues.listEventsForTimeline({
-        owner,
-        repo,
-        issue_number: issueNumber,
-        per_page: 100,
-        page,
-      }),
+    const { repository } = await fetchLinkedPRs(
+      octokit,
+      owner,
+      repo,
+      issueNumber,
     );
-
-    // Single pass: count linked-PR events and capture metadata for the
-    // first valid one, so consumers can classify (own vs. competing,
-    // open vs. closed-unmerged) without a separate fetch.
-    let linkedPRCount = 0;
-    let linkedPR: LinkedPR | null = null;
-    for (const event of timeline) {
-      const e = event as CrossRefEvent;
-      if (!isLinkedPREvent(e)) continue;
-      linkedPRCount++;
-      linkedPR ??= buildLinkedPRFromTimelineEvent(e, {
-        owner,
-        repo,
-        issueNumber,
-      });
+    const issue = repository?.issue;
+    if (!issue) {
+      // No issue and no error: nothing was checked, so do not report a pass.
+      return {
+        passed: true,
+        inconclusive: true,
+        reason: "issue not returned by GraphQL",
+        linkedPR: null,
+      };
     }
+    const issueRepo = (
+      repository.nameWithOwner ?? `${owner}/${repo}`
+    ).toLowerCase();
+    const issueOwner = issueRepo.split("/")[0];
 
-    return { passed: linkedPRCount === 0, linkedPR };
+    const username = opts.username ?? "";
+
+    const closingNodes = issue.closedByPullRequestsReferences?.nodes;
+    const closing = (closingNodes ?? [])
+      .filter((n): n is ClosingPRNode => n != null)
+      .filter((n) => parseGitHubUrl(n.url)?.owner.toLowerCase() === issueOwner);
+    const openClosing = pickOpenPR(
+      closing.filter((n) => n.state === "OPEN").map(toLinkedPR),
+      username,
+    );
+    if (openClosing) return { passed: false, linkedPR: openClosing };
+
+    const reopenedAt = Date.parse(issue.reopened?.nodes?.[0]?.createdAt ?? "");
+    const beforeReopen = (n: ClosingPRNode): boolean =>
+      Date.parse(n.closedAt ?? "") < reopenedAt;
+    const mergedBeforeReopen = closing
+      .filter((n) => n.state === "MERGED" && beforeReopen(n))
+      .at(-1)?.number;
+    const settled =
+      mergedBeforeReopen === undefined
+        ? closing
+        : closing.filter((n) => !beforeReopen(n));
+    const settledBy = settled.find((n) => n.state === "MERGED") ?? settled[0];
+    if (settledBy) return { passed: false, linkedPR: toLinkedPR(settledBy) };
+
+    const openMentions = (issue.timelineItems?.nodes ?? [])
+      .map((n) => n?.source)
+      .filter(
+        (s): s is ClosingPRNode =>
+          s?.state === "OPEN" &&
+          typeof s.number === "number" &&
+          typeof s.url === "string",
+      )
+      .filter((s) => {
+        const pr = parseGitHubUrl(s.url);
+        return pr && `${pr.owner}/${pr.repo}`.toLowerCase() === issueRepo;
+      })
+      .map(toLinkedPR);
+    const blocking = opts.closingOnly
+      ? openMentions.find((pr) => isBy(pr, username))
+      : pickOpenPR(openMentions, username);
+    if (blocking) return { passed: false, linkedPR: blocking };
+    const active = openMentions.filter((pr) => !isLinkedPRStalled(pr));
+    // A partial answer: what GraphQL held back may be the PR that blocks.
+    const partial =
+      !closingNodes ||
+      closingNodes.includes(null) ||
+      !issue.timelineItems?.nodes;
+    const pass = {
+      passed: true as const,
+      linkedPR: null,
+      ...(mergedBeforeReopen === undefined ? {} : { mergedBeforeReopen }),
+      ...(opts.closingOnly && active.length > 0
+        ? { openMentions: active }
+        : {}),
+    };
+    return partial
+      ? {
+          ...pass,
+          inconclusive: true,
+          reason: "GitHub returned only some linked PRs",
+        }
+      : pass;
   } catch (error) {
     rethrowIfFatal(error);
     const errMsg = errorMessage(error);
@@ -474,9 +715,28 @@ export async function checkUserMergedPRsInRepo(
   });
 }
 
+/** A claim without news for this long, no assignee and no open PR has lapsed. */
+const STALE_CLAIM_DAYS = 90;
+/** And so has any claim made this long ago, whatever was said since. */
+const MAX_CLAIM_DAYS = 180;
+
+export type ClaimCheckResult = CheckResult & {
+  /**
+   * Days since the newest claim was made, when every claim has lapsed. The
+   * check passes: the caller decides, since it knows about assignees and PRs.
+   */
+  staleClaimDays?: number;
+};
+
 /**
  * Check whether an issue has been claimed by another contributor
- * by scanning recent comments for claim phrases.
+ * by scanning recent comments for claim phrases. Claims by `username` are
+ * skipped (the user's own claim is not competition), and so are comments by
+ * bots, whose boilerplate talks about claiming.
+ *
+ * The claimant's later comments keep a claim alive, as does someone saying the
+ * issue is reserved for them, up to MAX_CLAIM_DAYS. It ends when they hand the
+ * issue back or are told they lost it.
  */
 export async function checkNotClaimed(
   octokit: Octokit,
@@ -484,7 +744,8 @@ export async function checkNotClaimed(
   repo: string,
   issueNumber: number,
   commentCount: number,
-): Promise<CheckResult> {
+  username = "",
+): Promise<ClaimCheckResult> {
   if (commentCount === 0) return { passed: true };
 
   try {
@@ -497,7 +758,11 @@ export async function checkNotClaimed(
     const lastPage = Math.max(1, Math.ceil(commentCount / PER_PAGE));
     const pagesToFetch = lastPage > 1 ? [lastPage - 1, lastPage] : [1];
 
-    const recentComments: Array<{ body?: string | null }> = [];
+    const recentComments: Array<{
+      body?: string | null;
+      created_at?: string;
+      user?: { login?: string; type?: string } | null;
+    }> = [];
     for (const page of pagesToFetch) {
       const response = await octokit.issues.listComments({
         owner,
@@ -525,13 +790,47 @@ export async function checkNotClaimed(
       recentComments.push(...response.data);
     }
 
+    const me = username.toLowerCase();
+    // By claimant, in ms. Comments come oldest first.
+    const claims = new Map<string, { madeAt: number; seenAt: number }>();
     for (const comment of recentComments) {
-      if (commentClaimsIssue(comment.body || "")) {
-        return { passed: false };
+      const login = comment.user?.login?.toLowerCase() ?? "";
+      if (comment.user?.type === "Bot" || login.endsWith("[bot]")) continue;
+      // An undated comment counts as fresh.
+      const at = comment.created_at
+        ? Date.parse(comment.created_at)
+        : Date.now();
+      const changes = readClaimChanges(comment.body || "");
+      const loginOf = (name: string) => (name === AUTHOR ? login : name);
+
+      // Without a login there is no telling whose comment it is.
+      if (login !== "") changes.renewed.add(AUTHOR);
+      for (const name of changes.renewed) {
+        const claim = claims.get(loginOf(name));
+        if (claim) claim.seenAt = at;
+      }
+      for (const name of changes.released) claims.delete(loginOf(name));
+      for (const name of changes.claimed) {
+        const claimant = loginOf(name);
+        if (claimant === "" || claimant !== me)
+          claims.set(claimant, { madeAt: at, seenAt: at });
       }
     }
+    if (claims.size === 0) return { passed: true };
 
-    return { passed: true };
+    const daysSince = (at: number) => daysBetween(new Date(at));
+    const all = [...claims.values()];
+    const stands = all.some(
+      (claim) =>
+        daysSince(claim.seenAt) <= STALE_CLAIM_DAYS &&
+        daysSince(claim.madeAt) <= MAX_CLAIM_DAYS,
+    );
+    return stands
+      ? { passed: false }
+      : {
+          passed: true,
+          staleClaimDays: Math.min(...all.map((c) => daysSince(c.madeAt))),
+        };
   } catch (error) {
     rethrowIfFatal(error);
     const errMsg = errorMessage(error);
@@ -555,19 +854,22 @@ export async function checkNotClaimed(
  */
 export function analyzeRequirements(body: string): boolean {
   if (!body || body.length < 50) return false;
+  body = body.slice(0, MAX_MATCH_CHARS);
 
   const hasSteps =
-    /(^|\n)\s*\d+[.)]\s/.test(body) ||
+    /^[ \t]*\d+[.)]\s/m.test(body) ||
     /steps?\s+to\s+reproduce|\brepro(duction)?\b/i.test(body);
   const hasExpectedVsActual =
     /\b(expected|should)\b/i.test(body) &&
     /\b(actual(ly)?|instead|but|currently|observed|got)\b/i.test(body);
   const hasCodeRef =
     /```|`[^`\n]+`/.test(body) ||
-    /\b[\w/.-]+\.(ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|vue|svelte)\b/.test(
+    /\w\.(ts|tsx|jsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|vue|svelte)\b/.test(
       body,
     ) ||
-    /^\s+at\s+\S+\s+\(/m.test(body);
+    // "Node.js" and "Vue.js/Nuxt.js" are products, "src/index.js" is a file.
+    /(?<!\.js)\/[\w.-]{1,100}\.js\b/.test(body) ||
+    /^[ \t]+at[ \t]+\S+[ \t]+\(/m.test(body);
 
   return hasCodeRef || (hasSteps && hasExpectedVsActual);
 }

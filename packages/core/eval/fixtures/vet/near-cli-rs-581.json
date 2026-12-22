@@ -11,7 +11,10 @@
     "labels": ["enhancement", "good first issue"],
     "state": "closed",
     "createdAt": "2026-04-01T19:48:08Z",
-    "updatedAtObserved": "2026-05-08T00:09:06Z"
+    "updatedAtObserved": "2026-05-08T00:09:06Z",
+    "updatedAtVetTime": "2026-04-02T16:00:08Z",
+    "authorLogin": "frolvanya",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 144,

@@ -48,10 +48,6 @@ vi.mock("./search-budget.js", () => ({
   })),
 }));
 
-vi.mock("./pagination.js", () => ({
-  paginateAll: vi.fn(),
-}));
-
 import {
   prefetchMergedPRCounts,
   type MergedPRRepoRef,

@@ -75,6 +75,7 @@ describe("prefetchIssueCores", () => {
       authorIsBot: false,
       authorLooksLikeBot: false,
       authorIsMaintainer: false,
+      assignees: [],
     });
 
     const c2 = result.get(issueCoreKey("owner", "repo", 2));
@@ -115,6 +116,19 @@ describe("prefetchIssueCores", () => {
     await prefetchIssueCores(makeOctokit(graphql), ISSUES);
     const [query] = graphql.mock.calls[0];
     expect(query).toContain("authorAssociation");
+  });
+
+  it("asks for assignees and returns their logins (#424)", async () => {
+    const graphql = vi.fn().mockResolvedValue({
+      i0: {
+        issue: graphqlNode({ assignees: { nodes: [{ login: "alice" }] } }),
+      },
+    });
+    const result = await prefetchIssueCores(makeOctokit(graphql), [ISSUES[0]!]);
+    expect(graphql.mock.calls[0][0]).toMatch(/assignees\(first: \d+\)/);
+    expect(result.get(issueCoreKey("owner", "repo", 1))?.assignees).toEqual([
+      "alice",
+    ]);
   });
 
   it("passes owner/name/number as GraphQL variables, not interpolated text", async () => {

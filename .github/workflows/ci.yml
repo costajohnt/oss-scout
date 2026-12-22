@@ -55,6 +55,10 @@ jobs:
       - name: Test with coverage
         run: pnpm -r run test:coverage
 
+      # Offline: replays frozen fixtures, exits 1 on a wrong verdict (#428).
+      - name: Vet eval
+        run: pnpm run eval:vet
+
       - name: Bundle
         run: pnpm -r run bundle
 

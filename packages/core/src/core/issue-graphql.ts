@@ -12,8 +12,8 @@
  * deleted issue, a permission error on one repo, or a non-fatal GraphQL blip).
  *
  * Scope is deliberately limited to the `issues.get` fields. The other vetting
- * calls (timeline-based PR detection, claim scanning, project health,
- * contribution guidelines) stay REST — batching those has pagination-semantics
+ * calls (linked-PR detection, claim scanning, project health,
+ * contribution guidelines) stay per issue — batching those has pagination-semantics
  * divergence risk and is left as a follow-up.
  */
 
@@ -58,6 +58,8 @@ export interface PrefetchedIssueCore {
   authorLooksLikeBot?: boolean;
   /** True when the author is an owner, member or collaborator of the repo. */
   authorIsMaintainer?: boolean;
+  /** Logins the issue is assigned to; empty or absent when unassigned. */
+  assignees?: string[];
 }
 
 /**
@@ -96,6 +98,7 @@ interface GraphQLIssueNode {
   updatedAt: string;
   author?: { login: string; __typename?: string } | null;
   authorAssociation?: string;
+  assignees?: { nodes: { login: string }[] };
 }
 
 /** Shape of the aliased batch response: `{ i0: { issue }, i1: { issue }, ... }`. */
@@ -119,6 +122,7 @@ function normalizeNode(node: GraphQLIssueNode): PrefetchedIssueCore {
     authorIsMaintainer: MAINTAINER_ASSOCIATIONS.has(
       node.authorAssociation ?? "",
     ),
+    assignees: (node.assignees?.nodes ?? []).map((a) => a.login),
   };
 }
 
@@ -171,6 +175,7 @@ export async function prefetchIssueCores(
           updatedAt
           author { login __typename }
           authorAssociation
+          assignees(first: 20) { nodes { login } }
         }
       }`,
     );

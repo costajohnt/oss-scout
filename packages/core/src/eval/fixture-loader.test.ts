@@ -23,6 +23,8 @@ function makeFixture(
       state: "open",
       createdAt: "2026-01-01T00:00:00Z",
       updatedAtObserved: "2026-01-01T00:00:00Z",
+      updatedAtVetTime: "2026-01-01T00:00:00Z",
+      authorIsBot: false,
     },
     repoMeta: { stars: 1, forks: 1 },
     vetTimeFacts: {

@@ -80,9 +80,14 @@ function httpError(
   return err;
 }
 
+const noGuide = () =>
+  vi.fn().mockResolvedValue({ repository: { contributingGuidelines: null } });
+
 /**
  * Build an Octokit mock whose getContent returns base64-encoded text for
- * matching paths and 404s for everything else.
+ * matching paths and 404s for everything else. GitHub's own guide lookup
+ * answers "no guide", or fails when a guide is among the files, so that the
+ * paths get probed.
  */
 function makeMockOctokit(filesByPath: Record<string, string>): Octokit {
   const getContent = vi.fn(({ path }: { path: string }) => {
@@ -97,7 +102,13 @@ function makeMockOctokit(filesByPath: Record<string, string>): Octokit {
     }
     return Promise.reject(httpError(404, "Not Found"));
   });
-  return { repos: { getContent } } as unknown as Octokit;
+  const hasGuide = Object.keys(filesByPath).some((p) =>
+    /contributing/i.test(p),
+  );
+  const graphql = hasGuide
+    ? vi.fn().mockRejectedValue(httpError(502, "Bad Gateway"))
+    : noGuide();
+  return { graphql, repos: { getContent } } as unknown as Octokit;
 }
 
 // ── scanForAntiLLMPolicy (pure) ────────────────────────────────────
@@ -237,6 +248,7 @@ describe("fetchAndScanAntiLLMPolicy", () => {
 
   it("returns no-match when getContent returns a non-content payload", async () => {
     const octokit = {
+      graphql: noGuide(),
       repos: {
         getContent: vi.fn().mockResolvedValue({ data: [] }),
       },
@@ -293,6 +305,7 @@ describe("fetchAndScanAntiLLMPolicy", () => {
       matched: false,
       matchedKeywords: [],
       sourceFile: null,
+      inconclusive: true,
     });
     expect(cacheSet).not.toHaveBeenCalled();
   });
@@ -351,6 +364,35 @@ describe("fetchAndScanAntiLLMPolicy", () => {
     expect(result.matched).toBe(false);
     expect(result.sourceFile).toBeNull();
   });
+
+  it("reads the guide GitHub finds, such as an .rst or organisation default (#447)", async () => {
+    const octokit = makeMockOctokit({});
+    const graphql = vi.fn().mockResolvedValue({
+      repository: {
+        contributingGuidelines: {
+          body: "We accept human-authored only contributions.",
+        },
+      },
+    });
+    Object.assign(octokit, { graphql });
+    const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo");
+    expect(result).toMatchObject({
+      matched: true,
+      sourceFile: "CONTRIBUTING.md",
+    });
+  });
+
+  it.each([502, 403])(
+    "is inconclusive when that lookup fails with %i and the common paths 404 (#416)",
+    async (status) => {
+      const octokit = makeMockOctokit({});
+      Object.assign(octokit, {
+        graphql: vi.fn().mockRejectedValue(httpError(status, "Forbidden")),
+      });
+      const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo");
+      expect(result).toMatchObject({ matched: false, inconclusive: true });
+    },
+  );
 
   // ── Caller-provided contributingText (deduplication) ────────────────
 

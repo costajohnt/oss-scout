@@ -11,7 +11,10 @@
     "labels": ["help wanted"],
     "state": "closed",
     "createdAt": "2026-05-19T10:43:02Z",
-    "updatedAtObserved": "2026-06-22T15:38:51Z"
+    "updatedAtObserved": "2026-06-22T15:38:51Z",
+    "updatedAtVetTime": "2026-05-19T11:33:36Z",
+    "authorLogin": "rklec",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 20467,
