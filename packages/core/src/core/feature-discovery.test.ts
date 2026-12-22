@@ -13,6 +13,7 @@ import {
   WONTFIX_MIN_AGE_DAYS,
   type FeatureCandidate,
 } from "./feature-discovery.js";
+import { resolveErrorCode } from "./errors.js";
 import { _clearRoadmapCacheForTests } from "./roadmap.js";
 
 // Broad mode routes through cachedSearchIssues (#121); stub its singletons
@@ -78,20 +79,26 @@ interface ListedIssue {
 
 /**
  * A graphql mock that answers the aliased batch query repo by repo. An Error
- * becomes a GraphQL error of that type on the repo's alias.
+ * becomes a GraphQL error of that type on the repo's alias. `repoFields` adds
+ * fields next to a repo's issues.
  */
-const listBy = (answer: (repo: string) => ListedIssue[] | Error) =>
+const listBy = (
+  answer: (repo: string) => ListedIssue[] | Error,
+  repoFields: (repo: string) => object = () => ({}),
+) =>
   vi.fn(async (_query: string, vars: Record<string, string>) => {
     const data: Record<string, unknown> = {};
     const errors: object[] = [];
     for (let r = 0; vars[`o${r}`] !== undefined; r++) {
-      const issues = answer(`${vars[`o${r}`]}/${vars[`n${r}`]}`);
+      const repo = `${vars[`o${r}`]}/${vars[`n${r}`]}`;
+      const issues = answer(repo);
       if (issues instanceof Error) {
         data[`r${r}`] = null;
         errors.push({ type: issues.message, path: [`r${r}`] });
         continue;
       }
       data[`r${r}`] = {
+        ...repoFields(repo),
         issues: {
           nodes: issues.map((i) => ({
             number: i.number ?? 1,
@@ -1396,6 +1403,164 @@ describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
     ).rejects.toThrow("any of 30 anchor repos: fetch failed");
     // Each batch once, then its five repos alone.
     expect(graphql).toHaveBeenCalledTimes(12);
+  });
+
+  /** `n` feature issues in every repo. */
+  const inEveryRepo =
+    (n: number) =>
+    (repo: string): ListedIssue[] =>
+      Array.from({ length: n }, (_, i) => ({
+        ...issue(i + 1, "enhancement"),
+        html_url: `https://github.com/${repo}/issues/${i + 1}`,
+      }));
+  const vetCalls = (v: never): string[] =>
+    (v as { vetIssue: ReturnType<typeof vi.fn> }).vetIssue.mock.calls.map(
+      (c) => c[0] as string,
+    );
+  const rateLimit = Object.assign(new Error("API rate limit exceeded"), {
+    status: 429,
+  });
+
+  it("reads past anchors the token may not see", async () => {
+    const graphql = listBy((repo) =>
+      Number(repo.slice("org/r".length)) < 10
+        ? new Error("FORBIDDEN")
+        : inEveryRepo(1)(repo),
+    );
+    const result = await run(graphql, vetter(), {
+      repoScores: manyAnchors(12),
+    });
+    expect(result.quickWins).toHaveLength(2);
+    expect(result.message).toContain(
+      "Could not list issues in 10 of 12 anchor repos",
+    );
+  });
+
+  it("reports missing access, not an outage, when every anchor is forbidden", async () => {
+    const err = await run(listBy(() => new Error("FORBIDDEN"))).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toMatchObject({ status: 403 });
+    expect(resolveErrorCode(err)).toBe("AUTH_REQUIRED");
+  });
+
+  it("spends no vets on archived repos or repos below minStars", async () => {
+    const v = vetter();
+    await run(
+      listBy(inEveryRepo(1), (repo) => ({
+        isArchived: repo === "old/r",
+        stargazerCount: repo === "small/r" ? 5 : 500,
+      })),
+      v,
+      {
+        repoScores: mkScores(["old/r", 9], ["small/r", 8], ["big/r", 7]),
+        minStars: 50,
+      },
+    );
+    expect(vetCalls(v)).toEqual(["https://github.com/big/r/issues/1"]);
+  });
+
+  it("keeps reading and vetting while too few issues pass", async () => {
+    // Only the last five of 30 repos hold issues that pass.
+    const v = vetter(async (url) =>
+      vetted(url, /org\/r2[5-9]\//.test(url) ? "approve" : "skip"),
+    );
+    const result = await run(listBy(inEveryRepo(1)), v, {
+      repoScores: manyAnchors(30),
+      count: 5,
+    });
+    expect(result.quickWins).toHaveLength(5);
+    expect(result.message).toBeNull();
+  });
+
+  it("does not claim nothing is open when the vet limit ended the run", async () => {
+    const v = vetter(async (url) => vetted(url, "skip"));
+    const result = await run(listBy(inEveryRepo(3)), v, {
+      repoScores: manyAnchors(30),
+    });
+    expect(vetCalls(v)).toHaveLength(60);
+    expect(result.message).toBe(
+      "None of the 60 feature issues checked qualified. 0 more issues and 10 anchor repos were not checked.",
+    );
+  });
+
+  it.each(["anchor", "broad"])(
+    "returns what passed before a rate limit, %s mode",
+    async (mode) => {
+      const v = vetter(async (url) => {
+        if (Number(url.split("/").pop()) > 4) throw rateLimit;
+        return vetted(url);
+      });
+      const listed = inEveryRepo(9)("a/b");
+      const result =
+        mode === "anchor"
+          ? await run(listing(listed), v, { repoScores: mkScores(["a/b", 5]) })
+          : await discoverFeaturesBroad({
+              octokit: {
+                search: {
+                  issuesAndPullRequests: async () => ({
+                    data: { items: listed },
+                  }),
+                },
+              } as never,
+              vetter: v,
+              count: 10,
+            });
+      expect(result.quickWins).toHaveLength(4);
+      expect(result.message).toContain("API rate limit exceeded");
+      // The batch that met the limit was the last one.
+      expect(vetCalls(v)).toHaveLength(6);
+    },
+  );
+
+  it("vets what was listed before a rate limit on the listing", async () => {
+    const answer = listBy(inEveryRepo(1));
+    const graphql = vi
+      .fn()
+      .mockImplementationOnce(answer)
+      .mockRejectedValueOnce(rateLimit);
+    const result = await run(graphql, vetter(), {
+      repoScores: manyAnchors(30),
+    });
+    expect(graphql).toHaveBeenCalledTimes(2);
+    expect(result.quickWins).toHaveLength(5);
+    expect(result.message).toContain("API rate limit exceeded");
+  });
+
+  it("throws a rate limit when nothing passed, and a 401 always", async () => {
+    const failAfterFirst = (err: Error) =>
+      vetter(async (url) => {
+        if (!url.endsWith("/1")) throw err;
+        return vetted(url);
+      });
+    const listed = listing([issue(1, "enhancement"), issue(2, "enhancement")]);
+    const limited = vetter(async () => {
+      throw rateLimit;
+    });
+    await expect(run(listed, limited)).rejects.toBe(rateLimit);
+    const unauthorized = Object.assign(new Error("bad token"), { status: 401 });
+    await expect(run(listed, failAfterFirst(unauthorized))).rejects.toBe(
+      unauthorized,
+    );
+  });
+
+  it("excludes by the whole label or the value after its prefix", async () => {
+    const labels = [
+      "not a bug",
+      "status: no-bug",
+      "needs documentation",
+      "Bug",
+      "type: bug",
+      "kind/documentation",
+      "good-first-issue",
+    ];
+    const v = vetter();
+    await run(
+      listing(labels.map((l, i) => issue(i + 1, "enhancement", l))),
+      v,
+      { repoScores: mkScores(["a/b", 5]) },
+    );
+    expect(vetCalls(v).map((u) => u.split("/").pop())).toEqual(["1", "2", "3"]);
   });
 
   it("reports progress on stderr, never on stdout (#452)", async () => {
