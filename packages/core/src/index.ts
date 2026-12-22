@@ -140,6 +140,9 @@ export {
   parseRoadmapIssueRefs,
 } from "./core/roadmap.js";
 
+// JSON replacer that keeps CONTRIBUTING.md text out of serialized results (#412)
+export { omitRawContent } from "./formatters/json.js";
+
 // Issue-URL validation (shared by the CLI and the MCP server)
 export {
   ISSUE_URL_PATTERN,

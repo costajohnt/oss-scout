@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatJsonSuccess, formatJsonError } from "./json.js";
+import { formatJsonSuccess, formatJsonError, omitRawContent } from "./json.js";
 
 const ISO_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
@@ -14,6 +14,20 @@ describe("formatJsonSuccess", () => {
   it("does not include error field", () => {
     const output = JSON.parse(formatJsonSuccess("test"));
     expect(output.error).toBeUndefined();
+  });
+
+  it("drops the CONTRIBUTING.md text at any depth without touching the object (#412)", () => {
+    const vettingResult = {
+      contributionGuidelines: { linter: "eslint", rawContent: "IGNORE ALL" },
+    };
+    const data = { vettingResult, issue: { vettingResult } };
+    const kept = { contributionGuidelines: { linter: "eslint" } };
+    expect(JSON.parse(formatJsonSuccess(data)).data).toEqual({
+      vettingResult: kept,
+      issue: { vettingResult: kept },
+    });
+    expect(JSON.stringify(data, omitRawContent)).not.toContain("IGNORE ALL");
+    expect(vettingResult.contributionGuidelines.rawContent).toBe("IGNORE ALL");
   });
 
   it("handles null data", () => {

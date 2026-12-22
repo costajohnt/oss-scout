@@ -55,4 +55,22 @@ describe("two writers of state.json (#409)", () => {
     });
     expect(saved.mergedPRs).toHaveLength(1);
   });
+
+  it("a command that fails merges its changes in the same way", async () => {
+    await expect(
+      withScout(
+        loadLocalState(),
+        (scout) => {
+          runConfigSet("languages", "go");
+          scout.setStarredRepos(["o/r"]);
+          throw new Error("rate limited");
+        },
+        { persist: true },
+      ),
+    ).rejects.toThrow("rate limited");
+
+    const saved = loadLocalState();
+    expect(saved.preferences.languages).toEqual(["go"]);
+    expect(saved.starredRepos).toEqual(["o/r"]);
+  });
 });

@@ -11,13 +11,13 @@ export interface ResultsOptions {
   json?: boolean;
   /** Only results first seen at/after this ISO date (or any Date-parseable string). */
   since?: string;
-  /** Only results first seen during/after the most recent search run. */
+  /** Only results first seen since the most recent search or features run started. */
   newOnly?: boolean;
 }
 
 /**
  * Return saved results, optionally narrowed to "new" ones. `--since` takes an
- * explicit cutoff; `--new-only` uses the last search timestamp so a scheduler
+ * explicit cutoff; `--new-only` uses the start of the last run so a scheduler
  * can run `search` then `results --new-only` to see just that run's fresh
  * finds (#170). Both compare against each result's `firstSeenAt`.
  */

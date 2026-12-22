@@ -142,6 +142,40 @@ describe("vetList", () => {
     expect(result.prunedCount).toBeUndefined();
   });
 
+  it("looks up merged-PR counts for all repos in one batch before vetting (#436)", async () => {
+    const { OssScout } = await import("../scout.js");
+    const { IssueVetter } = await import("../core/issue-vetting.js");
+    const scout = new OssScout(
+      "fake-token",
+      ScoutStateSchema.parse({
+        version: 1,
+        savedResults: [
+          makeSavedCandidate(),
+          makeSavedCandidate({
+            issueUrl: "https://github.com/other/lib/issues/2",
+          }),
+        ],
+      }),
+    );
+    const prefetch = vi
+      .spyOn(IssueVetter.prototype, "prefetchMergedPRCounts")
+      .mockResolvedValue();
+    const vet = vi
+      .spyOn(scout, "vetIssue")
+      .mockResolvedValue(makeIssueCandidate());
+
+    await scout.vetList();
+
+    expect(prefetch).toHaveBeenCalledExactlyOnceWith([
+      { owner: "owner", repo: "repo" },
+      { owner: "other", repo: "lib" },
+    ]);
+    expect(prefetch.mock.invocationCallOrder[0]).toBeLessThan(
+      vet.mock.invocationCallOrder[0]!,
+    );
+    prefetch.mockRestore();
+  });
+
   it("classifies still_available issues correctly", async () => {
     const { OssScout } = await import("../scout.js");
     const state = ScoutStateSchema.parse({ version: 1 });

@@ -289,8 +289,7 @@ describe("runSearch", () => {
   });
 
   it("persists dirty state when a zero-candidate ValidationError is thrown", async () => {
-    // withScout's persist epilogue never runs when search throws, but the
-    // language-rotation cursor advances even on a zero-candidate broad run
+    // The language-rotation cursor advances even on a zero-candidate broad run
     // (#249 follow-up) — that advance must land on disk before rethrowing.
     const { ValidationError } = await import("../core/errors.js");
     mockSearch.mockRejectedValue(
@@ -308,17 +307,31 @@ describe("runSearch", () => {
     expect(mockCheckpoint).toHaveBeenCalled();
   });
 
-  it("does not persist on non-ValidationError failures", async () => {
+  it("persists the run start on other failures and keeps their error (#419)", async () => {
     mockSearch.mockRejectedValue(new Error("network exploded"));
     mockIsDirty.mockReturnValue(true);
+    mockCheckpoint.mockRejectedValueOnce(new Error("gist exploded"));
 
     const { runSearch } = await import("./search.js");
     await expect(runSearch({ maxResults: 5 })).rejects.toThrow(
       "network exploded",
     );
 
-    expect(mockSaveLocal).not.toHaveBeenCalled();
-    expect(mockCheckpoint).not.toHaveBeenCalled();
+    expect(mockSaveLocal).toHaveBeenCalled();
+    expect(mockCheckpoint).toHaveBeenCalled();
+  });
+
+  it("keeps the search's error when saving fails as well", async () => {
+    mockSearch.mockRejectedValue(new Error("network exploded"));
+    mockIsDirty.mockReturnValue(true);
+    mockSaveLocal.mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+
+    const { runSearch } = await import("./search.js");
+    await expect(runSearch({ maxResults: 5 })).rejects.toThrow(
+      "network exploded",
+    );
   });
 
   it("marks linkedPR.isStalled when the linked PR is open and stale (#97)", async () => {
