@@ -114,6 +114,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           "Diversity counterweight (#1244): fraction of result slots reserved for candidates that matched NEITHER preference list. Counters echo-chamber bias when boosts accumulate over time. 0 disables, 1 reserves every slot for diversity. Default 0.",
         ),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async ({
       maxResults,
       strategies,
@@ -213,6 +214,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         .optional()
         .describe("Quick-wins/bigger-bets split ratio (default 0.6)"),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async ({ maxResults, anchorThreshold, splitRatio }) => {
       scout.reloadLocal();
       try {
@@ -257,6 +259,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           "Full GitHub issue URL (e.g. https://github.com/owner/repo/issues/123)",
         ),
     },
+    { readOnlyHint: true },
     async ({ issueUrl }) => {
       scout.reloadLocal();
       try {
@@ -277,6 +280,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
   server.tool(
     "config",
     "Show current oss-scout configuration preferences",
+    { readOnlyHint: true, openWorldHint: false },
     async () => {
       scout.reloadLocal();
       const preferences = scout.getPreferences();
@@ -289,6 +293,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
   server.tool(
     "sync",
     "Reconcile tracked open PRs against GitHub — mark merged/closed and recompute repo scores. Cheap; good for a daily startup call.",
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     async () => {
       scout.reloadLocal();
       try {
@@ -328,6 +333,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         .optional()
         .describe("GitHub issue URL (required for add/remove actions)"),
     },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     async ({ action, issueUrl }) => {
       scout.reloadLocal();
       try {
@@ -449,6 +455,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           'New value. Comma-separated for arrays; prefix with + to append or - to remove items (e.g. "+spam/repo"). Plain string/number/boolean for scalars.',
         ),
     },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     async ({ key, value }) => {
       scout.reloadLocal();
       // Parse + validate via the shared field map so the CLI and MCP stay in
@@ -463,6 +470,27 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           content: [{ type: "text", text: msg }],
           isError: true,
         };
+      }
+
+      // An agent reads untrusted issue text, so it may add repos that ban AI
+      // contributions but not lift a ban. Removal stays with the user (#434).
+      if (key === "aiPolicyBlocklist") {
+        const removed = scout
+          .getPreferences()
+          .aiPolicyBlocklist.filter(
+            (repo) => !validated.aiPolicyBlocklist.includes(repo),
+          );
+        if (removed.length > 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Refused: this would remove ${removed.join(", ")} from aiPolicyBlocklist. Use "+owner/repo" to add entries. Only the user can remove one, with the oss-scout CLI.`,
+              },
+            ],
+            isError: true,
+          };
+        }
       }
 
       // Apply only the changed key; validation above ran against the full

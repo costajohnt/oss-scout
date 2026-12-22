@@ -211,7 +211,7 @@ oss-scout config set persistence gist
 
 Your GitHub token needs the `gist` scope: `gh auth refresh -s gist`
 
-State is automatically pushed to the gist after each search, vet-list, or bootstrap. When you run oss-scout on a different machine, it finds the gist and pulls the latest state.
+State is pushed to the gist after each search, features, vet-list, sync, or skip change. `setup`, `bootstrap` and `config` save locally, and the next of those commands pushes them. When you run oss-scout on a different machine, it finds the gist and pulls the latest state.
 
 Each preference is merged on its own, and the value set last wins, so two machines can change different settings and a new machine picks up what is already in the gist. `persistence` itself is never taken from the gist: turn sync on or off on each machine. `config reset` counts as setting every preference, so its defaults replace the gist's values if you turn sync on again.
 
@@ -413,6 +413,7 @@ Search:
   search [count]                Search for issues (default: 10)
     --strategy <s>              Strategies: merged,orgs,starred,broad,maintained,all
     --full                      Run every strategy this search (not one in rotation)
+    --starred-sweep             Read new unlabeled issues across your starred repos
     --prefer-languages <list>   Soft-boost ranking for matching repo languages
     --prefer-repos <list>       Soft-boost ranking for these owner/repo slugs
     --avoid-repos <list>        Soft-penalize ranking for these owner/repo slugs

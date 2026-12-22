@@ -93,6 +93,15 @@ describe("preference-fields", () => {
       expect(input.minStars).toBe(50);
     });
 
+    it.each(["__proto__", "constructor", "toString"])(
+      "rejects the inherited property %s as a key (#453)",
+      (key) => {
+        expect(() => applyPreferenceField(defaults, key, "foo")).toThrow(
+          "Unknown config key",
+        );
+      },
+    );
+
     describe("strict number parsing (issue #421)", () => {
       it("rejects a trailing non-digit in an integer field (50O)", () => {
         expect(() => applyPreferenceField(defaults, "minStars", "50O")).toThrow(
