@@ -254,6 +254,8 @@ export interface DiscoverFeaturesOptions {
   aiPolicyBlocklist?: string[];
   /** Drop candidates from repos below this star count, like search does. */
   minStars?: number;
+  /** Issue URLs on the user's skip list; dropped before vetting (#419). */
+  skippedUrls?: ReadonlySet<string>;
   /** Called with each issue the vetter ruled out; those are never returned. */
   onSkipped?: (candidate: FeatureCandidate) => void;
 }
@@ -283,6 +285,15 @@ function buildRepoExclusionFilter(opts: {
     const org = lower.split("/")[0];
     return !(org && excludedOrgs.has(org));
   };
+}
+
+/** Keeps feature issues the user has not skipped. URLs compare case-insensitively. */
+function buildIssueItemFilter(
+  skippedUrls: ReadonlySet<string> = new Set(),
+): (item: RawIssueItem) => boolean {
+  const skipped = new Set([...skippedUrls].map((u) => u.toLowerCase()));
+  return (item) =>
+    isFeatureIssue(item) && !skipped.has(item.html_url.toLowerCase());
 }
 
 interface RawIssueItem {
@@ -571,6 +582,7 @@ export async function discoverFeatures(
     };
   }
 
+  const includeIssue = buildIssueItemFilter(opts.skippedUrls);
   const perRepo: Array<
     Array<{ item: RawIssueItem; roadmapRefs: ReadonlySet<number> }>
   > = [];
@@ -588,7 +600,7 @@ export async function discoverFeatures(
         fetchRoadmapIssueRefs(opts.octokit, owner, repo),
       ]);
       perRepo.push(
-        issues.filter(isFeatureIssue).map((item) => ({ item, roadmapRefs })),
+        issues.filter(includeIssue).map((item) => ({ item, roadmapRefs })),
       );
     } catch (err: unknown) {
       rethrowIfFatal(err);
@@ -639,6 +651,8 @@ export interface DiscoverFeaturesBroadOptions {
   splitRatio?: number;
   /** Maximum search results to vet (default 30). */
   maxToVet?: number;
+  /** Issue URLs on the user's skip list; dropped before vetting (#419). */
+  skippedUrls?: ReadonlySet<string>;
   /** Called with each issue the vetter ruled out; those are never returned. */
   onSkipped?: (candidate: FeatureCandidate) => void;
 }
@@ -772,8 +786,9 @@ export async function discoverFeaturesBroad(
   // filtered here instead so it can't blow GitHub's query-length/operator
   // limits, and the post-filter also backstops the query path (#307).
   const includeRepo = buildRepoExclusionFilter(opts);
+  const includeIssue = buildIssueItemFilter(opts.skippedUrls);
   const items = merged
-    .filter((it) => !it.pull_request && !it.assignee && isFeatureIssue(it))
+    .filter((it) => !it.pull_request && !it.assignee && includeIssue(it))
     .filter((it) => {
       const repo = extractRepoFromUrl(it.html_url);
       return repo === null || includeRepo(repo);

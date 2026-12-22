@@ -226,14 +226,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   }
 
   /**
-   * Multi-strategy issue search. Returns scored, sorted candidates.
-   * Skipped issues are excluded; permanent skips never re-surface; transient
-   * vetter skips age out after 90 days (#343, #348).
+   * Stamp the start of a search or features run. Set before the work, so it
+   * holds whatever the outcome: `results --new-only` compares firstSeenAt with
+   * it, and an empty or failed run must not leave the previous run's results
+   * looking new (#419).
    */
-  async search(options?: SearchOptions): Promise<SearchResult> {
-    this.evictStaleCacheEntries();
-    this.cullExpiredSkips();
+  private recordRunStart(): void {
+    this.state.lastSearchAt = new Date().toISOString();
+    this.dirty = true;
+  }
 
+  /** URLs on the skip list that a new run must not vet again. */
+  private getSkippedUrls(): Set<string> {
     // Under complexIssues "warm", a vetter skip recorded for a linked PR in a
     // contributed repo may have come from a PR that only mentioned the issue,
     // which no longer counts there. Let those be vetted again.
@@ -245,7 +249,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         ? this.getReposWithMergedPRs().map((r) => r.toLowerCase())
         : [],
     );
-    const skippedUrls = new Set(
+    return new Set(
       (this.state.skippedIssues ?? [])
         .filter(
           (s) =>
@@ -256,6 +260,19 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         )
         .map((s) => s.url),
     );
+  }
+
+  /**
+   * Multi-strategy issue search. Returns scored, sorted candidates.
+   * Skipped issues are excluded; permanent skips never re-surface; transient
+   * vetter skips age out after 90 days (#343, #348).
+   */
+  async search(options?: SearchOptions): Promise<SearchResult> {
+    this.recordRunStart();
+    this.evictStaleCacheEntries();
+    this.cullExpiredSkips();
+
+    const skippedUrls = this.getSkippedUrls();
 
     // Rotation (#249): also exclude issues surfaced by a recent search so
     // consecutive searches return fresh candidates instead of the same set.
@@ -355,9 +372,6 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     for (const c of candidates) {
       this.updateRepoSignalsFromHealth(c.projectHealth);
     }
-
-    this.state.lastSearchAt = new Date().toISOString();
-    this.dirty = true;
 
     return {
       candidates,
@@ -463,8 +477,11 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     splitRatio?: number;
     broad?: boolean;
   }): Promise<FeatureSearchResult> {
+    this.recordRunStart();
     this.evictStaleCacheEntries();
+    this.cullExpiredSkips();
     const count = options?.count ?? 10;
+    const skippedUrls = this.getSkippedUrls();
     const octokit = getOctokit(this.githubToken);
     const vetter = new IssueVetter(octokit, this);
     // Not returned, but saveResults moves a skip to the skip list, so the next
@@ -482,6 +499,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           minStars: this.state.preferences.minStars,
           splitRatio:
             options?.splitRatio ?? this.state.preferences.featuresSplitRatio,
+          skippedUrls,
           onSkipped,
         })
       : await discoverFeatures({
@@ -498,12 +516,11 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
             this.state.preferences.featuresAnchorThreshold,
           splitRatio:
             options?.splitRatio ?? this.state.preferences.featuresSplitRatio,
+          skippedUrls,
           onSkipped,
         });
 
     this.saveResults([...result.quickWins, ...result.biggerBets]);
-    this.state.lastSearchAt = new Date().toISOString();
-    this.dirty = true;
 
     return result;
   }

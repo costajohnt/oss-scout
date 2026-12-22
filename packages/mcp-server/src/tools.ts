@@ -232,6 +232,8 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           ],
         };
       } catch (err) {
+        // Same as search: keep the run start recorded before the failure (#419).
+        if (scout.isDirty()) await scout.checkpoint().catch(() => false);
         const msg = err instanceof Error ? err.message : String(err);
         return {
           content: [{ type: "text", text: `Error: ${msg}` }],

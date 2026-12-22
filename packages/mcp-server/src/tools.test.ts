@@ -372,6 +372,23 @@ describe("registerTools", () => {
     });
   });
 
+  it("scout-features checkpoints dirty state on failure (#419)", async () => {
+    const checkpoint = vi.fn().mockResolvedValue(true);
+    const errorServer = new McpServer({ name: "test", version: "0.0.1" });
+    vi.spyOn(errorServer, "tool");
+    registerTools(
+      errorServer,
+      createMockScout({
+        features: vi.fn().mockRejectedValue(new Error("outage")),
+        isDirty: vi.fn().mockReturnValue(true),
+        checkpoint,
+      } as Partial<OssScout>),
+    );
+    const result = await getToolHandler(errorServer, "scout-features")({}, {});
+    expect(result).toMatchObject({ isError: true });
+    expect(checkpoint).toHaveBeenCalled();
+  });
+
   describe("vet tool execution", () => {
     it("returns JSON text content on success", async () => {
       const handler = getToolHandler(server, "vet");

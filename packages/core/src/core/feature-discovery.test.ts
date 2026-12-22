@@ -1263,6 +1263,36 @@ describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
     expect(onSkipped).toHaveBeenCalledOnce();
   });
 
+  it.each(["anchor", "broad"])(
+    "does not vet issues on the skip list, %s mode (#419)",
+    async (mode) => {
+      const listed = [issue(1, "enhancement"), issue(2, "enhancement")];
+      const v = vetter();
+      const skippedUrls = new Set(["https://github.com/A/B/issues/1"]);
+      if (mode === "anchor") {
+        await run(listing(listed), v, {
+          skippedUrls,
+          repoScores: mkScores(["a/b", 5]),
+        });
+      } else {
+        await discoverFeaturesBroad({
+          octokit: {
+            search: {
+              issuesAndPullRequests: async () => ({ data: { items: listed } }),
+            },
+          } as never,
+          vetter: v,
+          count: 10,
+          skippedUrls,
+        });
+      }
+      const { vetIssue } = v as { vetIssue: ReturnType<typeof vi.fn> };
+      expect(vetIssue.mock.calls.map((c) => c[0])).toEqual([
+        "https://github.com/a/b/issues/2",
+      ]);
+    },
+  );
+
   it("asks for unassigned issues only and matches labels by word", async () => {
     const graphql = vi
       .fn()

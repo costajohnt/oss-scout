@@ -898,6 +898,50 @@ describe("OssScout.features", () => {
     );
   });
 
+  it("passes the skip list to feature discovery (#419)", async () => {
+    vi.mocked(discoverFeatures).mockResolvedValue({
+      quickWins: [],
+      biggerBets: [],
+      anchorRepos: [],
+      message: null,
+    });
+    const scout = new OssScout("test-token", makeState());
+    const url = "https://github.com/foo/bar/issues/9";
+    scout.skipIssue(url);
+    await scout.features();
+    expect(vi.mocked(discoverFeatures).mock.lastCall![0].skippedUrls).toEqual(
+      new Set([url]),
+    );
+  });
+
+  it("records when a run started, also when it fails (#419)", async () => {
+    const started = "2026-06-01T10:00:00.000Z";
+    vi.useFakeTimers({ now: new Date(started) });
+    const failLater = async () => {
+      vi.setSystemTime(new Date("2026-06-01T10:05:00Z"));
+      throw new ValidationError("nothing found");
+    };
+    try {
+      vi.mocked(discoverFeatures).mockImplementationOnce(failLater);
+      const features = new OssScout("test-token", makeState());
+      await expect(features.features()).rejects.toThrow("nothing found");
+      expect(features.getState().lastSearchAt).toBe(started);
+      expect(features.isDirty()).toBe(true);
+
+      vi.setSystemTime(new Date(started));
+      const spy = vi
+        .spyOn(IssueDiscovery.prototype, "searchIssues")
+        .mockImplementationOnce(failLater);
+      const search = new OssScout("test-token", makeState());
+      await expect(search.search()).rejects.toThrow("nothing found");
+      expect(search.getState().lastSearchAt).toBe(started);
+      expect(search.isDirty()).toBe(true);
+      spy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("puts issues the vetter ruled out on the skip list (#429)", async () => {
     vi.mocked(discoverFeatures).mockImplementation(async (opts) => {
       opts.onSkipped?.({
