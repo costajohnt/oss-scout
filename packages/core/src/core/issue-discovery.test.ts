@@ -2304,6 +2304,13 @@ describe("IssueDiscovery", () => {
 
   describe("searchIssues — starred sweep (#413)", () => {
     const LAST_SWEEP = "2026-12-01T00:00:00.000Z";
+    // Cursors are held relative to today, so pin it near the issues below.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-08") });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
     const sweptItem = (repo: string, n: number, day: number) => ({
       html_url: `https://github.com/${repo}/issues/${n}`,
       repository_url: `https://api.github.com/repos/${repo}`,

@@ -70,6 +70,7 @@ import {
   holdCursors,
   interleaveByRepo,
   sweepStarredRepos,
+  trimBacklog,
 } from "./starred-sweep.js";
 import {
   fetchActivitySeedRepos,
@@ -718,11 +719,13 @@ export class IssueDiscovery {
       this.budgetTracker,
     );
     const foundUrls = new Set(found.map((c) => c.issue.url));
-    const queue = interleaveByRepo(filterIssues(sweep.items)).filter(
-      (i) => !foundUrls.has(i.html_url),
+    const queue = interleaveByRepo(
+      trimBacklog(
+        filterIssues(sweep.items).filter((i) => !foundUrls.has(i.html_url)),
+      ),
     );
-    // A cursor only moves past issues that were vetted or filtered out (#413);
-    // whatever is left in the queue is read again next run.
+    // A cursor only moves past issues that were vetted, filtered out or passed
+    // over (#413); whatever is left in the queue is read again next run.
     const saveCursors = (settledUrls: string[]): void => {
       const settled = new Set(settledUrls);
       this.starredSweepCursors = holdCursors(
