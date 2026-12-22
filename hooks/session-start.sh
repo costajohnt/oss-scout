@@ -62,7 +62,8 @@ if [ -n "$CURRENT" ]; then
   fi
 
   if [ "$should_check" = true ]; then
-    mkdir -p "${HOME}/.oss-scout"
+    # Private to the user, like the core's getDataDir (#434).
+    mkdir -p "${HOME}/.oss-scout" && chmod 700 "${HOME}/.oss-scout" || true
     # release-please cuts per-component tags (core-vX, mcp-server-vY) and
     # the releases API is publish-date ordered, not version ordered, so
     # take the semver max of the core releases specifically (#146)

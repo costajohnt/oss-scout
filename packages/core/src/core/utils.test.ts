@@ -1,5 +1,13 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { extractRepoFromUrl, parseGitHubUrl, daysBetween } from "./utils.js";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  extractRepoFromUrl,
+  parseGitHubUrl,
+  daysBetween,
+  getDataDir,
+} from "./utils.js";
 
 vi.mock("./logger.js", () => ({
   debug: vi.fn(),
@@ -366,5 +374,21 @@ describe("requireGitHubToken", () => {
         delete process.env.GITHUB_TOKEN;
       }
     }
+  });
+});
+
+describe("getDataDir (#434)", () => {
+  it("tightens an existing folder that other users can read", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "oss-scout-home-"));
+    vi.stubEnv("HOME", home);
+    const dir = path.join(home, ".oss-scout");
+    fs.mkdirSync(dir, { mode: 0o755 });
+    fs.chmodSync(dir, 0o755);
+
+    expect(getDataDir()).toBe(dir);
+    expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+
+    vi.unstubAllEnvs();
+    fs.rmSync(home, { recursive: true, force: true });
   });
 });
