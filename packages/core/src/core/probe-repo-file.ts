@@ -170,8 +170,8 @@ export async function probeContributingGuide(
       probeRepoFile(octokit, owner, repo, path),
     ),
   );
-  return {
-    text: results.find((r) => r.text)?.text ?? null,
-    transient: results.some((r) => r.transient),
-  };
+  const text = results.find((r) => r.text)?.text ?? null;
+  // Four missing paths do not prove there is no guide: it may be an .rst or
+  // the owner's default, which only the failed lookup would have found.
+  return { text, transient: !text || results.some((r) => r.transient) };
 }

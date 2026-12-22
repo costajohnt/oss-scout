@@ -142,6 +142,9 @@ const { fakeOctokit } = vi.hoisted(() => {
             },
           };
         }
+        if (typeof query === "string" && query.includes("contributingGuide")) {
+          return { repository: { contributingGuidelines: null } };
+        }
         if (typeof query === "string" && query.includes("repoMergeStats")) {
           return {
             merged: { issueCount: 8 },

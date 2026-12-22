@@ -308,6 +308,9 @@ describe("fetchContributionGuidelines", () => {
       const failing = octokitWith(vi.fn().mockRejectedValue(new Error("502")));
       await fetchContributionGuidelines(failing.octokit, "gql", "failing");
       expect(failing.getContent).toHaveBeenCalledTimes(4);
+      // Four 404s do not rule out an .rst guide, so the miss is not cached.
+      await fetchContributionGuidelines(failing.octokit, "gql", "failing");
+      expect(failing.octokit.graphql).toHaveBeenCalledTimes(2);
 
       const dead = octokitWith(
         vi
