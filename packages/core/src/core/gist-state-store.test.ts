@@ -133,6 +133,43 @@ describe("GistStateStore", () => {
       expect(octokit.gists.list).toHaveBeenCalled();
     });
 
+    it("seeds the new gist from the local cache when the old gist was deleted (#410)", async () => {
+      fs.writeFileSync(path.join(tempDir, "gist-id"), "deleted-id\n");
+      const cachePath = path.join(tempDir, "state-cache.json");
+      fs.writeFileSync(
+        cachePath,
+        JSON.stringify(
+          makeState({
+            preferences: { githubUsername: "alice" },
+            starredRepos: ["o/r"],
+            gistId: "deleted-id",
+          }),
+        ),
+      );
+      const octokit = makeOctokit({
+        get: vi
+          .fn()
+          .mockRejectedValue(
+            Object.assign(new Error("Not Found"), { status: 404 }),
+          ),
+        list: vi.fn().mockResolvedValue({ data: [] }),
+        create: vi.fn().mockResolvedValue({ data: { id: "new-id" } }),
+      });
+
+      const result = await new GistStateStore(octokit).bootstrap();
+
+      expect(result).toMatchObject({ gistId: "new-id", created: true });
+      const pushed = JSON.parse(
+        octokit.gists.create.mock.calls[0][0].files["state.json"].content,
+      );
+      const cached = JSON.parse(fs.readFileSync(cachePath, "utf-8"));
+      for (const state of [result.state, pushed, cached]) {
+        expect(state.preferences.githubUsername).toBe("alice");
+        expect(state.starredRepos).toEqual(["o/r"]);
+        expect(state.gistId).toBeUndefined();
+      }
+    });
+
     it("stops searching after a short page (account fully scanned)", async () => {
       const octokit = makeOctokit({
         list: vi.fn().mockResolvedValue({

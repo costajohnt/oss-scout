@@ -266,12 +266,17 @@ export class GistStateStore {
 
     // 3. Create new gist
     debug(MODULE, "No existing gist found, creating new one");
-    const freshState = ScoutStateSchema.parse({ version: 1 });
-    const newId = await this.createGist(freshState);
+    // Not necessarily a first run: the gist may have been deleted, and then
+    // the cache is the last good copy (#410). It names the deleted gist.
+    const cached = this.readCache();
+    const state: ScoutState = cached
+      ? { ...cached, gistId: undefined }
+      : ScoutStateSchema.parse({ version: 1 });
+    const newId = await this.createGist(state);
     this.saveGistId(newId);
     this.gistId = newId;
-    this.writeCache(freshState);
-    return { gistId: newId, state: freshState, created: true };
+    this.writeCache(state);
+    return { gistId: newId, state, created: true };
   }
 
   private bootstrapFromCache(reason: DegradedReason): BootstrapResult {
