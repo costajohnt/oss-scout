@@ -5,6 +5,7 @@ import type { IssueVetter } from "./issue-vetting.js";
 import type { GitHubSearchItem } from "./issue-filtering.js";
 import {
   fetchWarmRepoCandidates,
+  listMaintainedRepoIssues,
   listWarmRepoIssues,
   rankWarmIssues,
   type WarmIssue,
@@ -54,7 +55,7 @@ vi.mock("./http-cache.js", () => ({
   }),
 }));
 
-import { warn } from "./logger.js";
+import { info, warn } from "./logger.js";
 import { sleep } from "./utils.js";
 import { versionedCacheKey } from "./http-cache.js";
 
@@ -1947,6 +1948,122 @@ describe("fetchWarmRepoCandidates", () => {
       allReposFailed: false,
       rateLimitHit: false,
       vetError: null,
+    });
+  });
+});
+
+describe("listMaintainedRepoIssues (#414, #437)", () => {
+  const recent = () => new Date().toISOString();
+  /** Answers every listing query; `node(repo)` builds one repo's answer. */
+  const listingOctokit = (node: (repo: string) => unknown) =>
+    vi.fn(async (_query: string, variables: Record<string, unknown>) =>
+      Object.fromEntries(
+        reposIn(variables).map((repo, i) => [`r${i}`, node(repo)]),
+      ),
+    );
+  const issues = (repo: string, n: number) =>
+    Array.from({ length: n }, (_, i) =>
+      issueNode({
+        url: `https://github.com/${repo}/issues/${i + 1}`,
+        createdAt: recent(),
+      }),
+    );
+  const all = (items: GitHubSearchItem[]) => items;
+
+  it("reads every repo and lets the sources take turns", async () => {
+    const orgRepos = Array.from({ length: 25 }, (_, i) => `org/r${i}`);
+    const graphql = listingOctokit((repo) =>
+      repoNode(issues(repo, 5), { nameWithOwner: repo, pushedAt: recent() }),
+    );
+
+    const { items, complete } = await listMaintainedRepoIssues(
+      makeOctokit(graphql),
+      [
+        { name: "org seeds", repos: orgRepos },
+        { name: "dependency seeds", repos: ["dep/a"] },
+        { name: "starred window", repos: ["star/a", "org/r0"] },
+      ],
+      0,
+      all,
+    );
+
+    expect(items.slice(0, 3).map((i) => i.repo.split("/")[0])).toEqual([
+      "org",
+      "dep",
+      "star",
+    ]);
+    // 27 distinct repos, at most three issues each.
+    expect(new Set(items.map((i) => i.repo)).size).toBe(27);
+    expect(items).toHaveLength(27 * 3);
+    expect(graphql).toHaveBeenCalledTimes(4);
+    expect(complete).toBe(true);
+  });
+
+  it("counts only issues that pass the filter, and logs what each source gave", async () => {
+    const graphql = listingOctokit((repo) =>
+      repoNode(issues(repo, 10), { nameWithOwner: repo, pushedAt: recent() }),
+    );
+    // The five newest of each repo were shown last week.
+    const filter = (items: GitHubSearchItem[]) =>
+      items.filter((i) => Number(i.html_url.split("/").pop()) > 5);
+
+    const { items } = await listMaintainedRepoIssues(
+      makeOctokit(graphql),
+      [
+        { name: "org seeds", repos: ["org/a"] },
+        { name: "starred window", repos: ["star/a", "star/b"] },
+      ],
+      0,
+      filter,
+    );
+
+    expect(items).toHaveLength(9);
+    const logged = vi.mocked(info).mock.calls.map((c) => c[1]);
+    expect(logged).toContain(
+      "Maintained: org seeds: 1 repos, 10 issues listed, 5 kept",
+    );
+    expect(logged).toContain(
+      "Maintained: starred window: 2 repos, 20 issues listed, 10 kept",
+    );
+  });
+
+  it("yields nothing for repos not pushed in 30 days", async () => {
+    const pushed: Record<string, string | null> = {
+      "a/live": recent(),
+      "a/old": daysAgo(31, new Date()),
+      "a/never": null,
+    };
+    const graphql = listingOctokit((repo) =>
+      repoNode(issues(repo, 1), {
+        nameWithOwner: repo,
+        pushedAt: pushed[repo],
+      }),
+    );
+    const { items } = await listMaintainedRepoIssues(
+      makeOctokit(graphql),
+      [{ name: "starred window", repos: Object.keys(pushed) }],
+      0,
+      all,
+    );
+    expect(items.map((i) => i.repo)).toEqual(["a/live"]);
+  });
+
+  it("is not complete when a rate limit or an outage cut the walk short", async () => {
+    const repos = Array.from({ length: 24 }, (_, i) => `org/r${i}`);
+    const run = (error: Error) =>
+      listMaintainedRepoIssues(
+        makeOctokit(vi.fn().mockRejectedValue(error)),
+        [{ name: "starred window", repos }],
+        0,
+        all,
+      );
+    expect(
+      await run(Object.assign(new Error("rate limit"), { status: 429 })),
+    ).toEqual({ items: [], complete: false, rateLimitHit: true });
+    expect(await run(new Error("502"))).toEqual({
+      items: [],
+      complete: false,
+      rateLimitHit: false,
     });
   });
 });

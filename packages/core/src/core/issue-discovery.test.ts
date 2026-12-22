@@ -129,9 +129,17 @@ const mockSearchIssuesGraphQLFirst = vi.fn().mockResolvedValue({
   items: [],
 });
 
-const mockFetchIssuesFromMaintainedRepos = vi
-  .fn()
-  .mockResolvedValue([] as GitHubSearchItem[]);
+const listing = (items: GitHubSearchItem[] = []) => ({
+  items,
+  complete: true,
+  rateLimitHit: false,
+});
+const mockListMaintainedRepoIssues = vi.fn().mockResolvedValue(listing());
+/** The repos of the last maintained listing, all sources in order. */
+const listedRepos = () =>
+  (
+    mockListMaintainedRepoIssues.mock.calls[0]![1] as { repos: string[] }[]
+  ).flatMap((s) => s.repos);
 
 let mockGraphqlSearchQueryCount = 0;
 
@@ -147,17 +155,19 @@ vi.mock("./search-phases.js", async (importActual) => ({
   filterVetAndScore: (...args: unknown[]) => mockFilterVetAndScore(...args),
   searchIssuesGraphQLFirst: (...args: unknown[]) =>
     mockSearchIssuesGraphQLFirst(...args),
-  fetchIssuesFromMaintainedRepos: (...args: unknown[]) =>
-    mockFetchIssuesFromMaintainedRepos(...args),
   getGraphQLSearchQueryCount: () => mockGraphqlSearchQueryCount,
   resetGraphQLSearchQueryCount: () => {
     mockGraphqlSearchQueryCount = 0;
   },
 }));
 
-const mockFetchOrgSeedRepos = vi.fn().mockResolvedValue([] as string[]);
-const mockFetchDependencySeedRepos = vi.fn().mockResolvedValue([] as string[]);
-const mockFetchActivitySeedRepos = vi.fn().mockResolvedValue([] as string[]);
+const seeds = (repos: string[] = [], rateLimitHit = false) => ({
+  repos,
+  rateLimitHit,
+});
+const mockFetchOrgSeedRepos = vi.fn().mockResolvedValue(seeds());
+const mockFetchDependencySeedRepos = vi.fn().mockResolvedValue(seeds());
+const mockFetchActivitySeedRepos = vi.fn().mockResolvedValue(seeds());
 
 vi.mock("./maintained-seeds.js", () => ({
   fetchOrgSeedRepos: (...args: unknown[]) => mockFetchOrgSeedRepos(...args),
@@ -170,6 +180,8 @@ vi.mock("./maintained-seeds.js", () => ({
 vi.mock("./warm-repos.js", () => ({
   fetchWarmRepoCandidates: (...args: unknown[]) =>
     mockFetchWarmRepoCandidates(...args),
+  listMaintainedRepoIssues: (...args: unknown[]) =>
+    mockListMaintainedRepoIssues(...args),
 }));
 
 import { IssueDiscovery, rotatingWindow } from "./issue-discovery.js";
@@ -321,10 +333,10 @@ describe("IssueDiscovery", () => {
       total_count: 0,
       items: [],
     });
-    mockFetchIssuesFromMaintainedRepos.mockResolvedValue([]);
-    mockFetchOrgSeedRepos.mockResolvedValue([]);
-    mockFetchDependencySeedRepos.mockResolvedValue([]);
-    mockFetchActivitySeedRepos.mockResolvedValue([]);
+    mockListMaintainedRepoIssues.mockResolvedValue(listing());
+    mockFetchOrgSeedRepos.mockResolvedValue(seeds());
+    mockFetchDependencySeedRepos.mockResolvedValue(seeds());
+    mockFetchActivitySeedRepos.mockResolvedValue(seeds());
 
     vi.mocked(checkRateLimit).mockResolvedValue({
       remaining: 30,
@@ -863,7 +875,7 @@ describe("IssueDiscovery", () => {
     });
 
     it("Phase 3: the maintained cursor picks the window of the starred list (#324)", async () => {
-      mockFetchIssuesFromMaintainedRepos.mockResolvedValue([]);
+      mockListMaintainedRepoIssues.mockResolvedValue(listing());
       const starred = Array.from({ length: 20 }, (_, i) => `org/starred-${i}`);
       const discovery = makeDiscovery({
         getStarredRepos: vi.fn(() => starred),
@@ -878,18 +890,16 @@ describe("IssueDiscovery", () => {
         }),
       ).rejects.toThrow("No issue candidates found");
 
-      expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
+      expect(listedRepos()).toEqual([
         ...starred.slice(15),
         ...starred.slice(0, 10),
       ]);
     });
 
     it("Phase 3: org seed repos go ahead of the starred window (#379)", async () => {
-      mockFetchOrgSeedRepos.mockResolvedValue([
-        "org/seed",
-        "org/starred-0",
-        "org/merged-repo",
-      ]);
+      mockFetchOrgSeedRepos.mockResolvedValue(
+        seeds(["org/seed", "org/starred-0", "org/merged-repo"]),
+      );
       const discovery = makeDiscovery({
         getReposWithMergedPRs: vi.fn(() => ["org/merged-repo"]),
         getStarredRepos: vi.fn(() => ["org/starred-0"]),
@@ -903,7 +913,7 @@ describe("IssueDiscovery", () => {
         "org/merged-repo",
       ]);
       // Seeds already covered by the starred list are not listed twice.
-      expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
+      expect(listedRepos()).toEqual([
         "org/seed",
         "org/merged-repo",
         "org/starred-0",
@@ -911,8 +921,8 @@ describe("IssueDiscovery", () => {
     });
 
     it("Phase 3: dependency seeds follow org seeds and exclude them (#379)", async () => {
-      mockFetchOrgSeedRepos.mockResolvedValue(["org/seed"]);
-      mockFetchDependencySeedRepos.mockResolvedValue(["dep/lib"]);
+      mockFetchOrgSeedRepos.mockResolvedValue(seeds(["org/seed"]));
+      mockFetchDependencySeedRepos.mockResolvedValue(seeds(["dep/lib"]));
       const discovery = makeDiscovery({
         getStarredRepos: vi.fn(() => ["org/starred-0"]),
       });
@@ -925,17 +935,13 @@ describe("IssueDiscovery", () => {
         .calls[0]![1] as Set<string>;
       expect(exclude.has("org/seed")).toBe(true);
       expect(exclude.has("org/starred-0")).toBe(true);
-      expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
-        "org/seed",
-        "dep/lib",
-        "org/starred-0",
-      ]);
+      expect(listedRepos()).toEqual(["org/seed", "dep/lib", "org/starred-0"]);
     });
 
     it("Phase 3: activity seeds follow dependency seeds and exclude both (#379)", async () => {
-      mockFetchOrgSeedRepos.mockResolvedValue(["org/seed"]);
-      mockFetchDependencySeedRepos.mockResolvedValue(["dep/lib"]);
-      mockFetchActivitySeedRepos.mockResolvedValue(["hot/repo"]);
+      mockFetchOrgSeedRepos.mockResolvedValue(seeds(["org/seed"]));
+      mockFetchDependencySeedRepos.mockResolvedValue(seeds(["dep/lib"]));
+      mockFetchActivitySeedRepos.mockResolvedValue(seeds(["hot/repo"]));
       const discovery = makeDiscovery({
         getStarredRepos: vi.fn(() => ["org/starred-0"]),
       });
@@ -948,7 +954,7 @@ describe("IssueDiscovery", () => {
         .calls[0]![2] as Set<string>;
       expect(exclude.has("org/seed")).toBe(true);
       expect(exclude.has("dep/lib")).toBe(true);
-      expect(mockFetchIssuesFromMaintainedRepos.mock.calls[0]![1]).toEqual([
+      expect(listedRepos()).toEqual([
         "org/seed",
         "dep/lib",
         "hot/repo",
@@ -1008,7 +1014,7 @@ describe("IssueDiscovery", () => {
           updated_at: "2026-01-01T00:00:00Z",
         },
       ];
-      mockFetchIssuesFromMaintainedRepos.mockResolvedValue(restItems);
+      mockListMaintainedRepoIssues.mockResolvedValue(listing(restItems));
       const c = makeCandidate("starred/repo", "normal");
       // Phase 2 calls filterVetAndScore first (return empty so Phase 3 runs with eligible repos)
       mockFilterVetAndScore
@@ -1028,12 +1034,59 @@ describe("IssueDiscovery", () => {
       });
       await discovery.searchIssues({ maxResults: 5 });
 
-      expect(mockFetchIssuesFromMaintainedRepos).toHaveBeenCalled();
+      expect(mockListMaintainedRepoIssues).toHaveBeenCalled();
+    });
+
+    it("Phase 3: still falls back when the known repos only yield skips, and keeps them (#437)", async () => {
+      mockListMaintainedRepoIssues.mockResolvedValue(
+        listing([{} as GitHubSearchItem]),
+      );
+      mockFilterVetAndScore
+        .mockResolvedValueOnce({
+          candidates: [makeCandidate("seed/repo", "normal", "skip")],
+          allVetFailed: false,
+          rateLimitHit: false,
+        })
+        .mockResolvedValueOnce({
+          candidates: [makeCandidate("found/repo")],
+          allVetFailed: false,
+          rateLimitHit: false,
+        });
+      const { candidates } = await makeDiscovery({
+        getStarredRepos: vi.fn(() => ["starred/repo"]),
+      }).searchIssues({ maxResults: 5, strategies: ["maintained"] });
+
+      expect(candidates.map((c) => c.issue.repo)).toEqual([
+        "found/repo",
+        "seed/repo",
+      ]);
+    });
+
+    it("Phase 3: reports which rotating windows were read (#414)", async () => {
+      const windowsRead = async () => {
+        const discovery = makeDiscovery({
+          getStarredRepos: vi.fn(() => ["starred/repo"]),
+        });
+        await discovery
+          .searchIssues({ maxResults: 5, strategies: ["maintained"] })
+          .catch(() => {});
+        return discovery.maintainedWindowsRead;
+      };
+      expect(await windowsRead()).toEqual({ starred: true, seedOrgs: true });
+
+      mockFetchOrgSeedRepos.mockResolvedValueOnce(seeds([], true));
+      expect(await windowsRead()).toEqual({ starred: true, seedOrgs: false });
+
+      mockListMaintainedRepoIssues.mockResolvedValueOnce({
+        ...listing(),
+        complete: false,
+      });
+      expect(await windowsRead()).toEqual({ starred: false, seedOrgs: false });
     });
 
     it("Phase 3: falls back to Search API when REST yields no candidates", async () => {
       // REST returns empty
-      mockFetchIssuesFromMaintainedRepos.mockResolvedValue([]);
+      mockListMaintainedRepoIssues.mockResolvedValue(listing());
 
       mockSearchIssuesGraphQLFirst.mockResolvedValue({
         total_count: 5,
@@ -1070,7 +1123,7 @@ describe("IssueDiscovery", () => {
 
     it("Phase 3: propagates 401 from Search API fallback instead of swallowing", async () => {
       // REST returns empty so Phase 3 falls back to Search API.
-      mockFetchIssuesFromMaintainedRepos.mockResolvedValue([]);
+      mockListMaintainedRepoIssues.mockResolvedValue(listing());
 
       // The Search API call rejects with 401.
       const authErr = Object.assign(new Error("Unauthorized"), { status: 401 });
@@ -1121,7 +1174,7 @@ describe("IssueDiscovery", () => {
       await discovery.searchIssues({ maxResults: 5 });
 
       // No starred repos, so REST is skipped, falls back to Search API
-      expect(mockFetchIssuesFromMaintainedRepos).not.toHaveBeenCalled();
+      expect(mockListMaintainedRepoIssues).not.toHaveBeenCalled();
       expect(mockSearchIssuesGraphQLFirst).toHaveBeenCalled();
     });
 
@@ -1130,7 +1183,7 @@ describe("IssueDiscovery", () => {
       // fallback query causes GitHub's search backend to silently return 0
       // results. The star threshold is redundant because filterVetAndScore
       // already applies STAR_FILTER after vetting. The query must omit stars:.
-      mockFetchIssuesFromMaintainedRepos.mockResolvedValue([]);
+      mockListMaintainedRepoIssues.mockResolvedValue(listing());
       const c = makeCandidate("maintained/repo", "normal");
       mockFilterVetAndScore
         .mockResolvedValueOnce({
@@ -2415,7 +2468,7 @@ describe("IssueDiscovery", () => {
       });
       // maintained phase calls filterVetAndScore — return one candidate so the
       // phase shows up in strategiesUsed and the mock-call count is verifiable.
-      mockFetchIssuesFromMaintainedRepos.mockResolvedValue([
+      mockListMaintainedRepoIssues.mockResolvedValue([
         {
           html_url: "https://github.com/org/maintained-repo/issues/1",
           repository_url: "https://api.github.com/repos/org/maintained-repo",
@@ -2841,7 +2894,7 @@ describe("IssueDiscovery", () => {
 
       expect(strategiesUsed).toEqual(["merged"]);
       expect(mockSearchAcrossLanguagesAndLabels).not.toHaveBeenCalled();
-      expect(mockFetchIssuesFromMaintainedRepos).not.toHaveBeenCalled();
+      expect(mockListMaintainedRepoIssues).not.toHaveBeenCalled();
     });
 
     it("picks the strategy by its position in the strategy list", async () => {

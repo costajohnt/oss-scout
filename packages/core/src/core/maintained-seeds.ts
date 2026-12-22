@@ -24,13 +24,14 @@ import {
 } from "./http-cache.js";
 import { debug, warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
+import { rotatingWindow } from "./rotating-window.js";
 import { sleep } from "./utils.js";
 
 const MODULE = "maintained-seeds";
 
 /** Health verdicts are cached this long per repo. */
 export const SEED_HEALTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** Orgs read per run, and seed repos kept per org. */
+/** Orgs read per run (a rotating window), and seed repos kept per org. */
 export const SEED_MAX_ORGS = 5;
 export const SEED_REPOS_PER_ORG = 5;
 /** Repos younger than this are mostly owner-seeded issues; skip them. */
@@ -72,6 +73,12 @@ export interface SeedPR {
   author_association?: string;
   user?: SeedUser;
   labels?: { name?: string }[];
+}
+
+/** Seed repos from one source; `rateLimitHit` when a rate limit cut it short. */
+export interface SeedRepos {
+  repos: string[];
+  rateLimitHit: boolean;
 }
 
 export interface SeedHealth {
@@ -257,21 +264,26 @@ export async function passesSeedHealthGate(
 
 /**
  * Healthy, recently pushed repos in the orgs behind `mergedPRRepos`, minus
- * `exclude` (lowercased full names). Accounts that aren't orgs 404 on the
- * org listing and are skipped. Auth errors propagate; a rate limit stops the
- * walk and returns what was found.
+ * `exclude` (lowercased full names). Reads {@link SEED_MAX_ORGS} orgs per run;
+ * `orgOffset` picks the window, so consecutive runs reach all of them.
+ * Accounts that aren't orgs 404 on the org listing and are skipped. Auth
+ * errors propagate; a rate limit stops the walk and returns what was found.
  */
 export async function fetchOrgSeedRepos(
   octokit: Octokit,
   mergedPRRepos: string[],
   exclude: Set<string>,
   minStars: number,
+  orgOffset = 0,
   cache?: HttpCache,
-): Promise<string[]> {
-  const owners = [
-    ...new Set(mergedPRRepos.map((r) => r.split("/")[0]).filter(Boolean)),
-  ].slice(0, SEED_MAX_ORGS) as string[];
+): Promise<SeedRepos> {
+  const owners = rotatingWindow(
+    [...new Set(mergedPRRepos.map((r) => r.split("/")[0]!).filter(Boolean))],
+    SEED_MAX_ORGS,
+    orgOffset,
+  );
   const seeds: string[] = [];
+  let rateLimitHit = false;
 
   for (const org of owners) {
     try {
@@ -306,12 +318,13 @@ export async function fetchOrgSeedRepos(
           `Rate limit hit seeding from ${org}:`,
           errorMessage(error),
         );
+        rateLimitHit = true;
         break;
       }
       debug(MODULE, `Skipping seed org ${org}: ${errorMessage(error)}`);
     }
   }
-  return seeds;
+  return { repos: seeds, rateLimitHit };
 }
 
 /** The subset of an SPDX SBOM package the dependency seeds read. */
@@ -530,7 +543,7 @@ export async function fetchDependencySeedRepos(
   minStars: number,
   cache?: HttpCache,
   wait: (ms: number) => Promise<void> = sleep,
-): Promise<string[]> {
+): Promise<SeedRepos> {
   let sources: string[];
   try {
     const { data } = await octokit.repos.listForAuthenticatedUser({
@@ -541,8 +554,13 @@ export async function fetchDependencySeedRepos(
     });
     sources = data.filter((r) => !r.archived).map((r) => r.full_name);
   } catch (error) {
-    stopsSeedWalk(error, "listing own repos for dependency seeds");
-    return [];
+    return {
+      repos: [],
+      rateLimitHit: stopsSeedWalk(
+        error,
+        "listing own repos for dependency seeds",
+      ),
+    };
   }
 
   const skip = new Set([...exclude, ...sources.map((s) => s.toLowerCase())]);
@@ -571,11 +589,14 @@ export async function fetchDependencySeedRepos(
         }
       }
     } catch (error) {
-      if (stopsSeedWalk(error, `reading SBOM of ${source}`)) return [];
+      if (stopsSeedWalk(error, `reading SBOM of ${source}`)) {
+        return { repos: [], rateLimitHit: true };
+      }
     }
   }
 
   const seeds: string[] = [];
+  let rateLimitHit = false;
   // Bound repo lookups too: most dependencies fail the gate or star floor.
   for (const dep of [...candidates.values()].slice(0, SEED_MAX_DEP_SEEDS * 3)) {
     if (seeds.length >= SEED_MAX_DEP_SEEDS) break;
@@ -599,10 +620,13 @@ export async function fetchDependencySeedRepos(
       }
       seeds.push(r.full_name);
     } catch (error) {
-      if (stopsSeedWalk(error, `dependency seed ${dep}`)) break;
+      if (stopsSeedWalk(error, `dependency seed ${dep}`)) {
+        rateLimitHit = true;
+        break;
+      }
     }
   }
-  return seeds;
+  return { repos: seeds, rateLimitHit };
 }
 
 interface ActivityRepo {
@@ -624,8 +648,9 @@ export async function fetchActivitySeedRepos(
   minStars: number,
   tracker: SearchBudgetTracker,
   cache: HttpCache = getHttpCache(),
-): Promise<string[]> {
+): Promise<SeedRepos> {
   const seeds: string[] = [];
+  let rateLimitHit = false;
   const seen = new Set(exclude);
   const langs = [...new Set(languages.map((l) => l.toLowerCase()))].filter(
     (l) => l && l !== "any",
@@ -662,7 +687,10 @@ export async function fetchActivitySeedRepos(
           tracker.recordCall();
         }
       } catch (error) {
-        if (stopsSeedWalk(error, `activity search for ${lang}`)) break;
+        if (stopsSeedWalk(error, `activity search for ${lang}`)) {
+          rateLimitHit = true;
+          break;
+        }
         continue;
       }
       cache.set(key, "", repos);
@@ -688,7 +716,7 @@ export async function fetchActivitySeedRepos(
         }
       } catch (error) {
         if (stopsSeedWalk(error, `activity seed ${r.full_name}`)) {
-          return seeds;
+          return { repos: seeds, rateLimitHit: true };
         }
         continue;
       }
@@ -696,5 +724,5 @@ export async function fetchActivitySeedRepos(
       kept++;
     }
   }
-  return seeds;
+  return { repos: seeds, rateLimitHit };
 }

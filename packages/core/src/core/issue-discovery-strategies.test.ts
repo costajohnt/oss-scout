@@ -52,6 +52,9 @@ vi.mock("./search-phases.js", () => ({
 // Phase 0 (merged) reads warm repos through this module; Phase 1 (starred)
 // still goes through fetchIssuesFromKnownRepos above.
 vi.mock("./warm-repos.js", () => ({
+  listMaintainedRepoIssues: vi
+    .fn()
+    .mockResolvedValue({ items: [], complete: true, rateLimitHit: false }),
   fetchWarmRepoCandidates: vi.fn().mockResolvedValue({
     candidates: [],
     allReposFailed: false,
@@ -60,9 +63,15 @@ vi.mock("./warm-repos.js", () => ({
 }));
 
 vi.mock("./maintained-seeds.js", () => ({
-  fetchOrgSeedRepos: vi.fn().mockResolvedValue([]),
-  fetchDependencySeedRepos: vi.fn().mockResolvedValue([]),
-  fetchActivitySeedRepos: vi.fn().mockResolvedValue([]),
+  fetchOrgSeedRepos: vi
+    .fn()
+    .mockResolvedValue({ repos: [], rateLimitHit: false }),
+  fetchDependencySeedRepos: vi
+    .fn()
+    .mockResolvedValue({ repos: [], rateLimitHit: false }),
+  fetchActivitySeedRepos: vi
+    .fn()
+    .mockResolvedValue({ repos: [], rateLimitHit: false }),
 }));
 
 vi.mock("./issue-vetting.js", () => {

@@ -53,14 +53,18 @@ import {
   interleaveArrays,
   KNOWN_REPO_PER_REPO_CAP,
   searchIssuesGraphQLFirst,
-  fetchIssuesFromMaintainedRepos,
   filterVetAndScore,
   fetchIssuesFromKnownRepos,
   searchAcrossLanguagesAndLabels,
   getGraphQLSearchQueryCount,
   resetGraphQLSearchQueryCount,
 } from "./search-phases.js";
-import { fetchWarmRepoCandidates } from "./warm-repos.js";
+import { rotatingWindow } from "./rotating-window.js";
+import {
+  fetchWarmRepoCandidates,
+  listMaintainedRepoIssues,
+  type RepoSource,
+} from "./warm-repos.js";
 import {
   holdCursors,
   interleaveByRepo,
@@ -119,24 +123,7 @@ const PHASE0_MAX_REPOS = 200;
 const STARRED_REPOS_PER_RUN = 10;
 const MAINTAINED_REPOS_PER_RUN = 15;
 
-/**
- * The `size`-long slice of `items` for rotation cursor `offset` (#324, #333):
- * run N starts at `N * size` and wraps, so consecutive runs walk the whole
- * list instead of re-reading the first `size` entries forever. Returns the
- * whole list when it already fits.
- */
-export function rotatingWindow<T>(
-  items: readonly T[],
-  size: number,
-  offset: number,
-): T[] {
-  if (items.length <= size) return [...items];
-  const start = (offset * size) % items.length;
-  return Array.from(
-    { length: size },
-    (_, i) => items[(start + i) % items.length] as T,
-  );
-}
+export { rotatingWindow };
 
 // ── Extracted types and standalone functions ──────────────────────────
 
@@ -192,8 +179,8 @@ function buildIssueFilter(
       const ageDays = daysBetween(updatedAt, config.now);
       if (ageDays > config.maxAgeDays) return false;
       if (!config.includeDocIssues && isDocOnlyIssue(item)) return false;
-      // Only the warm-repo watcher sets maintainerFiled, so other phases
-      // keep the title checks even in an unlocked repo.
+      // Only the warm-repo listing sets maintainerFiled, so phases that
+      // search instead keep the title checks even in an unlocked repo.
       const labelsOnly =
         item.maintainerFiled === true && config.complexRepos.has(repoLower);
       if (isNonActionableIssue(item, { labelsOnly })) return false;
@@ -473,7 +460,10 @@ async function runPhase2(
   };
 }
 
-/** Phase 3: Actively maintained repos (REST-first, Search API fallback). */
+/**
+ * Phase 3: Actively maintained repos (known repos first, Search API fallback).
+ * `listingComplete` is false when some of the known repos were not read.
+ */
 async function runPhase3(
   octokit: Octokit,
   vetter: IssueVetter,
@@ -488,41 +478,46 @@ async function runPhase3(
   existingCandidates: IssueCandidate[],
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
   tracker: SearchBudgetTracker,
-  rotationOffset = 0,
-  seedRepos: string[] = [],
-): Promise<PhaseResult> {
+  rotationOffset: number,
+  seedSources: RepoSource[],
+): Promise<PhaseResult & { listingComplete: boolean }> {
   info(MODULE, "Phase 3: Searching actively maintained repos...");
 
   const seenRepos = new Set(existingCandidates.map((c) => c.issue.repo));
 
-  // Step 1: Try REST API with health-gated seed repos (orgs the user has
-  // merged into, #379) ahead of the starred window (no Search API quota used).
-  // Window the stable starred list, then filter: windowing the filtered list
-  // (whose length shifts with the candidates each run has found so far) can
-  // skip a repo for many runs (#324).
-  const eligibleSeeds = seedRepos.filter(
-    (r) => !phase0RepoSet.has(r) && !starredRepoSet.has(r) && !seenRepos.has(r),
-  );
+  // Step 1: list the health-gated seed repos (#379) and the starred window (no
+  // Search API quota used). Window the stable starred list, then filter:
+  // windowing the filtered list (whose length shifts with the candidates each
+  // run has found so far) can skip a repo for many runs (#324).
   const eligibleStarred = rotatingWindow(
     starredRepos,
     MAINTAINED_REPOS_PER_RUN,
     rotationOffset,
   ).filter((r) => !phase0RepoSet.has(r) && !seenRepos.has(r));
-  const restRepos = [...eligibleSeeds, ...eligibleStarred];
+  const sources = [
+    ...seedSources.map(({ name, repos }) => ({
+      name,
+      repos: repos.filter(
+        (r) =>
+          !phase0RepoSet.has(r) && !starredRepoSet.has(r) && !seenRepos.has(r),
+      ),
+    })),
+    { name: "starred window", repos: eligibleStarred },
+  ];
+  let listingComplete = true;
+  // Skips found in step 1 are kept, but they don't stop the fallback (#437).
+  let skipped: IssueCandidate[] = [];
 
-  if (restRepos.length > 0) {
-    info(
-      MODULE,
-      `Phase 3: Checking ${eligibleSeeds.length} seed + ${eligibleStarred.length} starred repos via REST API...`,
-    );
-    const restItems = await fetchIssuesFromMaintainedRepos(
+  if (sources.some((s) => s.repos.length > 0)) {
+    const listed = await listMaintainedRepoIssues(
       octokit,
-      restRepos,
+      sources,
       minStars,
-      maxResults,
+      filterIssues,
     );
+    listingComplete = listed.complete;
 
-    if (restItems.length > 0) {
+    if (listed.items.length > 0) {
       try {
         const {
           candidates,
@@ -530,37 +525,39 @@ async function runPhase3(
           rateLimitHit: vetRateLimitHit,
         } = await filterVetAndScore(
           vetter,
-          restItems,
-          filterIssues,
+          listed.items,
+          (items) => items, // filtered by the listing
           [phase0RepoSet, seenRepos],
           maxResults,
           minStars,
-          "Phase 3 (REST)",
+          "Phase 3 (known repos)",
         );
 
-        if (candidates.length > 0) {
+        if (candidates.some(isViable)) {
           info(
             MODULE,
-            `Found ${candidates.length} candidates from maintained-repo REST search`,
+            `Found ${candidates.length} candidates from known maintained repos`,
           );
           return {
             candidates,
             error: allVetFailed ? "all vetting failed" : null,
             rateLimitHit: vetRateLimitHit,
+            listingComplete,
           };
         }
+        skipped = candidates;
       } catch (error) {
         if (getHttpStatusCode(error) === 401) throw error;
         warn(
           MODULE,
-          `Phase 3 REST vetting failed, falling back to Search API:`,
+          `Phase 3 vetting failed, falling back to Search API:`,
           errorMessage(error),
         );
       }
     }
   }
 
-  // Step 2: Fall back to Search API if REST didn't yield results
+  // Step 2: Fall back to Search API if the known repos didn't yield results
   info(MODULE, "Phase 3: Falling back to Search API...");
 
   const thirtyDaysAgo = new Date();
@@ -616,18 +613,20 @@ async function runPhase3(
     );
 
     return {
-      candidates,
+      candidates: [...candidates, ...skipped],
       error: allVetFailed ? "all vetting failed" : null,
       rateLimitHit: vetRateLimitHit,
+      listingComplete,
     };
   } catch (error) {
     if (getHttpStatusCode(error) === 401) throw error;
     const errMsg = errorMessage(error);
     warn(MODULE, `Error in maintained-repo search: ${errMsg}`);
     return {
-      candidates: [],
+      candidates: skipped,
       error: errMsg,
       rateLimitHit: isRateLimitError(error),
+      listingComplete,
     };
   }
 }
@@ -695,6 +694,13 @@ export class IssueDiscovery {
    * sweep (#378); null when it did not run. Set even when the search throws.
    */
   starredSweepCursors: Record<string, string> | null = null;
+
+  /**
+   * Which rotating windows the maintained phase of the last searchIssues()
+   * read to the end; null when that phase did not run. A window cut short by a
+   * rate limit must be offered again, not skipped until the next cycle (#414).
+   */
+  maintainedWindowsRead: { starred: boolean; seedOrgs: boolean } | null = null;
 
   /**
    * The unlabeled starred sweep (#378): list, prefilter, vet. `found` holds
@@ -836,6 +842,8 @@ export class IssueDiscovery {
         merged?: number;
         starred?: number;
         maintained?: number;
+        /** Orgs the maintained phase seeds from (#414). */
+        seedOrgs?: number;
       };
       /**
        * Round-robin cursor (#336). When set, the search runs one strategy per
@@ -937,6 +945,7 @@ export class IssueDiscovery {
     // Pre-flight rate limit check
     this.rateLimitWarning = null;
     this.starredSweepCursors = null;
+    this.maintainedWindowsRead = null;
     // Fresh GraphQL broad-search counter for this run so the summary reports
     // only this search's GraphQL query spend.
     resetGraphQLSearchQueryCount();
@@ -1203,14 +1212,15 @@ export class IssueDiscovery {
           mergedPRRepos,
           seedExclude,
           minStars,
+          repoRotation.seedOrgs,
         );
-        for (const r of orgSeeds) seedExclude.add(r.toLowerCase());
+        for (const r of orgSeeds.repos) seedExclude.add(r.toLowerCase());
         const depSeeds = await fetchDependencySeedRepos(
           this.octokit,
           seedExclude,
           minStars,
         );
-        for (const r of depSeeds) seedExclude.add(r.toLowerCase());
+        for (const r of depSeeds.repos) seedExclude.add(r.toLowerCase());
         const activitySeeds = await fetchActivitySeedRepos(
           this.octokit,
           languages,
@@ -1218,26 +1228,32 @@ export class IssueDiscovery {
           minStars,
           tracker,
         );
-        recordPhaseResult(
-          "3",
-          await runPhase3(
-            this.octokit,
-            this.vetter,
-            langQuery,
-            minStars,
-            config.projectCategories ?? [],
-            wanted,
-            phase0RepoSet,
-            starredRepoSet,
-            excludedStarredSet,
-            starredRepos,
-            allCandidates,
-            filterIssues,
-            tracker,
-            repoRotation.maintained ?? 0,
-            [...orgSeeds, ...depSeeds, ...activitySeeds],
-          ),
+        const result = await runPhase3(
+          this.octokit,
+          this.vetter,
+          langQuery,
+          minStars,
+          config.projectCategories ?? [],
+          wanted,
+          phase0RepoSet,
+          starredRepoSet,
+          excludedStarredSet,
+          starredRepos,
+          allCandidates,
+          filterIssues,
+          tracker,
+          repoRotation.maintained ?? 0,
+          [
+            { name: "org seeds", repos: orgSeeds.repos },
+            { name: "dependency seeds", repos: depSeeds.repos },
+            { name: "activity seeds", repos: activitySeeds.repos },
+          ],
         );
+        recordPhaseResult("3", result);
+        this.maintainedWindowsRead = {
+          starred: result.listingComplete,
+          seedOrgs: result.listingComplete && !orgSeeds.rateLimitHit,
+        };
         strategiesUsed.push("maintained");
       },
     };

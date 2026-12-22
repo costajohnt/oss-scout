@@ -266,16 +266,32 @@ describe("fetchOrgSeedRepos", () => {
       pulls: { list },
     } as unknown as Octokit;
 
-    const seeds = await fetchOrgSeedRepos(
+    const { repos: seeds } = await fetchOrgSeedRepos(
       octokit,
       ["acme/known", "acme/other", "someuser/thing"],
       new Set(["acme/known"]),
       50,
+      0,
       memoryCache(),
     );
 
     expect(seeds).toEqual(["acme/good"]);
     expect(listForOrg).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads the next window of orgs each run and reports a rate limit (#414)", async () => {
+    const listForOrg = vi.fn(async (_: { org: string }) => ({ data: [] }));
+    const octokit = { repos: { listForOrg } } as unknown as Octokit;
+    const merged = Array.from({ length: 7 }, (_, i) => `org${i}/repo`);
+    const run = (offset: number) =>
+      fetchOrgSeedRepos(octokit, merged, new Set(), 0, offset, memoryCache());
+
+    await run(0);
+    expect((await run(1)).rateLimitHit).toBe(false);
+    expect(new Set(listForOrg.mock.calls.map(([a]) => a.org)).size).toBe(7);
+
+    listForOrg.mockRejectedValue(httpError("API rate limit exceeded", 429));
+    expect(await run(0)).toEqual({ repos: [], rateLimitHit: true });
   });
 
   it("propagates auth errors", async () => {
@@ -284,7 +300,7 @@ describe("fetchOrgSeedRepos", () => {
     const octokit = { repos: { listForOrg } } as unknown as Octokit;
 
     await expect(
-      fetchOrgSeedRepos(octokit, ["acme/x"], new Set(), 0, memoryCache()),
+      fetchOrgSeedRepos(octokit, ["acme/x"], new Set(), 0, 0, memoryCache()),
     ).rejects.toThrow("Bad credentials");
   });
 });
@@ -415,7 +431,7 @@ describe("fetchDependencySeedRepos", () => {
       "me/gone": httpError("Not Found", 404),
     });
 
-    const seeds = await fetchDependencySeedRepos(
+    const { repos: seeds } = await fetchDependencySeedRepos(
       octokit,
       new Set(["dep/known"]),
       50,
@@ -453,7 +469,7 @@ describe("fetchDependencySeedRepos", () => {
 
     await expect(
       fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache(), noWait),
-    ).resolves.toEqual(["dep/good"]);
+    ).resolves.toMatchObject({ repos: ["dep/good"] });
     expect(request).toHaveBeenCalledWith(
       "GET https://api.github.com/repos/me/app/dependency-graph/sbom/fetch-report/abc",
     );
@@ -473,7 +489,7 @@ describe("fetchDependencySeedRepos", () => {
 
     await expect(
       fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache(), wait),
-    ).resolves.toEqual(["dep/good"]);
+    ).resolves.toMatchObject({ repos: ["dep/good"] });
     expect(wait).toHaveBeenCalledTimes(2);
   });
 
@@ -489,7 +505,7 @@ describe("fetchDependencySeedRepos", () => {
 
     await expect(
       fetchDependencySeedRepos(octokit, new Set(), 0, cache, wait),
-    ).resolves.toEqual([]);
+    ).resolves.toMatchObject({ repos: [] });
     expect(wait).toHaveBeenCalledTimes(SBOM_REPORT_ATTEMPTS - 1);
 
     // Nothing cached: the next run asks again and picks up the ready report.
@@ -497,7 +513,7 @@ describe("fetchDependencySeedRepos", () => {
     request.mockClear();
     await expect(
       fetchDependencySeedRepos(octokit, new Set(), 0, cache, wait),
-    ).resolves.toEqual(["dep/good"]);
+    ).resolves.toMatchObject({ repos: ["dep/good"] });
     expect(request.mock.calls.map(([route]) => route)).toContain(
       "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report",
     );
@@ -509,7 +525,7 @@ describe("fetchDependencySeedRepos", () => {
     });
     await expect(
       fetchDependencySeedRepos(limited.octokit, new Set(), 0, memoryCache()),
-    ).resolves.toEqual([]);
+    ).resolves.toMatchObject({ repos: [] });
 
     const authError = httpError("Bad credentials", 401);
     const octokit = {
@@ -575,7 +591,7 @@ describe("fetchDependencySeedRepos", () => {
       const fetchMock = stubRegistry();
       const { octokit, get } = mockOctokit(sboms);
 
-      const seeds = await fetchDependencySeedRepos(
+      const { repos: seeds } = await fetchDependencySeedRepos(
         octokit,
         new Set(),
         0,
@@ -613,7 +629,7 @@ describe("fetchDependencySeedRepos", () => {
 
       await expect(
         fetchDependencySeedRepos(octokit, new Set(), 0, memoryCache()),
-      ).resolves.toEqual([]);
+      ).resolves.toMatchObject({ repos: [] });
     });
   });
 });
@@ -667,7 +683,7 @@ describe("fetchActivitySeedRepos", () => {
     });
     const t = tracker();
 
-    const seeds = await fetchActivitySeedRepos(
+    const { repos: seeds } = await fetchActivitySeedRepos(
       octokit,
       ["TypeScript", "any", "Go"],
       new Set(["ts/known"]),
@@ -706,7 +722,7 @@ describe("fetchActivitySeedRepos", () => {
       cache,
     );
 
-    expect(again).toEqual(["rs/a"]);
+    expect(again.repos).toEqual(["rs/a"]);
     expect(search).toHaveBeenCalledTimes(1);
   });
 
@@ -721,7 +737,7 @@ describe("fetchActivitySeedRepos", () => {
         tracker(false),
         memoryCache(),
       ),
-    ).resolves.toEqual([]);
+    ).resolves.toMatchObject({ repos: [] });
     expect(search).not.toHaveBeenCalled();
 
     const limited = mockOctokit({
@@ -737,7 +753,7 @@ describe("fetchActivitySeedRepos", () => {
         tracker(),
         memoryCache(),
       ),
-    ).resolves.toEqual([]);
+    ).resolves.toMatchObject({ repos: [] });
     expect(limited.search).toHaveBeenCalledTimes(1);
 
     const auth = mockOctokit({ rust: httpError("Bad credentials", 401) });
