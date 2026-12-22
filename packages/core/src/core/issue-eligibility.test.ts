@@ -889,6 +889,7 @@ describe("commentClaimsIssue: negation, questions and bot commands", () => {
     "I'm not sure I can take this on",
     "I doubt I'll fix this soon",
     "I never said I'd like to work on this",
+    "I was working on this. Feel free to take it.",
     "I'll fix the title of this issue.",
     "I'll fix the issue template",
     "I can take the screenshots if you need them",
@@ -919,6 +920,12 @@ describe("commentClaimsIssue: negation, questions and bot commands", () => {
     "I'd like to work on this. Is that ok??",
     "If you're not on it, I'll take this",
     "If not I'll take this",
+    "If it's not already assigned I'd like to work on this",
+    "Since this isn't assigned I'd like to work on this",
+    "Hi, if this issue is not being worked on I would like to work on this",
+    "I don't see anyone working on this and I'd like to take it",
+    "I'm not a maintainer and I'd like to work on this",
+    "I'll take this. If I go quiet, feel free to take it over.",
     "I'm not a maintainer but I can take this",
     "Please assign me to this issue",
     "/take",
@@ -986,22 +993,28 @@ describe("text matchers stay fast on hostile input (#444)", () => {
     }
   });
 
-  it.each(["@a ", "@a\n", "@a,", "@", "@a \t", "/unassign @a\n"])(
-    "checkNotClaimed on a run of %j",
-    async (unit) => {
-      const body = unit.repeat(65_536).slice(0, 65_536);
-      const octokit = makeMockOctokit({
-        issues: {
-          listComments: vi
-            .fn()
-            .mockResolvedValue({ data: [{ body, user: { login: "x" } }] }),
-        },
-      });
-      const start = performance.now();
-      await checkNotClaimed(octokit, "owner", "repo", 1, 1);
-      expect(performance.now() - start).toBeLessThan(500);
-    },
-  );
+  it.each([
+    "@a ",
+    "@a\n",
+    "@a,",
+    "@",
+    "@a \t",
+    "/unassign @a\n",
+    "gave up",
+    "don't have time to ",
+  ])("checkNotClaimed on a run of %j", async (unit) => {
+    const body = unit.repeat(65_536).slice(0, 65_536);
+    const octokit = makeMockOctokit({
+      issues: {
+        listComments: vi
+          .fn()
+          .mockResolvedValue({ data: [{ body, user: { login: "x" } }] }),
+      },
+    });
+    const start = performance.now();
+    await checkNotClaimed(octokit, "owner", "repo", 1, 1);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
 });
 
 describe("bodyClaimsIssue", () => {
@@ -1046,6 +1059,7 @@ describe("bodyClaimsIssue", () => {
     "As a user, I'd like to pick it up from the queue.",
     "I am willing to submit a PR: No",
     "I can open a PR in the UI and the page 404s",
+    "Could you assign it to me automatically when I create a ticket?",
     "The editor freezes when I'm working on this.",
   ])("does not claim: %s", (body) => {
     expect(bodyClaimsIssue(body)).toBe(false);
@@ -1062,7 +1076,9 @@ describe("bodyClaimsIssue", () => {
     "Can I work on this?",
     "Please assign this to me.",
     "Please assign me this issue.",
+    "Could you please assign this issue to me so I can open the PR?",
     "I'm working on this.",
+    "I'll be working on this.",
     "I am currently working on a PR for this.",
     "I'd like to work on this, is that ok?",
   ])("claims: %s", (body) => {
@@ -1167,6 +1183,10 @@ describe("checkNotClaimed", () => {
   });
 
   describe("dates a claim by later activity", () => {
+    let username = "";
+    beforeEach(() => {
+      username = "";
+    });
     const check = (
       ...comments: [login: string, days: number, body: string][]
     ) =>
@@ -1186,52 +1206,115 @@ describe("checkNotClaimed", () => {
         "repo",
         1,
         comments.length,
+        username,
       );
-    const claim: [string, number, string] = ["Alice", 200, "I'll take this"];
+    type Row = [login: string, days: number, body: string];
+    const old: Row = ["Alice", 150, "I'll take this"];
+    const fresh: Row = ["Alice", 20, "I'll take this"];
+    const lapsed = { passed: true, staleClaimDays: 150 };
 
-    it.each([
-      ["the claimant's own", ["Alice", 20, "Tests pass locally now."]],
-      ["a reply to them", ["bob", 20, "@alice that approach looks right."]],
-    ] as [string, [string, number, string]][])(
-      "keeps it alive after %s comment",
-      async (_name, later) => {
-        expect(await check(claim, later)).toEqual({ passed: false });
-      },
-    );
+    it.each<Row>([
+      ["Alice", 20, "Tests pass locally now."],
+      ["bob", 20, "This is reserved for @alice."],
+      ["bob", 20, "Hi @alice!\nThis stays assigned to you."],
+      ["bob", 20, "As you can see it is assigned to @alice."],
+      ["bob", 20, "@alice is working on this."],
+    ])("%s, %i days ago, keeps it alive: %s", async (...later) => {
+      expect(await check(old, later)).toEqual({ passed: false });
+    });
 
-    it.each([
+    it.each<Row>([
+      ["bob", 20, "@alice that approach looks right."],
       ["bob", 20, "@alice are you still working on this?"],
       ["bob", 20, "Hi @alice,\n\nare you still working on this?"],
       ["bob", 20, "@carol this also breaks on Windows."],
       ["stale[bot]", 20, "@alice this issue is stale."],
-    ] as [string, number, string][])(
-      "lets it lapse despite %s, %i days ago: %s",
-      async (...later) => {
-        expect(await check(claim, later)).toEqual({
-          passed: true,
-          staleClaimDays: 200,
-        });
-      },
-    );
-
-    it("ends it when a maintainer unassigns the claimant", async () => {
-      expect(
-        await check(
-          ["Alice", 20, "I'll take this"],
-          ["bob", 10, "/unassign @alice"],
-        ),
-      ).toEqual({ passed: true });
+    ])("%s, %i days ago, does not renew it: %s", async (...later) => {
+      expect(await check(old, later)).toEqual(lapsed);
     });
 
-    it.each(["/unassign", "@zulipbot abandon", "I gave up on this, sorry."])(
-      "ends it when the claimant writes %s",
+    it("never outlives 180 days from the last claim", async () => {
+      const news: Row = ["Alice", 1, "Still polishing the tests."];
+      const madeAt = (days: number): Row => ["Alice", days, "I'll take this"];
+      expect(await check(madeAt(180), news)).toEqual({ passed: false });
+      expect(await check(madeAt(181), news)).toEqual({
+        passed: true,
+        staleClaimDays: 181,
+      });
+      expect(await check(madeAt(400), madeAt(100), news)).toEqual({
+        passed: false,
+      });
+    });
+
+    it.each<Row>([
+      ["Alice", 10, "/unassign"],
+      ["Alice", 10, "@zulipbot abandon"],
+      ["Alice", 10, "I gave up on this, sorry."],
+      ["Alice", 10, "I'm no longer working on this"],
+      ["Alice", 10, "I don't have time for this anymore"],
+      ["Alice", 10, "Busy month, someone else can take this"],
+      ["Alice", 10, "Feel free to take over."],
+      ["bob", 10, "/unassign @alice"],
+      ["bob", 10, "@alice unassigning you, no update in a month."],
+      ["bob", 10, "Hi @alice!\nThis is up for grabs again."],
+      ["bob", 10, "@alice anyone can take this now."],
+      ["bob", 10, "@alice I freed this due to inactivity."],
+      [
+        "zulipbot",
+        10,
+        "@alice You have been unassigned from this issue because you have not made any updates for over 14 days. To pick it up again, comment on this issue with the command `@zulipbot claim`. Thanks!",
+      ],
+    ])("%s, %i days ago, ends it: %s", async (...later) => {
+      expect(await check(fresh, later)).toEqual({ passed: true });
+    });
+
+    it.each<Row>([
+      ["Alice", 10, "Draft is up on my branch, feel free to take a look."],
+      [
+        "Alice",
+        10,
+        "I can't work on this until Monday, but it is almost done.",
+      ],
+      ["Alice", 10, "I can't continue until the parser change lands."],
+      ["Alice", 10, "I won't have time this week, will push on the weekend."],
+      [
+        "Alice",
+        10,
+        "@al feel free to work on the docs in parallel, the code is mine.",
+      ],
+      ["Alice", 10, "I gave up on the first approach, the second one works."],
+      ["bob", 10, "/unassign @carol"],
+      ["bob", 10, "@alice no update yet?"],
+      [
+        "zulipbot",
+        10,
+        "@alice If we don't hear back, you will be automatically unassigned in 4 days.",
+      ],
+    ])("%s, %i days ago, does not end it: %s", async (...later) => {
+      expect(await check(fresh, later)).toEqual({ passed: false });
+    });
+
+    it.each(["/assign @alice", "@alice is working on this"])(
+      "counts %j as alice's claim, whoever wrote it",
       async (body) => {
-        const fresh: [string, number, string] = ["Alice", 20, "I'll take this"];
-        expect(await check(fresh, ["Alice", 10, body])).toEqual({
+        const claim: Row = ["bob", 20, body];
+        expect(await check(claim)).toEqual({ passed: false });
+        expect(await check(claim, ["Alice", 10, "/unassign"])).toEqual({
           passed: true,
         });
+        expect(await check(claim, ["bob", 10, "/unassign"])).toEqual({
+          passed: false,
+        });
+        username = "Alice";
+        expect(await check(claim)).toEqual({ passed: true });
       },
     );
+
+    it("keeps `/assign @me` the commenter's own claim", async () => {
+      expect(
+        await check(["bob", 20, "/assign @me"], ["bob", 10, "/unassign"]),
+      ).toEqual({ passed: true });
+    });
   });
 
   it("returns passed:true when comments are normal discussion", async () => {

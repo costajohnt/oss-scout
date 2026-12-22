@@ -121,11 +121,12 @@ const FIRST_PERSON_CLAIM_PATTERNS: readonly RegExp[] = [
 
 /**
  * Asking to take the issue counts as a claim even phrased as a question.
- * `end` is what may follow "assign me": not "assign me the correct role".
+ * `end` is what may follow "assign me": not "assign me the correct role";
+ * `endToMe` the same for "assign this to me".
  */
-function requestPatterns(object: string, end: string): RegExp[] {
+function requestPatterns(object: string, end: string, endToMe = ""): RegExp[] {
   const assigned = `(?:${end}| (?:(?:to|for|on) )?${object})`;
-  const assignMe = String.raw`assign (?:(?:(?:this|it|that|the|#\d+)(?: ${THING})?|issue #?\d+) to me\b|me\b${assigned})`;
+  const assignMe = String.raw`assign (?:(?:(?:this|it|that|the|#\d+)(?: ${THING})?|issue #?\d+) to me\b${endToMe}|me\b${assigned})`;
   return [
     new RegExp(
       String.raw`\b(?:can|may|could) i (?:please )?${TAKE_ON} ${object}`,
@@ -140,7 +141,9 @@ function requestPatterns(object: string, end: string): RegExp[] {
     new RegExp(
       String.raw`\bi ?(?:'d|would) (?:like|love) to be assigned\b${assigned}`,
     ),
-    /\b(?:can|could|may) (?:this|it)(?: issue)? (?:please )?be assigned to me\b/,
+    new RegExp(
+      String.raw`\b(?:can|could|may) (?:this|it)(?: issue)? (?:please )?be assigned to me\b${endToMe}`,
+    ),
     new RegExp(String.raw`^\W*${assignMe}`),
   ];
 }
@@ -148,8 +151,8 @@ function requestPatterns(object: string, end: string): RegExp[] {
 const COMMENT_REQUEST_PATTERNS: readonly RegExp[] = [
   ...requestPatterns(ISSUE_OBJECT, AFTER_THIS),
   new RegExp(String.raw`\b(?:can|may|could) i (?:please )?${PICK_THIS_UP}`),
-  // Bot commands: Prow and the "take" action, zulipbot.
-  /^\/(?:assign|take)\b/,
+  // Bot commands: the "take" action and zulipbot. For Prow see claimantsIn.
+  /^\/take\b/,
   /^@zulipbot claim\b/,
 ];
 
@@ -179,6 +182,7 @@ const COMMENT_CLAIM_PATTERNS: readonly RegExp[] = [
 const BODY_REQUEST_PATTERNS: readonly RegExp[] = requestPatterns(
   BODY_OBJECT,
   BODY_END,
+  `(?:${BODY_END}|(?= so\\b))`,
 );
 
 const BODY_INTENT_PATTERNS: readonly RegExp[] = [
@@ -188,7 +192,7 @@ const BODY_INTENT_PATTERNS: readonly RegExp[] = [
 const BODY_CLAIM_PATTERNS: readonly RegExp[] = [
   ...FIRST_PERSON_CLAIM_PATTERNS,
   new RegExp(
-    String.raw`(?:^|[^\w ] ?|\b(?:and|so|hi) )i ?(?:'m|am) (?:(?:currently|already|actively|now) ){0,2}working on (?:${BODY_THIS}|(?:a|the) (?:pr|fix|patch|pull request) for (?:it\b${BODY_END}|${BODY_THIS}))`,
+    String.raw`(?:^|[^\w ] ?|\b(?:and|so|hi) )i ?(?:'m|am|'ll be|will be) (?:(?:currently|already|actively|now) ){0,2}working on (?:${BODY_THIS}|(?:a|the) (?:pr|fix|patch|pull request) for (?:it\b${BODY_END}|${BODY_THIS}))`,
   ),
 ];
 
@@ -244,18 +248,34 @@ const THIRD_PERSON_VETO =
   /\b(?:anyone|anybody|someone|somebody|who|whoever|nobody|no[- ]?one|no other|not|if|whether|before|stopped|no longer)\b|n't\b|\b(?:it|this|that|which|what|everything|nothing)$/;
 
 /**
- * "I don't think I will work on this": a negation ahead of the claim in the
- * same phrase. One behind a comma or "but" is about something else ("you
- * don't assign issues, but I'll take this"), as is "if not I'll take this".
+ * "I don't think I will work on this": the negation has to stand right before
+ * the claim. One further off is about something else ("since this isn't
+ * assigned I'd like to work on this").
  */
-function isNegated(lead: string): boolean {
-  const phrase = lead.split(/[,;]|\bbut\b|\bso\b/).at(-1) ?? "";
-  return /(?:(?<!\bif )\bnot|n't|\bcannot|\bnever|\bdoubt)\b/.test(phrase);
-}
+const NEGATED_LEAD_IN =
+  /(?:\b(?:do not|don't|doesn't) (?:think|believe|want|plan)|\bnot sure|\bnot going to|\bnever said|\bdoubt|\bcannot|\bcan't)(?: (?:that|if|whether))? ?\S?$/;
 
-/** Handing the issue back, whatever else the sentence says. */
-const GIVES_UP =
-  /\b(?:g[ai]ve up|giving up|up for grabs|feel free to (?:take|pick|grab|work)|(?:i|we) (?:won't|can't|cannot|couldn't) (?:get to|finish|continue|complete|be able|have time|work on))\b/;
+/** The writer hands the issue itself back, not "feel free to take a look". */
+const GIVES_UP = new RegExp(
+  [
+    String.raw`(?<!\bnot )\b(?:gave|giving) up(?= on ${THIS_ISSUE}|[^\w ]|$)`,
+    String.raw`\bfeel free to (?:take|grab|pick(?: up)?|work on) (?:${THIS_ISSUE}|over\b)`,
+    String.raw`\b(?:this|it)(?: ${THING})?(?: is|'s) (?:\w+ )?up for grabs\b`,
+    String.raw`(?:^\W*|\b(?:i|we) ?(?:'m|am|'re|are) )(?:no longer working on ${THIS_ISSUE}|not working on (?:this|it) any ?more\b)`,
+    String.raw`\bdon't have (?:the )?time (?:for|to) .{0,40}\bany ?more\b`,
+    String.raw`\b(?:someone|somebody|anyone)(?: else)? can take (?:${THIS_ISSUE}|over\b)`,
+    String.raw`\bwon't get to (?:it|this)\W*$`,
+  ].join("|"),
+);
+/** The same as a bot command. With a name, it is about that person. */
+const UNASSIGN_ME = /^(?:\/unassign\b(?!.*@)|@zulipbot (?:abandon|unclaim)\b)/;
+
+/** Said to a claimant by someone else: the issue is theirs, or no longer. */
+const RESERVES = /\b(?:reserved for|assigned to|is working on)\b/;
+const RELEASES =
+  /(?<!not |n't )\bunassign|\bup for grabs\b|\b(?:anyone|someone else) can take\b|\binactivity\b|\bno updates?\b/;
+/** "If I go quiet, feel free to take it", "you will be unassigned in 4 days". */
+const CONDITIONAL = /\b(?:if|unless|before|will|would|may|might)\b|'ll\b/;
 
 /** Text up to and including the first character of the match. */
 function leadIn(clause: string, match: RegExpExecArray): string {
@@ -266,18 +286,27 @@ function leadIn(clause: string, match: RegExpExecArray): string {
 function asserts(clause: string, patterns: readonly RegExp[]): boolean {
   return patterns.some((p) => {
     const match = p.exec(clause);
-    return !!match && !isNegated(leadIn(clause, match));
+    return !!match && !NEGATED_LEAD_IN.test(leadIn(clause, match));
   });
 }
 
-function saysWorkingOnIssue(clause: string): boolean {
+function saysTheyWorkOnIssue(clause: string): boolean {
   const first = FIRST_PERSON_WORKING.exec(clause);
   if (first) {
     const lead = leadIn(clause, first);
-    if (!FIRST_PERSON_VETO.test(lead) && !isNegated(lead)) return true;
+    if (!FIRST_PERSON_VETO.test(lead) && !NEGATED_LEAD_IN.test(lead))
+      return true;
   }
-  const third = THIRD_PERSON_WORKING.exec(clause);
-  return !!third && !THIRD_PERSON_VETO.test(leadIn(clause, third));
+  return false;
+}
+
+/** "@bob is working on it": bob. Without a handle, whoever wrote it. */
+function someoneElseWorking(clause: string): string | undefined {
+  const match = THIRD_PERSON_WORKING.exec(clause);
+  if (!match) return undefined;
+  const lead = leadIn(clause, match);
+  if (THIRD_PERSON_VETO.test(lead)) return undefined;
+  return /@([\w-]+)$/.exec(lead)?.[1] ?? AUTHOR;
 }
 
 function offersFix(clause: string): boolean {
@@ -310,19 +339,69 @@ function isQuestion(clause: string): boolean {
   return /\?[.!?]*$/.test(clause);
 }
 
+/** Stands for the comment's writer among the claimants it names. */
+const AUTHOR = "";
+
+function mentionsIn(clause: string): string[] {
+  return (clause.match(/@[\w-]+/g) ?? []).map((name) => name.slice(1));
+}
+
+/** Who a clause says has, or asks to have, the issue. */
+function claimantsIn(clause: string): string[] {
+  if (/^\/assign\b/.test(clause)) {
+    const names = mentionsIn(clause).filter((name) => name !== "me");
+    return names.length > 0 ? names : [AUTHOR];
+  }
+  if (COMMENT_REQUEST_PATTERNS.some((p) => p.test(clause))) return [AUTHOR];
+  if (GIVES_UP.test(clause)) return [];
+  if (asserts(clause, COMMENT_INTENT_PATTERNS)) return [AUTHOR];
+  if (isQuestion(clause)) return [];
+  if (
+    asserts(clause, COMMENT_CLAIM_PATTERNS) ||
+    offersFix(clause) ||
+    saysTheyWorkOnIssue(clause)
+  )
+    return [AUTHOR];
+  const other = someoneElseWorking(clause);
+  return other === undefined ? [] : [other];
+}
+
+/** Lowercase logins, or AUTHOR, by what a comment does to their claim. */
+interface ClaimChanges {
+  claimed: Set<string>;
+  renewed: Set<string>;
+  released: Set<string>;
+}
+
+function readClaimChanges(comment: string): ClaimChanges {
+  const claimed = new Set<string>();
+  const renewed = new Set<string>();
+  const released = new Set<string>();
+  // Whom the text speaks to: "Hi @bob!" covers the sentences below it.
+  let addressed: string[] = [];
+  for (const clause of statementClauses(comment)) {
+    const mentions = mentionsIn(clause);
+    if (mentions.length > 0) addressed = mentions;
+    // The last word counts: "I was on this. Feel free to take it."
+    for (const name of claimantsIn(clause)) {
+      claimed.add(name);
+      released.delete(name);
+    }
+    if (isQuestion(clause) || CONDITIONAL.test(clause)) continue;
+    const ended = RELEASES.test(clause) ? [...addressed] : [];
+    if (UNASSIGN_ME.test(clause) || GIVES_UP.test(clause)) ended.push(AUTHOR);
+    for (const name of ended) {
+      claimed.delete(name);
+      released.add(name);
+    }
+    if (RESERVES.test(clause)) addressed.forEach((name) => renewed.add(name));
+  }
+  return { claimed, renewed, released };
+}
+
 /** True when a single comment claims the issue. */
 export function commentClaimsIssue(comment: string): boolean {
-  return statementClauses(comment).some((clause) => {
-    if (COMMENT_REQUEST_PATTERNS.some((p) => p.test(clause))) return true;
-    if (GIVES_UP.test(clause)) return false;
-    if (asserts(clause, COMMENT_INTENT_PATTERNS)) return true;
-    if (isQuestion(clause)) return false;
-    return (
-      asserts(clause, COMMENT_CLAIM_PATTERNS) ||
-      offersFix(clause) ||
-      saysWorkingOnIssue(clause)
-    );
-  });
+  return readClaimChanges(comment).claimed.size > 0;
 }
 
 /**
@@ -339,30 +418,6 @@ export function bodyClaimsIssue(body: string): boolean {
     if (isQuestion(clause)) return false;
     return offersFix(clause) || BODY_CLAIM_PATTERNS.some((p) => p.test(clause));
   });
-}
-
-/** "/unassign", "@zulipbot abandon", "I gave up on this". */
-function handsIssueBack(comment: string): boolean {
-  return statementClauses(comment).some(
-    (clause) =>
-      /^(?:\/unassign|@zulipbot (?:abandon|unclaim))\b/.test(clause) ||
-      GIVES_UP.test(clause),
-  );
-}
-
-/** The people addressed in a statement, not asked "are you still on this?". */
-function mentionedInStatement(comment: string): string[] {
-  return (
-    statementClauses(
-      // A greeting on its own line belongs to the sentence below it.
-      comment
-        .slice(0, MAX_MATCH_CHARS)
-        .replace(/(@[\w-]+)[,:!]?[ \t]*\r?\n\s*/g, "$1 "),
-    )
-      .filter((clause) => !isQuestion(clause))
-      .join(" ")
-      .match(/@[\w-]+/g) ?? []
-  ).map((mention) => mention.slice(1));
 }
 
 /** A PR that will close the issue on merge, from GraphQL. */
@@ -660,26 +715,28 @@ export async function checkUserMergedPRsInRepo(
   });
 }
 
-/** A claim older than this, with no assignee and no open PR, has lapsed. */
+/** A claim without news for this long, no assignee and no open PR has lapsed. */
 const STALE_CLAIM_DAYS = 90;
+/** And so has any claim made this long ago, whatever was said since. */
+const MAX_CLAIM_DAYS = 180;
 
 export type ClaimCheckResult = CheckResult & {
   /**
-   * Days since the last sign of life from any claimant, when that is over
-   * STALE_CLAIM_DAYS. The check passes: the caller decides, since it knows about assignees and PRs.
+   * Days since the newest claim was made, when every claim has lapsed. The
+   * check passes: the caller decides, since it knows about assignees and PRs.
    */
   staleClaimDays?: number;
 };
 
 /**
  * Check whether an issue has been claimed by another contributor
- * by scanning recent comments for claim phrases. Comments by `username` are
- * skipped (the user's own claim is not competition), and so are bots, whose
- * boilerplate talks about claiming.
+ * by scanning recent comments for claim phrases. Claims by `username` are
+ * skipped (the user's own claim is not competition), and so are comments by
+ * bots, whose boilerplate talks about claiming.
  *
- * A claim is as old as the claimant's latest comment of any kind, or as the
- * latest statement someone else addressed to them. It ends when they hand the
- * issue back.
+ * The claimant's later comments keep a claim alive, as does someone saying the
+ * issue is reserved for them, up to MAX_CLAIM_DAYS. It ends when they hand the
+ * issue back or are told they lost it.
  */
 export async function checkNotClaimed(
   octokit: Octokit,
@@ -734,33 +791,46 @@ export async function checkNotClaimed(
     }
 
     const me = username.toLowerCase();
-    // Claimant to last sign of life, in ms. Comments come oldest first.
-    const claims = new Map<string, number>();
+    // By claimant, in ms. Comments come oldest first.
+    const claims = new Map<string, { madeAt: number; seenAt: number }>();
     for (const comment of recentComments) {
       const login = comment.user?.login?.toLowerCase() ?? "";
-      if (login !== "" && login === me) continue;
       if (comment.user?.type === "Bot" || login.endsWith("[bot]")) continue;
-      const body = comment.body || "";
       // An undated comment counts as fresh.
       const at = comment.created_at
         ? Date.parse(comment.created_at)
         : Date.now();
-      const unassigns = /^\/unassign\b/im.test(body);
-      for (const name of mentionedInStatement(body)) {
-        if (unassigns) claims.delete(name);
-        else if (claims.has(name)) claims.set(name, at);
-      }
-      if (commentClaimsIssue(body)) claims.set(login, at);
-      else if (handsIssueBack(body)) claims.delete(login);
+      const changes = readClaimChanges(comment.body || "");
+      const loginOf = (name: string) => (name === AUTHOR ? login : name);
+
       // Without a login there is no telling whose comment it is.
-      else if (login !== "" && claims.has(login)) claims.set(login, at);
+      if (login !== "") changes.renewed.add(AUTHOR);
+      for (const name of changes.renewed) {
+        const claim = claims.get(loginOf(name));
+        if (claim) claim.seenAt = at;
+      }
+      for (const name of changes.released) claims.delete(loginOf(name));
+      for (const name of changes.claimed) {
+        const claimant = loginOf(name);
+        if (claimant === "" || claimant !== me)
+          claims.set(claimant, { madeAt: at, seenAt: at });
+      }
     }
     if (claims.size === 0) return { passed: true };
 
-    const age = daysBetween(new Date(Math.max(...claims.values())));
-    return age <= STALE_CLAIM_DAYS
+    const daysSince = (at: number) => daysBetween(new Date(at));
+    const all = [...claims.values()];
+    const stands = all.some(
+      (claim) =>
+        daysSince(claim.seenAt) <= STALE_CLAIM_DAYS &&
+        daysSince(claim.madeAt) <= MAX_CLAIM_DAYS,
+    );
+    return stands
       ? { passed: false }
-      : { passed: true, staleClaimDays: age };
+      : {
+          passed: true,
+          staleClaimDays: Math.min(...all.map((c) => daysSince(c.madeAt))),
+        };
   } catch (error) {
     rethrowIfFatal(error);
     const errMsg = errorMessage(error);
