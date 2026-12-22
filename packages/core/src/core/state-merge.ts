@@ -16,46 +16,56 @@ import type {
 /** Retain tombstones this long so a slow-to-sync machine still honors them. */
 const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
-type Tombstone = { url: string; removedAt: string };
+type Tombstone = ScoutState["tombstones"][number];
+
+/** The lists a deletion can be for. See `tombstones` in ScoutStateSchema. */
+export type TombstoneList = "saved" | "skipped" | "expired-skips";
+
+/** One deletion is kept per list and URL. */
+export function tombstoneKey(list: string | undefined, url: string): string {
+  return `${list ?? "saved"} ${url}`;
+}
 
 /**
- * Merge tombstones from both sides (newest removedAt per URL wins) and drop
- * any older than the TTL so the list cannot grow without bound (#117).
+ * Merge tombstones from both sides (newest removedAt per list and URL wins)
+ * and drop any older than the TTL so the list cannot grow without bound
+ * (#117).
  */
 function mergeTombstones(local: ScoutState, remote: ScoutState): Tombstone[] {
   const cutoff = Date.now() - TOMBSTONE_TTL_MS;
-  const byUrl = new Map<string, Tombstone>();
+  const byKey = new Map<string, Tombstone>();
   for (const t of [...(local.tombstones ?? []), ...(remote.tombstones ?? [])]) {
-    const existing = byUrl.get(t.url);
-    if (!existing || t.removedAt > existing.removedAt) byUrl.set(t.url, t);
+    const key = tombstoneKey(t.list, t.url);
+    const existing = byKey.get(key);
+    if (!existing || t.removedAt > existing.removedAt) byKey.set(key, t);
   }
-  return [...byUrl.values()].filter((t) => {
+  return [...byKey.values()].filter((t) => {
     // An unparseable removedAt is dropped: keeping it (the old behavior)
     // made it immortal — it never aged past the TTL and, compared lexically
-    // in applyTombstones, suppressed its URL on every merge forever (#292).
+    // in deletionCheck, suppressed its URL on every merge forever (#292).
     const ts = new Date(t.removedAt).getTime();
     return Number.isFinite(ts) && ts >= cutoff;
   });
 }
 
 /**
- * Drop merged items that a tombstone deleted, unless the item was re-added
- * after the deletion (item timestamp newer than the tombstone) (#117).
+ * Whether either side deleted an item from `list`, unless the item was
+ * re-added after the deletion (touched later than the tombstone) (#117).
  */
-function applyTombstones<T>(
-  items: T[],
-  tombstones: Tombstone[],
-  urlOf: (item: T) => string,
-  touchedAtOf: (item: T) => string,
-): T[] {
-  if (tombstones.length === 0) return items;
-  const byUrl = new Map(tombstones.map((t) => [t.url, t.removedAt]));
-  return items.filter((item) => {
-    const removedAt = byUrl.get(urlOf(item));
-    if (removedAt === undefined) return true;
-    // Keep only if re-added strictly after the deletion
-    return touchedAtOf(item) > removedAt;
-  });
+function deletionCheck(
+  local: ScoutState,
+  remote: ScoutState,
+): (list: TombstoneList, url: string, touchedAt: string) => boolean {
+  const removedAt = new Map(
+    mergeTombstones(local, remote).map((t) => [
+      tombstoneKey(t.list, t.url),
+      t.removedAt,
+    ]),
+  );
+  return (list, url, touchedAt) => {
+    const at = removedAt.get(tombstoneKey(list, url));
+    return at !== undefined && touchedAt <= at;
+  };
 }
 
 // ── Preferences ──────────────────────────────────────────────────────
@@ -213,12 +223,15 @@ const MERGE_RULES: {
     const skippedUrls = new Set(
       mergeSkippedIssues(local, remote).map((s) => s.url),
     );
-    return applyTombstones(
-      mergeSavedResults(local.savedResults ?? [], remote.savedResults ?? []),
-      mergeTombstones(local, remote),
-      (r) => r.issueUrl,
-      (r) => r.lastSeenAt,
-    ).filter((r) => !skippedUrls.has(r.issueUrl));
+    const isDeleted = deletionCheck(local, remote);
+    return mergeSavedResults(
+      local.savedResults ?? [],
+      remote.savedResults ?? [],
+    ).filter(
+      (r) =>
+        !skippedUrls.has(r.issueUrl) &&
+        !isDeleted("saved", r.issueUrl, r.lastSeenAt),
+    );
   },
   skippedIssues: mergeSkippedIssues,
   tombstones: mergeTombstones,
@@ -367,24 +380,43 @@ function mergeSavedResults(
   return [...merged.values()];
 }
 
+function isTemporarySkip(skip: SkippedIssue): boolean {
+  // Absent means permanent: entries from before the field existed (#348).
+  return skip.permanent === false;
+}
+
+/**
+ * Union by URL. A permanent skip is never replaced by a temporary one, however
+ * recent (#445); otherwise the newer entry wins. Deletions are applied to each
+ * copy first, so removing a permanent skip still removes it, and a newer
+ * temporary copy is judged on its own.
+ */
 function mergeSkippedIssues(
   local: ScoutState,
   remote: ScoutState,
 ): SkippedIssue[] {
+  const isDeleted = deletionCheck(local, remote);
   const merged = new Map<string, SkippedIssue>();
-  for (const item of local.skippedIssues ?? []) merged.set(item.url, item);
-  for (const item of remote.skippedIssues ?? []) {
-    const existing = merged.get(item.url);
-    if (!existing || item.skippedAt > existing.skippedAt) {
-      merged.set(item.url, item);
+  for (const item of [
+    ...(local.skippedIssues ?? []),
+    ...(remote.skippedIssues ?? []),
+  ]) {
+    if (isDeleted("skipped", item.url, item.skippedAt)) continue;
+    if (
+      isTemporarySkip(item) &&
+      isDeleted("expired-skips", item.url, item.skippedAt)
+    ) {
+      continue;
     }
+    const existing = merged.get(item.url);
+    const wins =
+      !existing ||
+      (isTemporarySkip(item) === isTemporarySkip(existing)
+        ? item.skippedAt > existing.skippedAt
+        : isTemporarySkip(existing));
+    if (wins) merged.set(item.url, item);
   }
-  return applyTombstones(
-    [...merged.values()],
-    mergeTombstones(local, remote),
-    (s) => s.url,
-    (s) => s.skippedAt,
-  );
+  return [...merged.values()];
 }
 
 function pickFresherTimestamp(a?: string, b?: string): string | undefined {

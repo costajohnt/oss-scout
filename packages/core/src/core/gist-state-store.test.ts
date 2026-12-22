@@ -779,7 +779,7 @@ describe("mergeStates", () => {
     // Local removed the skip (tombstone); remote still has it
     const local = makeState({
       skippedIssues: [],
-      tombstones: [{ url, removedAt: "2026-06-02T00:00:00Z" }],
+      tombstones: [{ url, removedAt: "2026-06-02T00:00:00Z", list: "skipped" }],
     });
     const remote = makeState({
       skippedIssues: [
@@ -841,7 +841,7 @@ describe("mergeStates", () => {
           skippedAt: "2026-06-03T00:00:00Z",
         },
       ],
-      tombstones: [{ url, removedAt: "2026-06-02T00:00:00Z" }],
+      tombstones: [{ url, removedAt: "2026-06-02T00:00:00Z", list: "skipped" }],
     });
     const remote = makeState({ skippedIssues: [] });
 

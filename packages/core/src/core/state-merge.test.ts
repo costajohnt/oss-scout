@@ -264,3 +264,126 @@ describe("per-key preference merge (#405)", () => {
     );
   });
 });
+
+describe("deletions and permanence in the skip list (#445)", () => {
+  const url = "https://github.com/o/r/issues/1";
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-10T00:00:00.000Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const at = (day: number) => `2026-06-0${day}T00:00:00.000Z`;
+
+  function skip(day: number, overrides: Record<string, unknown> = {}) {
+    return {
+      url,
+      repo: "o/r",
+      number: 1,
+      title: "t",
+      skippedAt: at(day),
+      permanent: true,
+      ...overrides,
+    };
+  }
+
+  function saved(day: number) {
+    return {
+      issueUrl: url,
+      repo: "o/r",
+      number: 1,
+      title: "t",
+      labels: [],
+      recommendation: "approve",
+      viabilityScore: 80,
+      searchPriority: "normal",
+      firstSeenAt: at(1),
+      lastSeenAt: at(day),
+      lastScore: 80,
+    };
+  }
+
+  function expectSkips(
+    a: Record<string, unknown>,
+    b: Record<string, unknown>,
+    permanents: boolean[],
+  ): void {
+    for (const merged of [
+      mergeStates(makeState(a), makeState(b)),
+      mergeStates(makeState(b), makeState(a)),
+    ]) {
+      expect(merged.skippedIssues.map((s) => s.permanent)).toEqual(permanents);
+      expect(merged.savedResults).toEqual([]);
+    }
+  }
+
+  it.each([["saved"], [undefined]])(
+    "clearing results elsewhere (list: %s) keeps a manual skip",
+    (list) => {
+      expectSkips(
+        { skippedIssues: [skip(2)] },
+        { tombstones: [{ url, removedAt: at(3), list }] },
+        [true],
+      );
+    },
+  );
+
+  it("an unskip does not delete the saved result", () => {
+    const merged = mergeStates(
+      makeState({ savedResults: [saved(2)] }),
+      makeState({ tombstones: [{ url, removedAt: at(3), list: "skipped" }] }),
+    );
+    expect(merged.savedResults).toHaveLength(1);
+  });
+
+  it("keeps deletions of one URL from both lists", () => {
+    expectSkips(
+      {
+        skippedIssues: [skip(1)],
+        tombstones: [{ url, removedAt: at(4), list: "saved" }],
+      },
+      {
+        savedResults: [saved(3)],
+        tombstones: [{ url, removedAt: at(2), list: "skipped" }],
+      },
+      [],
+    );
+  });
+
+  it("a later temporary skip does not replace a permanent one", () => {
+    expectSkips(
+      { skippedIssues: [skip(2)] },
+      { skippedIssues: [skip(3, { permanent: false, reason: "r" })] },
+      [true],
+    );
+  });
+
+  it("expiry of a temporary copy leaves the permanent one", () => {
+    expectSkips(
+      { skippedIssues: [skip(2)] },
+      { tombstones: [{ url, removedAt: at(5), list: "expired-skips" }] },
+      [true],
+    );
+  });
+
+  it("removing a permanent skip wins over an older copy of it", () => {
+    expectSkips(
+      { skippedIssues: [skip(2)] },
+      { tombstones: [{ url, removedAt: at(3), list: "skipped" }] },
+      [],
+    );
+    // A temporary skip recorded after the removal is a new decision.
+    expectSkips(
+      { skippedIssues: [skip(2)] },
+      {
+        skippedIssues: [skip(4, { permanent: false })],
+        tombstones: [{ url, removedAt: at(3), list: "skipped" }],
+      },
+      [false],
+    );
+  });
+});

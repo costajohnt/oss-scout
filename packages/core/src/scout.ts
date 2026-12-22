@@ -48,6 +48,8 @@ import {
   applyPreferences,
   mergeGistState,
   mergeStates,
+  tombstoneKey,
+  type TombstoneList,
 } from "./core/state-merge.js";
 import type {
   DegradedReason,
@@ -633,7 +635,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         (r) => !unavailableUrls.has(r.issueUrl),
       );
       prunedCount = before - (this.state.savedResults?.length ?? 0);
-      if (prunedCount > 0) this.addTombstones([...unavailableUrls]);
+      if (prunedCount > 0) this.addTombstones("saved", [...unavailableUrls]);
       this.dirty = true;
     }
 
@@ -978,7 +980,10 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * Clear all saved results.
    */
   clearResults(): void {
-    this.addTombstones((this.state.savedResults ?? []).map((r) => r.issueUrl));
+    this.addTombstones(
+      "saved",
+      (this.state.savedResults ?? []).map((r) => r.issueUrl),
+    );
     this.state.savedResults = [];
     this.dirty = true;
   }
@@ -986,15 +991,20 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   /**
    * Record deletion tombstones (#117) so a later gist merge does not
    * resurrect these URLs from another machine's copy. A re-add with a newer
-   * timestamp overrides the tombstone in mergeStates.
+   * timestamp overrides the tombstone in mergeStates. A tombstone covers only
+   * the list it names (#445).
    */
-  private addTombstones(urls: string[]): void {
+  private addTombstones(list: TombstoneList, urls: string[]): void {
     if (urls.length === 0) return;
     const removedAt = new Date().toISOString();
     const existing = this.state.tombstones ?? [];
-    const byUrl = new Map(existing.map((t) => [t.url, t]));
-    for (const url of urls) byUrl.set(url, { url, removedAt });
-    this.state.tombstones = [...byUrl.values()];
+    const byKey = new Map(
+      existing.map((t) => [tombstoneKey(t.list, t.url), t]),
+    );
+    for (const url of urls) {
+      byKey.set(tombstoneKey(list, url), { url, removedAt, list });
+    }
+    this.state.tombstones = [...byKey.values()];
   }
 
   // ── Skip List ───────────────────────────────────────────────────────
@@ -1068,7 +1078,8 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     this.state.skippedIssues = (this.state.skippedIssues ?? []).filter(
       (s) => s.url !== url,
     );
-    if (this.state.skippedIssues.length < before) this.addTombstones([url]);
+    if (this.state.skippedIssues.length < before)
+      this.addTombstones("skipped", [url]);
     this.dirty = true;
   }
 
@@ -1076,7 +1087,10 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * Clear all skipped issues.
    */
   clearSkippedIssues(): void {
-    this.addTombstones((this.state.skippedIssues ?? []).map((s) => s.url));
+    this.addTombstones(
+      "skipped",
+      (this.state.skippedIssues ?? []).map((s) => s.url),
+    );
     this.state.skippedIssues = [];
     this.dirty = true;
   }
@@ -1106,7 +1120,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       return false;
     });
     if (culledUrls.length > 0) {
-      this.addTombstones(culledUrls);
+      this.addTombstones("expired-skips", culledUrls);
       this.dirty = true;
     }
     return culledUrls.length;
