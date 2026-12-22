@@ -451,6 +451,25 @@ describe("parseScoutState migrations", () => {
     parseScoutState(raw);
     expect(raw.preferences.interPhaseDelayMs).toBe(30000);
   });
+
+  it("resets a historically-persisted negative minStars to 50 (#421)", () => {
+    const state = parseScoutState({
+      version: 1,
+      stateRevision: 1,
+      preferences: { minStars: -5 },
+    });
+    expect(state.preferences.minStars).toBe(50);
+    expect(state.stateRevision).toBe(CURRENT_STATE_REVISION);
+  });
+
+  it("preserves a valid minStars during revision-2 migration", () => {
+    const state = parseScoutState({
+      version: 1,
+      stateRevision: 1,
+      preferences: { minStars: 100 },
+    });
+    expect(state.preferences.minStars).toBe(100);
+  });
 });
 
 // ── searchRotation (#249 follow-up) ──────────────────────────────────

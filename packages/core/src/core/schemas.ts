@@ -220,7 +220,7 @@ export const ScoutPreferencesSchema = z.looseObject({
   preferredOrgs: z.array(z.string()).default([]),
   aiPolicyBlocklist: z.array(z.string()).default(["matplotlib/matplotlib"]),
   projectCategories: z.array(ProjectCategorySchema).default([]),
-  minStars: z.number().default(50),
+  minStars: z.number().min(0).default(50),
   maxIssueAgeDays: z.number().default(90),
   includeDocIssues: z.boolean().default(true),
   minRepoScoreThreshold: z.number().default(4),
@@ -302,7 +302,7 @@ export const ScoutPreferencesSchema = z.looseObject({
  * Fresh state is born at this revision; persisted state below it is
  * migrated on load.
  */
-export const CURRENT_STATE_REVISION = 1;
+export const CURRENT_STATE_REVISION = 2;
 
 // Persisted schemas are loose (unknown keys round-trip) so an older binary
 // loading state written by a newer one cannot silently strip and then
@@ -439,6 +439,7 @@ function migrateScoutState(raw: unknown): unknown {
 
   let migrated = state;
   if (revision < 1) migrated = dropInheritedInterPhaseDelay(migrated);
+  if (revision < 2) migrated = clampNegativeMinStars(migrated);
   return { ...migrated, stateRevision: CURRENT_STATE_REVISION };
 }
 
@@ -460,6 +461,25 @@ function dropInheritedInterPhaseDelay(
     return state;
   }
   return { ...state, preferences: { ...preferences, interPhaseDelayMs: 0 } };
+}
+
+/**
+ * Revision 2: a stored negative `minStars` could exist in states written
+ * before strict non-negative validation was added (#421). Reset to the
+ * default of 50 so the state loads cleanly.
+ */
+function clampNegativeMinStars(
+  state: Record<string, unknown>,
+): Record<string, unknown> {
+  const prefs = state.preferences;
+  if (typeof prefs !== "object" || prefs === null || Array.isArray(prefs)) {
+    return state;
+  }
+  const preferences = prefs as Record<string, unknown>;
+  if (typeof preferences.minStars !== "number" || preferences.minStars >= 0) {
+    return state;
+  }
+  return { ...state, preferences: { ...preferences, minStars: 50 } };
 }
 
 // ── Inferred types ──────────────────────────────────────────────────
