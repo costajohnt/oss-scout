@@ -215,17 +215,35 @@ export function saveLocalState(state: Readonly<ScoutState>): void {
 
 /** Write via a unique tmp file + rename so a crash never leaves a truncated file. */
 export function writeFileAtomic(filePath: string, data: string): void {
+  removeOldTmpFiles(filePath);
   const tmpPath = `${filePath}.tmp.${process.pid}.${tmpCounter++}`;
-  fs.writeFileSync(tmpPath, data, { mode: 0o600 });
   try {
+    fs.writeFileSync(tmpPath, data, { mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
-    // Do not leave an orphan tmp file behind on a failed rename
+    // Do not leave an orphan tmp file behind on a failed write or rename
     try {
       fs.unlinkSync(tmpPath);
     } catch {
       // already gone
     }
     throw err;
+  }
+}
+
+/** Delete tmp files of killed saves (#453); best effort. */
+function removeOldTmpFiles(filePath: string): void {
+  const dir = path.dirname(filePath);
+  const prefix = `${path.basename(filePath)}.tmp.`;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const tmpPath = path.join(dir, name);
+      if (Date.now() - fs.lstatSync(tmpPath).mtimeMs > STALE_MS) {
+        fs.rmSync(tmpPath, { force: true });
+      }
+    }
+  } catch (err) {
+    debug(MODULE, `Old tmp files not removed: ${errorMessage(err)}`);
   }
 }

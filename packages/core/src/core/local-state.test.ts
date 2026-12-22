@@ -236,6 +236,37 @@ describe("local-state", () => {
       expect(leftovers).toEqual([]);
     });
 
+    it("removes tmp files of killed saves, but not one being written (#453)", () => {
+      const old = path.join(tmpDir, "state.json.tmp.1.0");
+      const fresh = path.join(tmpDir, "state.json.tmp.2.0");
+      fs.writeFileSync(old, "{");
+      fs.writeFileSync(fresh, "{");
+      const at = new Date(Date.now() - 3_600_000);
+      fs.utimesSync(old, at, at);
+
+      saveLocalState(ScoutStateSchema.parse({ version: 1 }));
+
+      expect(fs.readdirSync(tmpDir).sort()).toEqual([
+        "state.json",
+        "state.json.tmp.2.0",
+      ]);
+    });
+
+    it.runIf(fs.existsSync("/dev/full"))(
+      "removes the tmp file when the write itself fails (#453)",
+      () => {
+        // The file is created, then every write to it reports a full disk.
+        const target = path.join(tmpDir, "state.json");
+        const tmp = `${target}.tmp.${process.pid}.`;
+        for (let i = 0; i < 100; i++) fs.symlinkSync("/dev/full", tmp + i);
+
+        expect(() =>
+          saveLocalState(ScoutStateSchema.parse({ version: 1 })),
+        ).toThrow("ENOSPC");
+        expect(fs.readdirSync(tmpDir)).toHaveLength(99);
+      },
+    );
+
     it("overwrites existing state", () => {
       const state1: ScoutState = ScoutStateSchema.parse({
         version: 1,
