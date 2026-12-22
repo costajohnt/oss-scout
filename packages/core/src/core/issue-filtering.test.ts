@@ -109,6 +109,10 @@ describe("isNonActionableIssue", () => {
     expect(
       isNonActionableIssue(item("How do I configure the output format")),
     ).toBe(true);
+    // Only the ? marks this one.
+    expect(isNonActionableIssue(item("Support for Windows on ARM?"))).toBe(
+      true,
+    );
   });
 
   it.each([

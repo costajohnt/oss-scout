@@ -177,12 +177,17 @@ describe("calculateViabilityScore", () => {
       expect(score).toBe(58);
     });
 
-    it("gives 0 freshness bonus for issues older than 30 days", () => {
-      const score = calculateViabilityScore(
-        makeParams({ issueUpdatedAt: "2025-05-01T00:00:00Z" }),
-      ); // 61 days ago
-      expect(score).toBe(50); // base only
-    });
+    it.each([31, 45, 61])(
+      "gives 0 freshness bonus for an issue updated %i days ago",
+      (days) => {
+        const issueUpdatedAt = new Date(
+          Date.now() - days * 86_400_000,
+        ).toISOString();
+        expect(calculateViabilityScore(makeParams({ issueUpdatedAt }))).toBe(
+          50,
+        ); // base only
+      },
+    );
   });
 
   it("clamps to 0 minimum", () => {

@@ -107,6 +107,7 @@ describe("annotateBoost", () => {
 
     const out = annotateBoost(candidates, {});
 
+    expect(out).toHaveLength(2);
     for (const c of out) {
       expect(c.personalization).toBeUndefined();
     }

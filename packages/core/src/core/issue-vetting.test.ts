@@ -1901,6 +1901,29 @@ describe("IssueVetter", () => {
         // Two viable results, each settled; issues past the attempt cap are not.
         expect(settledUrls).not.toContain(all[9]);
       });
+
+      it("stops the batch at a 401, though other issues vetted fine", async () => {
+        const { vetter, vet } = verdictVetter((n) =>
+          n === 1
+            ? Object.assign(new Error("Bad credentials"), { status: 401 })
+            : "approve",
+        );
+        await expect(vetter.vetIssuesParallel(urls(10), 10)).rejects.toThrow(
+          "Bad credentials",
+        );
+        // Only what was in flight already (MAX_CONCURRENT_VETTING).
+        expect(vet).toHaveBeenCalledTimes(3);
+      });
+
+      it("does not settle a viable issue that it leaves out", async () => {
+        // Three run at once, so one finishes after both slots are taken.
+        const { vetter } = verdictVetter(() => "approve");
+        const result = await vetter.vetIssuesParallel(urls(4), 2);
+        expect(result.settledUrls).toEqual(
+          result.candidates.map((c) => c.issue.url),
+        );
+        expect(result.candidates).toHaveLength(2);
+      });
     });
   });
 

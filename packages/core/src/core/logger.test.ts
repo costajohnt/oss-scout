@@ -20,14 +20,12 @@ describe("logger", () => {
   });
 
   describe("debug", () => {
-    it("outputs nothing when debug is not enabled", () => {
-      // Fresh module import means debugEnabled = false by default.
-      // We call debug without having called enableDebug in this test file's
-      // *own* scope, but enableDebug may have been called in a prior test.
-      // To isolate, we rely on the module being shared — but the important
-      // behaviour is: once enabled it stays enabled. We test the "enabled"
-      // path explicitly below.
-      // For the "disabled" path we need a fresh module — use dynamic import.
+    it("outputs nothing when debug is not enabled", async () => {
+      // A fresh module, because other tests here change the level.
+      vi.resetModules();
+      const fresh = await import("./logger.js");
+      fresh.debug("test-module", "hello world");
+      expect(errorSpy).not.toHaveBeenCalled();
     });
 
     it("outputs to stderr when debug is enabled", () => {

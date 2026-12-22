@@ -45,6 +45,7 @@ import {
   commentClaimsIssue,
 } from "./issue-eligibility.js";
 import { paginateAll } from "./pagination.js";
+import type { SearchBudgetTracker } from "./search-budget.js";
 import type { Octokit } from "@octokit/rest";
 
 const mockPaginateAll = vi.mocked(paginateAll);
@@ -1175,6 +1176,28 @@ describe("checkUserMergedPRsInRepo", () => {
     });
     const result = await checkUserMergedPRsInRepo(octokit, "owner", "repo");
     expect(result).toBeNull();
+  });
+
+  it.each([
+    ["succeeds", () => Promise.resolve({ data: { total_count: 1 } })],
+    ["fails", () => Promise.reject(new Error("Search failed"))],
+  ])("waits for budget and records the call when it %s", async (_n, reply) => {
+    const steps: string[] = [];
+    const tracker = {
+      waitForBudget: async () => void steps.push("wait"),
+      recordCall: () => void steps.push("record"),
+    } as unknown as SearchBudgetTracker;
+    const search = vi.fn(() => {
+      steps.push("search");
+      return reply();
+    });
+    await checkUserMergedPRsInRepo(
+      makeMockOctokit({ search: { issuesAndPullRequests: search } }),
+      "owner",
+      "repo",
+      tracker,
+    );
+    expect(steps).toEqual(["wait", "search", "record"]);
   });
 
   it("propagates 401 auth errors instead of returning 0", async () => {

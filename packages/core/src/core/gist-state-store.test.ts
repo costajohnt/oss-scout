@@ -187,6 +187,44 @@ describe("GistStateStore", () => {
       expect(fs.readFileSync(cachePath, "utf-8")).toBe("precious");
     });
 
+    it.each([
+      ["a known gist id", "gist-1\n"],
+      ["a gist found by search", ""],
+    ])(
+      "keeps unsynced changes from the cache next to the gist's own, with %s",
+      async (_name, gistIdFile) => {
+        const pr = (n: number) => ({
+          url: `https://github.com/x/y/pull/${n}`,
+          title: "t",
+          mergedAt: "2026-06-01T00:00:00Z",
+        });
+        fs.writeFileSync(path.join(tempDir, "gist-id"), gistIdFile);
+        fs.writeFileSync(
+          path.join(tempDir, "state-cache.json"),
+          JSON.stringify(makeState({ mergedPRs: [pr(1)] })),
+        );
+        const octokit = makeOctokit({
+          list: vi.fn().mockResolvedValue({
+            data: [{ id: "gist-1", description: "oss-scout-state" }],
+          }),
+          get: vi
+            .fn()
+            .mockResolvedValue(gistResponse(makeState({ mergedPRs: [pr(2)] }))),
+        });
+
+        const { state } = await new GistStateStore(octokit).bootstrap();
+
+        expect(state.mergedPRs.map((p) => p.url).sort()).toEqual([
+          pr(1).url,
+          pr(2).url,
+        ]);
+        // Whichever way the gist was found, the next run knows its id.
+        expect(fs.readFileSync(path.join(tempDir, "gist-id"), "utf-8")).toBe(
+          "gist-1\n",
+        );
+      },
+    );
+
     it("adopts the gist when only the reply to creating it was lost (#450)", async () => {
       const create = vi
         .fn()
@@ -336,7 +374,11 @@ describe("GistStateStore", () => {
         fs.writeFileSync(path.join(tempDir, "gist-id"), "old-id\n");
 
         const octokit = makeOctokit({
-          get: vi.fn().mockRejectedValue(new Error("Network error")),
+          get: vi
+            .fn()
+            .mockRejectedValueOnce(new Error("Network error"))
+            .mockResolvedValue(gistResponse(makeState())),
+          update: vi.fn().mockResolvedValue({ data: { id: "old-id" } }),
         });
 
         const store = new GistStateStore(octokit);
@@ -345,6 +387,8 @@ describe("GistStateStore", () => {
         expect(result.degraded).toBe(true);
         expect(result.state.preferences.githubUsername).toBe("cached");
         expect(result.gistId).toBe("old-id");
+        // The network is back: this run can still sync.
+        expect(await store.push(result.state)).toBe(true);
       });
 
       it("returns fresh state when no cache and API fails", async () => {
@@ -663,6 +707,7 @@ describe("GistStateStore", () => {
       });
 
       const store = new GistStateStore(octokit);
+      octokit.gists.get.mockResolvedValueOnce(gistResponse(makeState()));
       await store.bootstrap();
 
       // Local push adds a different PR; the remote one must survive
@@ -684,6 +729,10 @@ describe("GistStateStore", () => {
       const urls = written.mergedPRs.map((p: { url: string }) => p.url);
       expect(urls).toContain("https://github.com/x/y/pull/99");
       expect(urls).toContain("https://github.com/x/y/pull/1");
+      const cached = JSON.parse(
+        fs.readFileSync(path.join(tempDir, "state-cache.json"), "utf-8"),
+      );
+      expect(cached.mergedPRs).toEqual(written.mergedPRs);
     });
 
     it("keeps this machine's persistence when merging the gist", async () => {
