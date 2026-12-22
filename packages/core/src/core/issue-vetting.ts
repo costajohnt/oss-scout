@@ -41,7 +41,7 @@ import {
   checkNotClaimed,
   checkUserMergedPRsInRepo,
   analyzeRequirements,
-  commentClaimsIssue,
+  bodyClaimsIssue,
 } from "./issue-eligibility.js";
 import {
   checkProjectHealth,
@@ -557,6 +557,7 @@ export class IssueVetter {
             repo,
             number,
             core.commentCount,
+            username,
           ),
       checkProjectHealth(this.octokit, owner, repo),
       fetchContributionGuidelines(this.octokit, owner, repo),
@@ -598,7 +599,7 @@ export class IssueVetter {
     let notTakeableReason: string | undefined;
     if (core.authorIsBot) {
       notTakeableReason = "Filed by a bot account";
-    } else if (!isOwnIssue && commentClaimsIssue(core.body)) {
+    } else if (!isOwnIssue && bodyClaimsIssue(core.body)) {
       notTakeableReason = "Reporter offered to send the fix";
     }
     const cautionReasons: string[] = [];

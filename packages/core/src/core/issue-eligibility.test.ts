@@ -42,6 +42,7 @@ import {
   checkNotClaimed,
   checkUserMergedPRsInRepo,
   analyzeRequirements,
+  bodyClaimsIssue,
   commentClaimsIssue,
 } from "./issue-eligibility.js";
 import { paginateAll } from "./pagination.js";
@@ -925,6 +926,133 @@ describe("commentClaimsIssue", () => {
   });
 });
 
+// Every text from the tables in #425 and #426.
+describe("commentClaimsIssue: false and missed claims (#425, #426)", () => {
+  it.each([
+    "The extension stopped working on this page after the last update.",
+    "Autocomplete isn't working on this version.",
+    "Autocomplete isn’t working on this version.",
+    "The shortcut is no longer working on this screen.",
+    'Filter "only assigned to me" is ignored',
+    "Thanks for working on this!",
+    "Please comment here before working on this.",
+    "I stopped working on this",
+    "If you're working on this, please leave a comment",
+    "Let me know if Bob is working on this.",
+    "I don't think Bob is working on this.",
+    "It's working on this page again.",
+    "Working on this page is slow.",
+    "I'll take this opportunity to thank everyone.",
+    "I'll take it up with the team.",
+    "I won't work on this.",
+    "I don't want to work on this.",
+    "If you want to work on this, go ahead.",
+    "Please don't assign me.",
+    "Assign me button does nothing.",
+    "/unassign",
+  ])("does not claim: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(false);
+  });
+
+  it.each([
+    "I'll take this",
+    "I’ll take this",
+    "I want to work on this issue. Please assign it to me.",
+    "Please assign me this issue",
+    "I will work on this",
+    "I'd like to take this",
+    "/assign",
+    "Hi!\n/assign @alice",
+    "Could you please assign this issue to me?",
+    "Can I be assigned to this?",
+    "Assign me please",
+    "I'm going to fix this over the weekend",
+    "Working on this now",
+    "Hi all, currently working on this",
+    "I've started working on this",
+    "I'm working on this, thanks for the pointers",
+    "I'm working on this, not sure how long it will take",
+    "@bob is already working on this",
+    "Bob's working on it",
+    "This issue is already assigned to me",
+  ])("claims: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(true);
+  });
+
+  it("stays fast on hostile input", () => {
+    const n = 65_536;
+    const hostile = [
+      "<!--",
+      "```",
+      "\n",
+      " ",
+      "i ",
+      "a-",
+      ", ",
+      "i'll a and ",
+      "working on a ",
+      "please assign ",
+      "> \t",
+    ].map((unit) => unit.repeat(Math.ceil(n / unit.length)));
+    const start = performance.now();
+    for (const text of hostile) {
+      commentClaimsIssue(text);
+      bodyClaimsIssue(text);
+    }
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+});
+
+describe("bodyClaimsIssue", () => {
+  // Sentences of the kind found in ordinary bug reports and feature requests.
+  it.each([
+    "The extension stopped working on this page after the last update.",
+    "Autocomplete isn't working on this version.",
+    "The shortcut is no longer working on this screen.",
+    'Filter "only assigned to me" is ignored',
+    'Or a simpler implementation by just hardcoding the filter? As the current selection "only assigned to me" etc. allows?',
+    "Tickets assigned to me don't show up in the sidebar.",
+    "Dark mode is working on this device but not on my phone.",
+    "The plugin was working on it until 2.3.",
+    "Our team is working on a fix in our fork.",
+    "Copy and paste is not working on this input.",
+    "I was working on this file when the editor crashed.",
+    "I'd like to fix the column width in my table.",
+    "I would like to implement the login flow with this library.",
+    "I want to implement this in my app and the docs are unclear.",
+    "I will take a screenshot tomorrow.",
+    "I'd like to work on this file offline.",
+    "I'd like to fix this but I have no idea where to start.",
+    "Click 'Assign to me' and nothing happens.",
+    "Assign me button does nothing.",
+    "/assign",
+    "When I pick up the call, the ringtone keeps playing.",
+    "Can I take the output of one step and feed it to the next?",
+    "Can I work on two branches at once?",
+    "The server will take this value and ignore it.",
+    "Thanks for working on this project!",
+    "If someone is working on this, I can test.",
+    "PRs welcome.",
+    "- [ ] I'm willing to submit a PR",
+  ])("does not claim: %s", (body) => {
+    expect(bodyClaimsIssue(body)).toBe(false);
+  });
+
+  it.each([
+    "I'd like to work on this.",
+    "I’ll take this one if that's ok.",
+    "I will fix this myself.",
+    "I'm happy to open a PR.",
+    "I’d be happy to submit a fix.",
+    "### Are you willing to submit PR?\n\nYes I am willing to submit a PR!",
+    "- [x] I'm willing to submit a PR",
+    "Can I work on this?",
+    "Please assign this to me.",
+  ])("claims: %s", (body) => {
+    expect(bodyClaimsIssue(body)).toBe(true);
+  });
+});
+
 // ── checkNotClaimed ───────────────────────────────────────────────
 
 describe("checkNotClaimed", () => {
@@ -965,6 +1093,20 @@ describe("checkNotClaimed", () => {
     );
     const result = await checkNotClaimed(octokit, "owner", "repo", 1, 2);
     expect(result.passed).toBe(false);
+  });
+
+  it("ignores claims by the configured user, whatever the casing (#426)", async () => {
+    const claimBy = (login: string) =>
+      makeCommentsOctokit(
+        vi.fn().mockResolvedValue({
+          data: [{ body: "I'll take this", user: { login } }],
+        }),
+      );
+    const check = (login: string, username?: string) =>
+      checkNotClaimed(claimBy(login), "owner", "repo", 1, 1, username);
+    expect((await check("OctoCat", "octocat")).passed).toBe(true);
+    expect((await check("alice", "octocat")).passed).toBe(false);
+    expect((await check("OctoCat")).passed).toBe(false);
   });
 
   it("returns passed:true when comments are normal discussion", async () => {

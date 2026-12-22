@@ -110,38 +110,93 @@ const MODULE = "issue-eligibility";
 /**
  * Claim detection, applied per clause (sentence). Plain substring matching
  * flagged questions ("is anyone working on it?") and negations ("no one is
- * working on this") as claims. Rules:
+ * working on this") as claims. Rules for comments:
  *
- * - A clause ending in "?" is never a claim, EXCEPT a permission request
- *   ("can I work on this?"), which is the author asking to take the issue.
- * - A declarative clause with an indefinite or negated subject (anyone,
- *   someone, nobody, not, ...) is never a claim.
- * - Otherwise declarative claim patterns match, including third-person
- *   ("Bob is working on it" means the issue is taken).
+ * - A clause ending in "?" is never a claim, EXCEPT a request to have the
+ *   issue ("can I work on this?", "could you assign this to me?").
+ * - "working on this" needs a subject. First person counts, and so does a
+ *   third person ("Bob is working on it" means the issue is taken), unless
+ *   that subject is indefinite, negated or hypothetical.
+ *
+ * An issue body gets a narrower set (see bodyClaimsIssue): there "working on
+ * this" usually means "functioning".
+ *
+ * All input is attacker-controlled. Clauses have their whitespace collapsed
+ * first, and no pattern puts an unbounded run at an unanchored start, so
+ * matching stays linear in the text length.
  */
+
+/** What may follow "this" when it stands for the issue, not "this page". */
+const AFTER_THIS = String.raw`(?= ?(?:$|[^\w\s]|(?:issue|one|bug|feature|task|ticket|problem|fix|improvement|enhancement|request|myself|too|also|already|now|right|today|tonight|tomorrow|this|next|over|soon|asap|atm|later|first|again|actively|currently|and|but|so|or|if|as|since|because|unless|until|after|before|while|when|once|with|for|in|on|at|by|from|via|using|during|please|pls|plz|thanks|thank)\b))`;
+
+/** "it"/"this"/"that" standing for the issue at hand. */
+const THIS_ISSUE = String.raw`(?:it\b(?! (?:into|up with|would|will|is|was)\b)|(?:this|that)\b${AFTER_THIS})`;
+
 /**
- * Object that refers to the issue at hand: this/it/that, "the <thing>",
- * "#123", "issue ...". Deliberately excludes "a <thing>" ("can I work on a
- * repro?" introduces new work, it does not claim the issue). The numeric
- * branch requires the # prefix: a bare number collides with quantity idioms
- * ("can I take 5 minutes"). Residual misses: gerund objects ("work on
- * fixing the bug") and bare numbers ("work on 126").
+ * Object of a claim in a comment: THIS_ISSUE, "the <thing>", "#123",
+ * "issue ...". Deliberately excludes "a <thing>" ("can I work on a repro?"
+ * introduces new work, it does not claim the issue). The numeric branch
+ * requires the # prefix: a bare number collides with quantity idioms ("can I
+ * take 5 minutes"). Residual misses: gerund objects ("work on fixing the
+ * bug") and bare numbers ("work on 126").
  */
-const ISSUE_OBJECT = String.raw`(?:this\b|it\b|that\b|the\b|#\d+|issue\b)`;
+const ISSUE_OBJECT = String.raw`(?:${THIS_ISSUE}|the\b|#\d+|issue\b)`;
+
+/** "I'll / I'd like to ... <take|fix|work on> <object>". */
+function intentPattern(intent: string, object: string): RegExp {
+  return new RegExp(
+    String.raw`\bi ?(?:${intent}) (?:(?:also|gladly|definitely|now|just) )?(?:\w+ and )?(?:take(?: on)?|work on|fix|tackle|pick up|implement|handle) ${object}`,
+  );
+}
+
+const FIRM_INTENT = "'ll|will|(?:'d|would) (?:like|love) to";
 
 /** Explicit first-person claims; not subject to the subject guard. */
 const FIRST_PERSON_CLAIM_PATTERNS: readonly RegExp[] = [
-  new RegExp(String.raw`\bi\s*(?:'ll|will) take ${ISSUE_OBJECT}`),
-  new RegExp(
-    String.raw`\bi\s*(?:'d|would) (?:like|love) to work on ${ISSUE_OBJECT}`,
+  /\bi ?(?:'m|am) on it\b/,
+  /\bi ?(?:'ll|will) submit a pr\b/,
+];
+
+/** "assign me", "assign this issue to me". */
+const ASSIGN_ME = String.raw`assign (?:(?:this|it|that|the|#\d+)(?: (?:issue|one|bug|task|ticket))? to )?me\b`;
+
+/** Asking to take the issue counts as a claim even phrased as a question. */
+function requestPatterns(object: string): RegExp[] {
+  return [
+    new RegExp(
+      String.raw`\b(?:can|may|could) i (?:please )?(?:work on|take) ${object}`,
+    ),
+    new RegExp(
+      String.raw`\b(?:please|pls|plz|kindly|feel free to|(?:can|could|would|will) (?:you|someone|anyone|we)(?: please| kindly)?) ${ASSIGN_ME}`,
+    ),
+    new RegExp(String.raw`\b${ASSIGN_ME}\W{1,3}(?:please|pls|plz)\b`),
+    /\b(?:can|could|may) i (?:please )?(?:be|get) assigned\b/,
+    /\bi ?(?:'d|would) (?:like|love) to be assigned\b/,
+    /\b(?:can|could|may) (?:this|it)(?: issue)? (?:please )?be assigned to me\b/,
+  ];
+}
+
+const COMMENT_REQUEST_PATTERNS: readonly RegExp[] = [
+  ...requestPatterns(ISSUE_OBJECT),
+  new RegExp(String.raw`^\W*${ASSIGN_ME}${AFTER_THIS}`),
+  // Prow-style bot command.
+  /^\/assign\b/,
+];
+
+const COMMENT_CLAIM_PATTERNS: readonly RegExp[] = [
+  ...FIRST_PERSON_CLAIM_PATTERNS,
+  intentPattern(
+    `${FIRM_INTENT}|(?:'m|am) (?:going|planning) to|want to|wanna|plan to`,
+    ISSUE_OBJECT,
   ),
-  // "I'd like to investigate and fix this", "I'd love to tackle it".
-  new RegExp(
-    String.raw`\bi\s*(?:'d|would) (?:like|love) to (?:\w+ and )?(?:fix|tackle|take on|pick up|implement) ${ISSUE_OBJECT}`,
-  ),
-  /\bi\s*(?:'m|am) on it\b/,
-  /\bi\s*(?:'ll|will) submit a pr\b/,
-  /\bassigned to me\b/,
+  /\b(?:this|it|issue|#\d+) (?:(?:is|was|has been|should be|got) )?(?:(?:already|now|currently) )?assigned to me\b/,
+];
+
+const BODY_REQUEST_PATTERNS: readonly RegExp[] = requestPatterns(THIS_ISSUE);
+
+const BODY_CLAIM_PATTERNS: readonly RegExp[] = [
+  ...FIRST_PERSON_CLAIM_PATTERNS,
+  intentPattern(FIRM_INTENT, THIS_ISSUE),
 ];
 
 /**
@@ -150,7 +205,7 @@ const FIRST_PERSON_CLAIM_PATTERNS: readonly RegExp[] = [
  * "Happy to...") so "anyone willing to submit a PR" stays an invitation, and
  * the verb list excludes "accept"/"review"/"test" for the same reason.
  */
-const OFFER_SUBJECT = String.raw`(?:^\s*|\b(?:i\s*(?:'m|am|'d be|would be|'ll be|will be)|we\s*(?:'re|are|'d be|would be|'ll be|will be))\s+(?:(?:really|very|more than|absolutely|also)\s+)?)`;
+const OFFER_SUBJECT = String.raw`(?:^|\b(?:i ?(?:'m|am|'d be|would be|'ll be|will be)|we ?(?:'re|are|'d be|would be|'ll be|will be)) (?:(?:really|very|more than|absolutely|also) )?)`;
 const OFFER_PATTERNS: readonly RegExp[] = [
   new RegExp(
     String.raw`${OFFER_SUBJECT}(?:happy|glad|willing|keen) to (?:open|send|submit|make|put up|raise|contribute|write) (?:a |the |an )?(?:[\w-]+ ){0,2}(?:pr|pull request|patch|fix)\b`,
@@ -159,61 +214,101 @@ const OFFER_PATTERNS: readonly RegExp[] = [
     String.raw`${OFFER_SUBJECT}(?:happy|glad|willing|keen) to (?:have a go|take a stab)\b`,
   ),
   /\bi can (?:send|open|submit|put up) (?:this |it )?(?:as )?(?:a |the )?(?:pr|pull request|patch|fix)\b/,
-  /\bi\s*(?:'ll|will) (?:open|send|put up|raise) a (?:pr|pull request)\b/,
-  /\bi\s*(?:'d|would) love to contribute (?:this|it|a fix|the fix)\b/,
+  /\bi ?(?:'ll|will) (?:open|send|put up|raise) a (?:pr|pull request)\b/,
+  /\bi ?(?:'d|would) love to contribute (?:this|it|a fix|the fix)\b/,
   /\bi plan to (?:make|send|submit|open) (?:a |the )?(?:[\w-]+ ){0,2}(?:pr|pull request|fix|change)\b/,
 ];
 
 /** Negations and hedges that turn an offer into a non-offer. */
 const OFFER_VETO = /\bnot\b|n't\b|\bbut\b|\bunless\b/;
 
+const WORKING_ADVERBS =
+  "(?:(?:currently|already|also|actively|still|now|just|started|begun|began) ){0,3}";
+const WORKING_ON = String.raw`working on (?:${THIS_ISSUE}|#\d+|(?:a|the) (?:[\w-]+ )?(?:fix|pr|patch|pull request)\b)`;
+
 /**
- * Text the writer did not author as a statement: unchecked issue-form
- * checkboxes ("- [ ] I'm willing to submit a PR"), HTML comments left from
- * templates, blockquotes and fenced code.
+ * "I'm working on this", or the same with the subject dropped ("Working on
+ * it now", "Hi all, started working on a fix"). The auxiliary and adverb
+ * lists leave out "not", "stopped" and "no longer", so those never match.
  */
-function stripNonStatements(body: string): string {
-  return body
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/^\s*[-*] \[ \].*$/gm, " ")
-    .replace(/^\s*>.*$/gm, " ");
+const FIRST_PERSON_WORKING = new RegExp(
+  String.raw`(?:\b(?:i|we)(?: ?(?:'m|'re|'ve|am|are|was|were|have))?(?: been)? |^\W*|[,:;(] ?)${WORKING_ADVERBS}${WORKING_ON}`,
+);
+const FIRST_PERSON_VETO =
+  /\b(?:if|before|when|whenever|while|whether|until|unless)\b/;
+
+/** "Bob is working on it". */
+const THIRD_PERSON_WORKING = new RegExp(
+  String.raw`\w(?: (?:is|are|was|has been|have been)|'s|'re) ${WORKING_ADVERBS}${WORKING_ON}`,
+);
+/** Indefinite, negated or hypothetical lead-ins, and "it is working on ...". */
+const THIRD_PERSON_VETO =
+  /\b(?:anyone|anybody|someone|somebody|who|whoever|nobody|no[- ]?one|not|if|whether|before|stopped|no longer)\b|n't\b|\b(?:it|this|that|which|what|everything|nothing)$/;
+
+/** Text up to and including the first character of the match. */
+function leadIn(clause: string, match: RegExpExecArray): string {
+  return clause.slice(0, match.index + 1);
+}
+
+function saysWorkingOnIssue(clause: string): boolean {
+  const first = FIRST_PERSON_WORKING.exec(clause);
+  if (first && !FIRST_PERSON_VETO.test(leadIn(clause, first))) return true;
+  const third = THIRD_PERSON_WORKING.exec(clause);
+  return !!third && !THIRD_PERSON_VETO.test(leadIn(clause, third));
+}
+
+function offersFix(clause: string): boolean {
+  return !OFFER_VETO.test(clause) && OFFER_PATTERNS.some((p) => p.test(clause));
 }
 
 /**
- * Generic "working on ..." phrasings. These also match third-person claims
- * ("Bob is working on it"), so they need the subject guard below to avoid
- * flagging indefinite or negated subjects.
+ * Split text into normalized clauses, dropping what the writer did not author
+ * as a statement: unchecked issue-form checkboxes ("- [ ] I'm willing to
+ * submit a PR"), HTML comments left from templates, blockquotes and fenced
+ * code.
  */
-const GENERIC_WORKING_PATTERNS: readonly RegExp[] = [
-  /\bworking on (?:this|it)\b/,
-  /\bworking on a (?:fix|pr)\b/,
-];
-
-/** Asking to take the issue counts as a claim even phrased as a question. */
-const PERMISSION_CLAIM_PATTERN = new RegExp(
-  String.raw`\b(?:can|may|could) i (?:work on|take) ${ISSUE_OBJECT}`,
-);
-
-/** Subjects/negations that make a "working on ..." clause a non-claim. */
-const NON_CLAIM_SUBJECTS =
-  /\b(?:anyone|anybody|someone|somebody|who|whoever|nobody|no[- ]?one|not)\b/;
-
-/** True when a single comment body claims the issue. */
-export function commentClaimsIssue(body: string): boolean {
-  const clauses = stripNonStatements(body)
+function statementClauses(text: string): string[] {
+  return text
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
+    .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(/^[ \t]*[-*] \[ \].*$/gm, " ")
+    .replace(/^[ \t]*>.*$/gm, " ")
+    .replace(/[‘’ʼ]/g, "'")
     .toLowerCase()
-    .split(/(?<=[.!?])|\n+/);
-  for (const clause of clauses) {
-    if (PERMISSION_CLAIM_PATTERN.test(clause)) return true;
-    if (clause.trimEnd().endsWith("?")) continue;
-    if (FIRST_PERSON_CLAIM_PATTERNS.some((p) => p.test(clause))) return true;
-    if (!OFFER_VETO.test(clause) && OFFER_PATTERNS.some((p) => p.test(clause)))
-      return true;
-    if (NON_CLAIM_SUBJECTS.test(clause)) continue;
-    if (GENERIC_WORKING_PATTERNS.some((p) => p.test(clause))) return true;
-  }
-  return false;
+    .split(/(?<=[.!?])|\n+/)
+    .map((clause) => clause.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+/** True when a single comment claims the issue. */
+export function commentClaimsIssue(comment: string): boolean {
+  return statementClauses(comment).some((clause) => {
+    if (COMMENT_REQUEST_PATTERNS.some((p) => p.test(clause))) return true;
+    if (clause.endsWith("?")) return false;
+    return (
+      COMMENT_CLAIM_PATTERNS.some((p) => p.test(clause)) ||
+      offersFix(clause) ||
+      saysWorkingOnIssue(clause)
+    );
+  });
+}
+
+/**
+ * True when the reporter claims the issue, or offers the fix, in its body.
+ * Stricter than commentClaimsIssue because a match is a hard skip: only
+ * first-person statements about "this" count, and a hedge ("..., but I don't
+ * know Rust") cancels them.
+ */
+export function bodyClaimsIssue(body: string): boolean {
+  return statementClauses(body).some((clause) => {
+    if (BODY_REQUEST_PATTERNS.some((p) => p.test(clause))) return true;
+    if (clause.endsWith("?")) return false;
+    return (
+      offersFix(clause) ||
+      (!OFFER_VETO.test(clause) &&
+        BODY_CLAIM_PATTERNS.some((p) => p.test(clause)))
+    );
+  });
 }
 
 /** A PR that will close the issue on merge, from GraphQL. */
@@ -476,7 +571,8 @@ export async function checkUserMergedPRsInRepo(
 
 /**
  * Check whether an issue has been claimed by another contributor
- * by scanning recent comments for claim phrases.
+ * by scanning recent comments for claim phrases. Comments by `username` are
+ * skipped: the user's own claim is not competition.
  */
 export async function checkNotClaimed(
   octokit: Octokit,
@@ -484,6 +580,7 @@ export async function checkNotClaimed(
   repo: string,
   issueNumber: number,
   commentCount: number,
+  username = "",
 ): Promise<CheckResult> {
   if (commentCount === 0) return { passed: true };
 
@@ -497,7 +594,10 @@ export async function checkNotClaimed(
     const lastPage = Math.max(1, Math.ceil(commentCount / PER_PAGE));
     const pagesToFetch = lastPage > 1 ? [lastPage - 1, lastPage] : [1];
 
-    const recentComments: Array<{ body?: string | null }> = [];
+    const recentComments: Array<{
+      body?: string | null;
+      user?: { login?: string } | null;
+    }> = [];
     for (const page of pagesToFetch) {
       const response = await octokit.issues.listComments({
         owner,
@@ -525,7 +625,9 @@ export async function checkNotClaimed(
       recentComments.push(...response.data);
     }
 
+    const me = username.toLowerCase();
     for (const comment of recentComments) {
+      if (me !== "" && comment.user?.login?.toLowerCase() === me) continue;
       if (commentClaimsIssue(comment.body || "")) {
         return { passed: false };
       }

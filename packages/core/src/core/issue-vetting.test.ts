@@ -78,7 +78,7 @@ vi.mock("./issue-eligibility.js", () => ({
   checkNotClaimed: vi.fn().mockResolvedValue({ passed: true }),
   checkUserMergedPRsInRepo: vi.fn().mockResolvedValue(0),
   analyzeRequirements: vi.fn(() => true),
-  commentClaimsIssue: vi.fn(() => false),
+  bodyClaimsIssue: vi.fn(() => false),
   // Imported by issue-graphql's merged-PR prefetch (#182) to build the cache
   // key it writes; keep it consistent with the real implementation's shape.
   mergedPRsCacheKey: (owner: string, repo: string) =>
@@ -421,8 +421,8 @@ describe("IssueVetter", () => {
     });
 
     it("does not treat the user's own offer in the body as a reporter claim", async () => {
-      const { commentClaimsIssue } = await import("./issue-eligibility.js");
-      vi.mocked(commentClaimsIssue).mockReturnValueOnce(true);
+      const { bodyClaimsIssue } = await import("./issue-eligibility.js");
+      vi.mocked(bodyClaimsIssue).mockReturnValueOnce(true);
       const vetter = makeVetter({ getGitHubUsername: vi.fn(() => "octocat") });
       const result = await vetter.vetIssue(VALID_ISSUE_URL, {
         prefetched: {
@@ -440,6 +440,13 @@ describe("IssueVetter", () => {
       expect(result.reasonsToSkip).not.toContain(
         "Reporter offered to send the fix",
       );
+    });
+
+    it("tells the claim check who the user is (#426)", async () => {
+      await makeVetter({ getGitHubUsername: vi.fn(() => "octocat") }).vetIssue(
+        VALID_ISSUE_URL,
+      );
+      expect(vi.mocked(checkNotClaimed).mock.lastCall?.[5]).toBe("octocat");
     });
 
     it("treats a prefetched closed core as skip (#169)", async () => {
