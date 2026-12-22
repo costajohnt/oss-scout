@@ -8,12 +8,7 @@
 import { Octokit } from "@octokit/rest";
 import { daysBetween } from "./utils.js";
 import { type ContributionGuidelines, type ProjectHealth } from "./types.js";
-import {
-  errorMessage,
-  getHttpStatusCode,
-  isRateLimitError,
-  rethrowIfFatal,
-} from "./errors.js";
+import { errorMessage, rethrowIfFatal } from "./errors.js";
 import { warn } from "./logger.js";
 import {
   getHttpCache,
@@ -21,7 +16,7 @@ import {
   cachedTimeBased,
   versionedCacheKey,
 } from "./http-cache.js";
-import { probeRepoFile } from "./probe-repo-file.js";
+import { probeContributingGuide } from "./probe-repo-file.js";
 
 const MODULE = "repo-health";
 
@@ -231,9 +226,8 @@ export async function checkProjectHealth(
 // ── Contribution guidelines ──
 
 /**
- * Fetch and parse CONTRIBUTING.md (or variants) from a GitHub repo.
- * Probes multiple paths in parallel: CONTRIBUTING.md, .github/CONTRIBUTING.md,
- * docs/CONTRIBUTING.md, contributing.md. Results are cached for CACHE_TTL_MS.
+ * Fetch and parse a repo's contribution guide, wherever GitHub finds it (see
+ * probeContributingGuide). Results are cached for CACHE_TTL_MS.
  */
 export async function fetchContributionGuidelines(
   octokit: Octokit,
@@ -272,56 +266,20 @@ async function fetchContributionGuidelinesUncached(
 ): Promise<ContributionGuidelines | undefined> {
   const cacheKey = `${owner}/${repo}`;
 
-  const filesToCheck = [
-    "CONTRIBUTING.md",
-    ".github/CONTRIBUTING.md",
-    "docs/CONTRIBUTING.md",
-    "contributing.md",
-  ];
-
-  // Probe all paths in parallel — take the first success in priority order.
-  // probeRepoFile rethrows 401/rate-limit, so those still surface here as
-  // rejected results for the pre-scan below; 404s and 5xx come back as a null
-  // text (the primitive warns on 5xx, so no extra warn is needed here).
-  const results = await Promise.allSettled(
-    filesToCheck.map((file) => probeRepoFile(octokit, owner, repo, file)),
+  const { text, transient } = await probeContributingGuide(
+    octokit,
+    owner,
+    repo,
   );
-
-  // Pre-scan: auth/rate-limit must propagate even if a faster probe succeeded —
-  // otherwise a path-restricted token that 401s on .github/CONTRIBUTING.md but
-  // wins on CONTRIBUTING.md would silently hide the auth misconfiguration.
-  for (const result of results) {
-    if (result.status !== "rejected") continue;
-    if (
-      getHttpStatusCode(result.reason) === 401 ||
-      isRateLimitError(result.reason)
-    ) {
-      throw result.reason;
-    }
-  }
-
-  for (const result of results) {
-    if (result.status === "fulfilled" && result.value.text) {
-      const guidelines = parseContributionGuidelines(result.value.text);
-      guidelinesCache.set(cacheKey, { guidelines, fetchedAt: Date.now() });
-      pruneCache();
-      return guidelines;
-    }
-  }
+  const guidelines = text ? parseContributionGuidelines(text) : undefined;
 
   // Cache the negative result too, unless a probe failed transiently (5xx,
   // network): a blip must not pin "no CONTRIBUTING" for an hour (audit L8).
-  const transient = results.some(
-    (r) => r.status === "fulfilled" && r.value.transient,
-  );
-  if (!transient) {
-    guidelinesCache.set(cacheKey, {
-      guidelines: undefined,
-      fetchedAt: Date.now(),
-    });
+  if (guidelines || !transient) {
+    guidelinesCache.set(cacheKey, { guidelines, fetchedAt: Date.now() });
     pruneCache();
   }
-  return undefined;
+  return guidelines;
 }
 
 // Word boundary matters: a bare substring check matches "class", "clang", etc.

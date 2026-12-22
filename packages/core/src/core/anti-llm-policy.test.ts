@@ -353,6 +353,23 @@ describe("fetchAndScanAntiLLMPolicy", () => {
     expect(result.sourceFile).toBeNull();
   });
 
+  it("reads the guide GitHub finds, such as an .rst or organisation default (#447)", async () => {
+    const octokit = makeMockOctokit({});
+    const graphql = vi.fn().mockResolvedValue({
+      repository: {
+        contributingGuidelines: {
+          body: "We accept human-authored only contributions.",
+        },
+      },
+    });
+    Object.assign(octokit, { graphql });
+    const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo");
+    expect(result).toMatchObject({
+      matched: true,
+      sourceFile: "CONTRIBUTING.md",
+    });
+  });
+
   // ── Caller-provided contributingText (deduplication) ────────────────
 
   it("uses caller-provided contributingText without fetching CONTRIBUTING.md", async () => {

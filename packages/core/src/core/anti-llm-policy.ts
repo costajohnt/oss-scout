@@ -11,7 +11,7 @@
 import { Octokit } from "@octokit/rest";
 import { getHttpStatusCode, isRateLimitError } from "./errors.js";
 import { getHttpCache, versionedCacheKey } from "./http-cache.js";
-import { probeRepoFile } from "./probe-repo-file.js";
+import { probeContributingGuide, probeRepoFile } from "./probe-repo-file.js";
 import type { AntiLLMPolicyResult, AntiLLMPolicySourceFile } from "./types.js";
 
 /** TTL for cached anti-LLM policy scan results (1 hour). Policy docs change rarely. */
@@ -85,12 +85,8 @@ const SOURCE_FILE_FAMILIES: ReadonlyArray<{
 }> = [
   {
     canonical: "CONTRIBUTING.md",
-    paths: [
-      "CONTRIBUTING.md",
-      ".github/CONTRIBUTING.md",
-      "docs/CONTRIBUTING.md",
-      "contributing.md",
-    ],
+    // Found by probeContributingGuide, not by path.
+    paths: [],
   },
   {
     canonical: "CODE_OF_CONDUCT.md",
@@ -212,12 +208,15 @@ export async function fetchAndScanAntiLLMPolicy(
     let text: string | null;
     let hadTransientFailure = false;
 
-    if (
-      family.canonical === "CONTRIBUTING.md" &&
-      options?.contributingText !== undefined
-    ) {
-      // Use caller-provided text. null = known absent, string = use directly.
-      text = options.contributingText;
+    if (family.canonical === "CONTRIBUTING.md") {
+      if (options?.contributingText !== undefined) {
+        // Use caller-provided text. null = known absent, string = use directly.
+        text = options.contributingText;
+      } else {
+        const guide = await probeContributingGuide(octokit, owner, repo);
+        text = guide.text;
+        hadTransientFailure = guide.transient;
+      }
     } else {
       ({ text, hadTransientFailure } = await fetchFamilyText(
         octokit,

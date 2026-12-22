@@ -126,7 +126,7 @@ Each issue is checked against 6 signals in parallel:
 | Claimed | Assigned to someone else, or "I'm working on this" in comments | Assignees, comment text scanning |
 | Project health | Is the repo active and maintained? | Commit history, stars, forks |
 | Clear requirements | Can you actually implement this? | Body analysis (steps, code blocks, keywords) |
-| Contribution guidelines | Branch naming, test framework, CLA | CONTRIBUTING.md probing |
+| Contribution guidelines | Branch naming, test framework, CLA | GitHub's contribution guide lookup (any extension, organisation default) |
 | Your merge history | Have your PRs been merged here before? | Search API (cached) |
 
 ## Vetting Workflow

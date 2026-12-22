@@ -268,6 +268,60 @@ describe("fetchContributionGuidelines", () => {
     expect(guidelines!.linter).toBe("ESLint");
   });
 
+  describe("GitHub's own guide lookup (#447)", () => {
+    const octokitWith = (graphql: ReturnType<typeof vi.fn>) => {
+      const getContent = vi
+        .fn()
+        .mockRejectedValue(Object.assign(new Error("x"), { status: 404 }));
+      return {
+        octokit: { graphql, repos: { getContent } } as unknown as Octokit,
+        getContent,
+      };
+    };
+
+    it("uses the guide it returns, without probing paths", async () => {
+      const { octokit, getContent } = octokitWith(
+        vi.fn().mockResolvedValue({
+          repository: { contributingGuidelines: { body: "Use eslint." } },
+        }),
+      );
+      const g = await fetchContributionGuidelines(octokit, "gql", "found");
+      expect(g?.linter).toBe("ESLint");
+      expect(getContent).not.toHaveBeenCalled();
+    });
+
+    it("trusts it when there is no guide, and caches that", async () => {
+      const graphql = vi
+        .fn()
+        .mockResolvedValue({ repository: { contributingGuidelines: null } });
+      const { octokit, getContent } = octokitWith(graphql);
+      for (let i = 0; i < 2; i++) {
+        expect(
+          await fetchContributionGuidelines(octokit, "gql", "absent"),
+        ).toBeUndefined();
+      }
+      expect(graphql).toHaveBeenCalledTimes(1);
+      expect(getContent).not.toHaveBeenCalled();
+    });
+
+    it("probes the common paths when it fails, but not on a dead token", async () => {
+      const failing = octokitWith(vi.fn().mockRejectedValue(new Error("502")));
+      await fetchContributionGuidelines(failing.octokit, "gql", "failing");
+      expect(failing.getContent).toHaveBeenCalledTimes(4);
+
+      const dead = octokitWith(
+        vi
+          .fn()
+          .mockRejectedValue(
+            Object.assign(new Error("Unauthorized"), { status: 401 }),
+          ),
+      );
+      await expect(
+        fetchContributionGuidelines(dead.octokit, "gql", "dead"),
+      ).rejects.toThrow("Unauthorized");
+    });
+  });
+
   it("extracts a branch-naming convention from a quoted pattern", async () => {
     const content =
       "# Contributing\n\nBranches should be named `feature/short-description`.";
