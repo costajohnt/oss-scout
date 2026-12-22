@@ -806,6 +806,51 @@ describe("commentClaimsIssue: false and missed claims (#425, #426)", () => {
   });
 });
 
+describe("commentClaimsIssue: negation, questions and bot commands", () => {
+  it.each([
+    "I don't think I will work on this",
+    "I'm not sure I can take this on",
+    "I doubt I'll fix this soon",
+    "I never said I'd like to work on this",
+    "I'll fix the title of this issue.",
+    "I'll fix the issue template",
+    "I can take the screenshots if you need them",
+    "I was working on this but gave up, feel free to take it",
+    "This was assigned to me but I won't get to it",
+    "Just write `I'll take this` and we will assign you",
+    'Comments like "I want to work on this" are not needed',
+    "Comments like “please assign me” are not needed",
+    "~~~\nI'll take this\n~~~",
+    "+ [ ] I'll take this",
+    "Is anyone working on this??",
+    "Please assign me the correct role when I log in through SSO.",
+  ])("does not claim: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(false);
+  });
+
+  it.each([
+    "I'll be working on this",
+    "I will be working on this issue this week",
+    "I'm interested in working on this",
+    "I'd be interested in working on this issue",
+    "I'd like to take this up",
+    "I'll start working on this tonight",
+    "I am planning on working on this",
+    "I'd like to start working on this",
+    "We are working on this internally",
+    "I'd like to work on this issue, is it available?",
+    "I'd like to work on this. Is that ok??",
+    "If you're not on it, I'll take this",
+    "If not I'll take this",
+    "I'm not a maintainer but I can take this",
+    "Please assign me to this issue",
+    "/take",
+    "@zulipbot claim",
+  ])("claims: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(true);
+  });
+});
+
 // GitHub allows 65,536 characters in a body or comment, written by anyone.
 describe("text matchers stay fast on hostile input (#444)", () => {
   const units = [
@@ -829,6 +874,18 @@ describe("text matchers stay fast on hostile input (#444)", () => {
     "working on a ",
     "please assign ",
     "happy to open a ",
+    '"',
+    "“",
+    "~~~",
+    "+ [ ",
+    "?",
+    "?!",
+    ": ",
+    "i'll fix the a b ",
+    "i don't , i'll fix ",
+    "i'll take this a",
+    "not ",
+    "i'm currently working on a pr for ",
   ];
   it.each([
     ["commentClaimsIssue", commentClaimsIssue],
@@ -878,6 +935,18 @@ describe("bodyClaimsIssue", () => {
     "If someone is working on this, I can test.",
     "PRs welcome.",
     "- [ ] I'm willing to submit a PR",
+    "1. [ ] I'm willing to submit a PR",
+    "+ [ ] I'm willing to submit a PR",
+    "~~~\nI'd like to work on this.\n~~~",
+    "For now I'll fix it by pinning lodash to 4.17.20.",
+    "I will fix it locally with a patch in the meantime.",
+    "I would like to handle this in my middleware.",
+    "Please assign me the correct role when I log in through SSO.",
+    "Can I be assigned a role that sees this page?",
+    "As a user, I'd like to pick it up from the queue.",
+    "I am willing to submit a PR: No",
+    "I can open a PR in the UI and the page 404s",
+    "The editor freezes when I'm working on this.",
   ])("does not claim: %s", (body) => {
     expect(bodyClaimsIssue(body)).toBe(false);
   });
@@ -892,6 +961,10 @@ describe("bodyClaimsIssue", () => {
     "- [x] I'm willing to submit a PR",
     "Can I work on this?",
     "Please assign this to me.",
+    "Please assign me this issue.",
+    "I'm working on this.",
+    "I am currently working on a PR for this.",
+    "I'd like to work on this, is that ok?",
   ])("claims: %s", (body) => {
     expect(bodyClaimsIssue(body)).toBe(true);
   });
