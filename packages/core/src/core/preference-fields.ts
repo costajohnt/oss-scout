@@ -169,7 +169,10 @@ export function applyPreferenceField(
   key: string,
   value: string,
 ): ScoutPreferences {
-  const field = FIELD_CONFIGS[key];
+  // hasOwn: "__proto__" and "toString" are not preferences (#453).
+  const field = Object.hasOwn(FIELD_CONFIGS, key)
+    ? FIELD_CONFIGS[key]
+    : undefined;
   if (!field) {
     throw new ValidationError(
       `Unknown config key: "${key}". Valid keys: ${SORTED_PREFERENCE_KEYS.join(", ")}`,

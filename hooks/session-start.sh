@@ -50,10 +50,13 @@ if [ ! -f "$BUNDLE" ]; then
 fi
 
 # --- Step 3: Check for updates (every 6 hours) ---
-LAST_CHECK="${HOME}/.oss-scout/.last-update-check"
+DATA_DIR="${HOME:-}/.oss-scout"
+LAST_CHECK="${DATA_DIR}/.last-update-check"
 CURRENT=$(node -e "console.log(require('${PLUGIN_ROOT}/packages/core/package.json').version)" 2>/dev/null || echo "")
 
-if [ -n "$CURRENT" ]; then
+# Optional: without a writable HOME there is nowhere to note the check, so skip
+# it rather than fail the hook (#453).
+if [ -n "$CURRENT" ] && [ -n "${HOME:-}" ]; then
   should_check=false
   if [ ! -f "$LAST_CHECK" ]; then
     should_check=true
@@ -61,8 +64,11 @@ if [ -n "$CURRENT" ]; then
     should_check=true
   fi
 
-  if [ "$should_check" = true ]; then
-    mkdir -p "${HOME}/.oss-scout"
+  # The folder is private to the user, like the core's getDataDir (#434).
+  if [ "$should_check" = true ] \
+    && mkdir -p "$DATA_DIR" 2>/dev/null \
+    && { chmod 700 "$DATA_DIR" 2>/dev/null || true; } \
+    && [ -w "$DATA_DIR" ]; then
     # release-please cuts per-component tags (core-vX, mcp-server-vY) and
     # the releases API is publish-date ordered, not version ordered, so
     # take the semver max of the core releases specifically (#146)
@@ -70,7 +76,7 @@ if [ -n "$CURRENT" ]; then
     # Fully anchored: the tag text comes from the releases API, so accept
     # only a bare semver — nothing after the last number (#316).
     if [ -n "$LATEST" ] && echo "$LATEST" | grep -qE '^[0-9]+(\.[0-9]+)+$'; then
-      touch "$LAST_CHECK"
+      touch "$LAST_CHECK" 2>/dev/null || true
       # Nag only when the release is strictly newer than the local version;
       # inequality alone nagged users running ahead of the latest release
       newest=$(printf '%s\n%s\n' "$CURRENT" "$LATEST" | sort -V | tail -1)
