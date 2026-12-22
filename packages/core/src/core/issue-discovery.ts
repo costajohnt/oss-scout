@@ -175,7 +175,7 @@ function buildIssueFilter(
       }
       if (config.aiBlocklisted.has(repoLower)) return false;
       if (config.lowScoringRepos.has(repoLower)) return false;
-      if (config.skippedUrls.has(item.html_url)) return false;
+      if (config.skippedUrls.has(item.html_url.toLowerCase())) return false;
       // An unparseable updated_at (the adapters map a missing timestamp to
       // "") makes daysBetween return NaN, and NaN > maxAgeDays is false — so
       // undated issues sailed through the staleness filter (#289). Treat an
@@ -978,7 +978,9 @@ export class IssueDiscovery {
       ),
       aiBlocklisted,
       lowScoringRepos,
-      skippedUrls: options.skippedUrls ?? new Set<string>(),
+      skippedUrls: new Set(
+        [...(options.skippedUrls ?? [])].map((u) => u.toLowerCase()),
+      ),
       now: new Date(),
       includeDocIssues: config.includeDocIssues ?? true,
       complexRepos: new Set(

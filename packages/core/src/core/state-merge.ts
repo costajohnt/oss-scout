@@ -4,6 +4,8 @@
  */
 
 import { isDeepStrictEqual } from "util";
+import { calculateRepoScore } from "./issue-scoring.js";
+import { extractRepoFromUrl } from "./utils.js";
 import { ScoutPreferencesSchema, ScoutStateSchema } from "./schemas.js";
 import type {
   ScoutPreferences,
@@ -25,9 +27,12 @@ export type TombstoneList =
   | "expired-skips"
   | "vetter-skips";
 
-/** One deletion is kept per list and URL. */
+/**
+ * One deletion is kept per list and URL. GitHub ignores case in owner and repo
+ * names, so skips and deletions compare URLs in lower case (#440).
+ */
 export function tombstoneKey(list: string | undefined, url: string): string {
-  return `${list ?? "saved"} ${url}`;
+  return `${list ?? "saved"} ${url.toLowerCase()}`;
 }
 
 /**
@@ -195,7 +200,11 @@ const MERGE_RULES: {
       remote.preferencesUpdatedAt,
     ),
   repoScores: (local, remote) =>
-    mergeRepoScores(local.repoScores, remote.repoScores),
+    withoutDoubleCounts(
+      mergeRepoScores(local.repoScores, remote.repoScores),
+      local,
+      remote,
+    ),
   starredRepos: mergeStarredRepos,
   starredReposLastFetched: (local, remote) =>
     pickFresherTimestamp(
@@ -203,7 +212,16 @@ const MERGE_RULES: {
       remote.starredReposLastFetched,
     ),
   mergedPRs: (local, remote) => unionByUrl(local.mergedPRs, remote.mergedPRs),
-  closedPRs: (local, remote) => unionByUrl(local.closedPRs, remote.closedPRs),
+  // Closed, reopened and merged is merged, also when the other side still has
+  // the earlier closure (#440).
+  closedPRs: (local, remote) => {
+    const mergedUrls = new Set(
+      [...local.mergedPRs, ...remote.mergedPRs].map((p) => p.url),
+    );
+    return unionByUrl(local.closedPRs, remote.closedPRs).filter(
+      (p) => !mergedUrls.has(p.url),
+    );
+  },
   // A resolved PR must never reappear as open. openPRs removals carry no
   // tombstone, so the plain union resurrected PRs that sync had just
   // recorded as merged/closed — in local mode this meant openPRs could
@@ -225,7 +243,7 @@ const MERGE_RULES: {
     // invariant). Enforce it after the merge so a remote copy can't resurrect
     // a now-skipped result into the saved list (#117).
     const skippedUrls = new Set(
-      mergeSkippedIssues(local, remote).map((s) => s.url),
+      mergeSkippedIssues(local, remote).map((s) => s.url.toLowerCase()),
     );
     const isDeleted = deletionCheck(local, remote);
     return mergeSavedResults(
@@ -233,7 +251,7 @@ const MERGE_RULES: {
       remote.savedResults ?? [],
     ).filter(
       (r) =>
-        !skippedUrls.has(r.issueUrl) &&
+        !skippedUrls.has(r.issueUrl.toLowerCase()) &&
         !isDeleted("saved", r.issueUrl, r.lastSeenAt),
     );
   },
@@ -319,6 +337,41 @@ function mergeSearchRotation(
     : localRotation;
 }
 
+/**
+ * Recount repos where a PR is closed in one place and merged in another. The
+ * winning score may predate the merge, or come from a state written before
+ * #440 that counted such a PR twice.
+ */
+function withoutDoubleCounts(
+  scores: Record<string, RepoScore>,
+  local: ScoutState,
+  remote: ScoutState,
+): Record<string, RepoScore> {
+  const mergedPRs = unionByUrl(local.mergedPRs, remote.mergedPRs);
+  const mergedUrls = new Set(mergedPRs.map((p) => p.url));
+  const closedPRs = unionByUrl(local.closedPRs, remote.closedPRs);
+  const repoOf = (p: { url: string }) => extractRepoFromUrl(p.url);
+  const repos = new Set(
+    closedPRs.filter((p) => mergedUrls.has(p.url)).map(repoOf),
+  );
+  for (const repo of repos) {
+    if (!repo || !scores[repo]) continue;
+    const recounted = {
+      ...scores[repo],
+      // A host can report merges it did not record one by one.
+      mergedPRCount: Math.max(
+        scores[repo].mergedPRCount,
+        mergedPRs.filter((p) => repoOf(p) === repo).length,
+      ),
+      closedWithoutMergeCount: closedPRs.filter(
+        (p) => repoOf(p) === repo && !mergedUrls.has(p.url),
+      ).length,
+    };
+    scores[repo] = { ...recounted, score: calculateRepoScore(recounted) };
+  }
+  return scores;
+}
+
 function mergeRepoScores(
   local: Record<string, RepoScore>,
   remote: Record<string, RepoScore>,
@@ -377,9 +430,21 @@ function mergeSavedResults(
   for (const item of local) merged.set(item.issueUrl, item);
   for (const item of remote) {
     const existing = merged.get(item.issueUrl);
-    if (!existing || item.lastSeenAt > existing.lastSeenAt) {
+    if (!existing) {
       merged.set(item.issueUrl, item);
+      continue;
     }
+    const [newer, older] =
+      item.lastSeenAt > existing.lastSeenAt
+        ? [item, existing]
+        : [existing, item];
+    // Only vet-list records a status, so the newer copy may not have one.
+    merged.set(
+      item.issueUrl,
+      newer.lastStatus || !older.lastStatus
+        ? newer
+        : { ...newer, lastStatus: older.lastStatus },
+    );
   }
   return [...merged.values()];
 }
@@ -428,13 +493,14 @@ function mergeSkippedIssues(
     ) {
       continue;
     }
-    const existing = merged.get(item.url);
+    const key = item.url.toLowerCase();
+    const existing = merged.get(key);
     const rankGain = existing ? skipRank(item) - skipRank(existing) : 1;
     if (
       rankGain > 0 ||
       (rankGain === 0 && item.skippedAt > existing!.skippedAt)
     ) {
-      merged.set(item.url, item);
+      merged.set(key, item);
     }
   }
   return [...merged.values()];

@@ -387,3 +387,66 @@ describe("deletions and permanence in the skip list (#445)", () => {
     );
   });
 });
+
+describe("mergeStates with smaller state bugs (#440)", () => {
+  it("corrects a stored score that counted one PR as closed and merged", () => {
+    const pr = (n: number) => ({
+      url: `https://github.com/o/r/pull/${n}`,
+      title: "t",
+    });
+    const doubled = makeState({
+      mergedPRs: [{ ...pr(1), mergedAt: "2026-06-02T00:00:00Z" }],
+      closedPRs: [
+        { ...pr(1), closedAt: "2026-06-01T00:00:00Z" },
+        { ...pr(2), closedAt: "2026-06-01T00:00:00Z" },
+      ],
+      repoScores: {
+        "o/r": makeScore({ score: 4, closedWithoutMergeCount: 2 }),
+      },
+    });
+    const once = mergeStates(doubled, makeState());
+    // Merging with the uncorrected copy again must not undo or repeat it.
+    for (const merged of [
+      once,
+      mergeStates(once, doubled),
+      mergeStates(doubled, once),
+      mergeStates(once, once),
+    ]) {
+      expect(merged.closedPRs.map((p) => p.url)).toEqual([pr(2).url]);
+      expect(merged.repoScores["o/r"]).toMatchObject({
+        score: 5,
+        mergedPRCount: 1,
+        closedWithoutMergeCount: 1,
+      });
+    }
+  });
+
+  it("keeps a lastStatus the newer copy of a result lacks", () => {
+    const result = (lastSeenAt: string, lastStatus?: string) => ({
+      issueUrl: "https://github.com/o/r/issues/1",
+      repo: "o/r",
+      number: 1,
+      title: "t",
+      labels: [],
+      recommendation: "approve",
+      viabilityScore: 80,
+      searchPriority: "normal",
+      firstSeenAt: "2026-06-01T00:00:00Z",
+      lastSeenAt,
+      lastScore: 80,
+      lastStatus,
+    });
+    const vetted = makeState({
+      savedResults: [result("2026-06-01T00:00:00Z", "claimed")],
+    });
+    const seen = makeState({ savedResults: [result("2026-06-02T00:00:00Z")] });
+    for (const merged of [
+      mergeStates(vetted, seen),
+      mergeStates(seen, vetted),
+    ]) {
+      expect(merged.savedResults).toMatchObject([
+        { lastSeenAt: "2026-06-02T00:00:00Z", lastStatus: "claimed" },
+      ]);
+    }
+  });
+});

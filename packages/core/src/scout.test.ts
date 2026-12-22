@@ -29,6 +29,7 @@ vi.mock("./core/local-state.js", async (importOriginal) => {
   return {
     ...actual,
     loadLocalState: vi.fn(() => localStateStore.current),
+    readLocalState: vi.fn(() => localStateStore.current),
     saveLocalState: vi.fn((s: unknown) => {
       localStateStore.current = s;
     }),
@@ -146,6 +147,63 @@ describe("createScout", () => {
     const saved = localStateStore.current as ScoutState;
     expect(saved.openPRs.find((p) => p.url === url)).toBeUndefined();
     expect(saved.mergedPRs.find((p) => p.url === url)).toBeDefined();
+  });
+
+  describe("reloadLocal (#440)", () => {
+    const fromCli = () =>
+      ScoutStateSchema.parse({
+        version: 1,
+        preferences: { minStars: 777 },
+        preferencesUpdatedAt: "2026-06-02T00:00:00.000Z",
+      });
+
+    it("picks up a setting another process saved", async () => {
+      const scout = await createScout({ githubToken: "t" });
+      localStateStore.current = fromCli();
+      scout.reloadLocal();
+      expect(scout.getPreferences().minStars).toBe(777);
+      expect(scout.isDirty()).toBe(false);
+    });
+
+    it("keeps changes that are not saved yet", async () => {
+      const scout = await createScout({ githubToken: "t" });
+      scout.updatePreferences({ languages: ["go"] });
+      scout.skipIssue("https://github.com/o/r/issues/1");
+      localStateStore.current = fromCli();
+
+      scout.reloadLocal();
+
+      expect(scout.getPreferences()).toMatchObject({
+        minStars: 777,
+        languages: ["go"],
+      });
+      expect(scout.getSkippedIssues()).toHaveLength(1);
+      expect(scout.isDirty()).toBe(true);
+    });
+
+    it("keeps the loaded state when the file is gone or unreadable", async () => {
+      localStateStore.current = fromCli();
+      const scout = await createScout({ githubToken: "t" });
+      const { readLocalState } = await import("./core/local-state.js");
+      vi.mocked(readLocalState).mockReturnValueOnce(null);
+      scout.reloadLocal();
+      vi.mocked(readLocalState).mockImplementationOnce(() => {
+        throw new Error("EACCES");
+      });
+      scout.reloadLocal();
+      expect(scout.getPreferences().minStars).toBe(777);
+    });
+
+    it("leaves a caller-owned state alone", async () => {
+      const scout = await createScout({
+        githubToken: "t",
+        persistence: "provided",
+        initialState: makeState(),
+      });
+      localStateStore.current = fromCli();
+      scout.reloadLocal();
+      expect(scout.getPreferences().minStars).toBe(50);
+    });
   });
 
   it("creates instance with provided state", async () => {
@@ -813,6 +871,107 @@ describe("OssScout", () => {
         expect(state.skippedIssues).toHaveLength(1);
         expect(state.skippedIssues[0].permanent).toBe(true);
         expect(state.skippedIssues[0].reason).toBeUndefined();
+      }
+    });
+  });
+
+  describe("smaller state bugs (#440)", () => {
+    const url = "https://github.com/o/r/issues/1";
+
+    it("saving a result again keeps lastStatus and unknown fields", () => {
+      const saved = {
+        issueUrl: url,
+        repo: "o/r",
+        number: 1,
+        title: "old",
+        labels: [],
+        recommendation: "approve" as const,
+        viabilityScore: 80,
+        searchPriority: "normal" as const,
+        firstSeenAt: "2026-06-01T00:00:00.000Z",
+        lastSeenAt: "2026-06-01T00:00:00.000Z",
+        lastScore: 80,
+        horizon: "quick-win" as const,
+        lastStatus: "still_available" as const,
+        futureField: 1,
+      };
+      const before = makeState({ savedResults: [saved] });
+      const scout = new OssScout("t", structuredClone(before));
+
+      scout.saveResults([
+        {
+          issue: { url, repo: "o/r", number: 1, title: "new", labels: [] },
+          recommendation: "approve",
+          reasonsToSkip: [],
+          viabilityScore: 90,
+          searchPriority: "normal",
+        } as unknown as IssueCandidate,
+      ]);
+
+      expect(scout.getSavedResults()).toMatchObject([
+        {
+          title: "new",
+          viabilityScore: 90,
+          firstSeenAt: saved.firstSeenAt,
+          horizon: "quick-win",
+          lastStatus: "still_available",
+          futureField: 1,
+        },
+      ]);
+    });
+
+    it("treats differently-cased URLs as the same skip", () => {
+      const other = "https://github.com/O/R/issues/1";
+      const scout = new OssScout("t", makeState());
+      expect(scout.skipIssue(other)).toBe(true);
+      expect(scout.skipIssue(url)).toBe(false);
+      expect(scout.getSkippedIssues()).toHaveLength(1);
+
+      scout.unskipIssue(url);
+      expect(scout.getSkippedIssues()).toEqual([]);
+      const merged = mergeStates(
+        scout.getState(),
+        makeState({
+          skippedIssues: [
+            {
+              url: other,
+              repo: "O/R",
+              number: 1,
+              title: "",
+              skippedAt: "2026-06-01T00:00:00.000Z",
+              permanent: true,
+            },
+          ],
+        }),
+      );
+      expect(merged.skippedIssues).toEqual([]);
+    });
+
+    it("counts a PR that was closed, reopened and merged only as merged", () => {
+      const pr = {
+        url: "https://github.com/o/r/pull/1",
+        title: "t",
+        repo: "o/r",
+      };
+      const scout = new OssScout("t", makeState());
+      scout.recordClosedPR({ ...pr, closedAt: "2026-06-01T00:00:00Z" });
+      const whileClosed = structuredClone(scout.getState());
+      scout.recordOpenPR({ ...pr, openedAt: "2026-06-02T00:00:00Z" });
+      scout.recordMergedPR({ ...pr, mergedAt: "2026-06-03T00:00:00Z" });
+
+      for (const state of [
+        scout.getState(),
+        mergeStates(scout.getState(), whileClosed),
+        mergeStates(whileClosed, scout.getState()),
+      ]) {
+        expect(state.mergedPRs).toHaveLength(1);
+        expect(state.closedPRs).toEqual([]);
+        expect(state.openPRs).toEqual([]);
+        expect(state.repoScores["o/r"]).toMatchObject({
+          score: 6,
+          mergedPRCount: 1,
+          closedWithoutMergeCount: 0,
+        });
       }
     });
   });

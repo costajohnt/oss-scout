@@ -5,6 +5,7 @@ import { registerResources } from "./resources.js";
 
 function createMockScout(overrides: Partial<OssScout> = {}): OssScout {
   return {
+    reloadLocal: vi.fn(),
     getPreferences: vi.fn().mockReturnValue({
       languages: ["typescript"],
       minStars: 50,
@@ -99,12 +100,16 @@ describe("registerResources", () => {
 
   it("reads reflect live scout state, not a boot-time snapshot", async () => {
     // Resources must call through on every read; a captured snapshot would
-    // go stale as tools mutate the scout between reads.
+    // go stale as tools mutate the scout between reads. Each read also picks
+    // up what the CLI saved (#440).
     const read = getResourceHandler(server, "results");
     await read();
     vi.mocked(scout.getSavedResults).mockReturnValue([]);
     const { contents } = await read();
     expect(JSON.parse(contents[0].text)).toEqual([]);
     expect(scout.getSavedResults).toHaveBeenCalledTimes(2);
+    await getResourceHandler(server, "config")();
+    await getResourceHandler(server, "scores")();
+    expect(scout.reloadLocal).toHaveBeenCalledTimes(4);
   });
 });

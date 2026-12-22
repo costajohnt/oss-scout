@@ -58,7 +58,11 @@ import type {
 } from "./core/gist-state-store.js";
 import { getOctokit } from "./core/github.js";
 import type { Octokit } from "@octokit/rest";
-import { loadLocalState, saveLocalState } from "./core/local-state.js";
+import {
+  loadLocalState,
+  readLocalState,
+  saveLocalState,
+} from "./core/local-state.js";
 import { warn, setLogLevel } from "./core/logger.js";
 import { extractRepoFromUrl, parseGitHubUrl } from "./core/utils.js";
 import {
@@ -69,6 +73,7 @@ import {
   ValidationError,
 } from "./core/errors.js";
 import { getHttpCache } from "./core/http-cache.js";
+import { calculateRepoScore } from "./core/issue-scoring.js";
 
 /** Vetter skip reasons that come from the existing-PR check. */
 const LINKED_PR_SKIP_REASON =
@@ -743,17 +748,27 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
 
   /**
    * Record that a PR was merged in this repo.
-   * Updates the merged PRs list and recalculates the repo score.
+   * Updates the merged PRs list and recalculates the repo score. The PR may
+   * have been closed and reopened before, so earlier records of it are
+   * dropped, or it would count as both merged and closed (#440).
    */
   recordMergedPR(pr: MergedPRRecord): void {
     const existing = this.state.mergedPRs ?? [];
+    const closed = this.state.closedPRs ?? [];
+    const open = this.state.openPRs ?? [];
+    const isOther = (p: { url: string }) => p.url !== pr.url;
     // Deduplicate by URL
-    if (existing.some((p) => p.url === pr.url)) return;
+    const isNew = existing.every(isOther);
+    if (!isNew && closed.every(isOther) && open.every(isOther)) return;
 
-    this.state.mergedPRs = [
-      ...existing,
-      { url: pr.url, title: pr.title, mergedAt: pr.mergedAt },
-    ];
+    if (isNew) {
+      this.state.mergedPRs = [
+        ...existing,
+        { url: pr.url, title: pr.title, mergedAt: pr.mergedAt },
+      ];
+    }
+    this.state.closedPRs = closed.filter(isOther);
+    this.state.openPRs = open.filter(isOther);
     this.updateRepoScoreFromPRs(pr.repo);
     this.dirty = true;
   }
@@ -888,7 +903,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     };
 
     // Recalculate score
-    updated.score = this.calculateScore(updated);
+    updated.score = calculateRepoScore(updated);
     this.state.repoScores[repo] = updated;
     this.dirty = true;
   }
@@ -931,7 +946,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     );
 
     const skips = new Map(
-      (this.state.skippedIssues ?? []).map((s) => [s.url, s]),
+      (this.state.skippedIssues ?? []).map((s) => [s.url.toLowerCase(), s]),
     );
     const overturned = new Set<string>();
 
@@ -956,11 +971,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         });
         continue;
       }
-      const skip = skips.get(c.issue.url);
+      const skip = skips.get(c.issue.url.toLowerCase());
       if (skip && isManualSkip(skip)) continue;
-      if (skip) overturned.add(c.issue.url);
+      if (skip) overturned.add(c.issue.url.toLowerCase());
       const prev = existing.get(c.issue.url);
       existing.set(c.issue.url, {
+        // Keeps lastStatus, which only vet-list sets, and unknown keys (#440).
+        ...prev,
         issueUrl: c.issue.url,
         repo: c.issue.repo,
         number: c.issue.number,
@@ -972,14 +989,14 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         firstSeenAt: prev?.firstSeenAt ?? now,
         lastSeenAt: now,
         lastScore: c.viabilityScore,
-        horizon: "horizon" in c ? c.horizon : undefined,
+        horizon: ("horizon" in c ? c.horizon : undefined) ?? prev?.horizon,
       });
     }
 
     this.state.savedResults = [...existing.values()];
     if (overturned.size > 0) {
       this.state.skippedIssues = this.getSkippedIssues().filter(
-        (s) => !overturned.has(s.url),
+        (s) => !overturned.has(s.url.toLowerCase()),
       );
       this.addTombstones("vetter-skips", [...overturned]);
     }
@@ -1045,7 +1062,8 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     const permanent = metadata?.permanent ?? true;
     const reason = metadata?.reason;
     const skippedAt = new Date().toISOString();
-    const hit = existing.find((s) => s.url === url);
+    const key = url.toLowerCase();
+    const hit = existing.find((s) => s.url.toLowerCase() === key);
     if (hit) {
       // Upgrade a transient entry to permanent if a terminal reason is seen
       // later (e.g., issue gets closed after a closed-competing-PR skip was
@@ -1082,7 +1100,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     // skipped URL into the saved list (#117).
     if (this.state.savedResults) {
       this.state.savedResults = this.state.savedResults.filter(
-        (r) => r.issueUrl !== url,
+        (r) => r.issueUrl.toLowerCase() !== key,
       );
     }
     this.dirty = true;
@@ -1101,8 +1119,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    */
   unskipIssue(url: string): void {
     const before = (this.state.skippedIssues ?? []).length;
+    const key = url.toLowerCase();
     this.state.skippedIssues = (this.state.skippedIssues ?? []).filter(
-      (s) => s.url !== url,
+      (s) => s.url.toLowerCase() !== key,
     );
     if (this.state.skippedIssues.length < before)
       this.addTombstones("skipped", [url]);
@@ -1179,6 +1198,23 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   }
 
   /**
+   * Pick up what other processes saved to ~/.oss-scout/state.json, keeping
+   * changes not yet saved here (#440). For a long-lived local-mode scout; does
+   * nothing in the other modes. A missing or unreadable file leaves the state
+   * as it is.
+   */
+  reloadLocal(): void {
+    if (!this.persistLocal) return;
+    try {
+      const saved = readLocalState();
+      if (!saved) return;
+      this.state = this.dirty ? mergeStates(this.state, saved) : saved;
+    } catch (err) {
+      warn("scout", `State was not reloaded: ${errorMessage(err)}`);
+    }
+  }
+
+  /**
    * Push pending changes to the persistence layer.
    * Pushes to gist if gist persistence is configured.
    */
@@ -1234,26 +1270,5 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
               .sort((a, b) => b.mergedAt.localeCompare(a.mergedAt))[0]?.mergedAt
           : undefined,
     });
-  }
-
-  /**
-   * Calculate repo score from observed data.
-   * base 5, +1 per merged PR (max +3), -1 per closed-without-merge (max -3),
-   * +1 active maintainers, -2 hostile comments, clamped to [1, 10].
-   *
-   * `isResponsive` is intentionally NOT scored (#167): nothing in oss-scout
-   * ever computes it, so awarding +1 for it was dead weight that the
-   * now-computed `hasActiveMaintainers` signal already covers as the activity
-   * proxy. The field is retained on RepoSignals for backward compatibility but
-   * no longer affects the score. With the current signals the reachable range
-   * is [1, 9]; the upper clamp stays as defensive hygiene.
-   */
-  private calculateScore(repoScore: RepoScore): number {
-    let score = 5;
-    score += Math.min(repoScore.mergedPRCount, 3);
-    score -= Math.min(repoScore.closedWithoutMergeCount, 3);
-    if (repoScore.signals.hasActiveMaintainers) score += 1;
-    if (repoScore.signals.hasHostileComments) score -= 2;
-    return Math.max(1, Math.min(10, score));
   }
 }

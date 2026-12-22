@@ -50,6 +50,10 @@ function withTimeout<T>(
   return Promise.race([promise, timer]).finally(() => clearTimeout(timeoutId!));
 }
 
+/**
+ * Every tool starts with scout.reloadLocal(): the CLI may have changed
+ * state.json since the server started or last saved (#440).
+ */
 export function registerTools(server: McpServer, scout: OssScout): void {
   server.tool(
     "search",
@@ -120,6 +124,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
       boostIssueTypes,
       diversityRatio,
     }) => {
+      scout.reloadLocal();
       try {
         // Validate each CSV entry with a readable error instead of letting a
         // raw ZodError string reach the model (#295).
@@ -209,6 +214,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         .describe("Quick-wins/bigger-bets split ratio (default 0.6)"),
     },
     async ({ maxResults, anchorThreshold, splitRatio }) => {
+      scout.reloadLocal();
       try {
         const result = await withTimeout(
           scout.features({
@@ -252,6 +258,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         ),
     },
     async ({ issueUrl }) => {
+      scout.reloadLocal();
       try {
         const candidate = await withTimeout(scout.vetIssue(issueUrl));
         return {
@@ -271,6 +278,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
     "config",
     "Show current oss-scout configuration preferences",
     async () => {
+      scout.reloadLocal();
       const preferences = scout.getPreferences();
       return {
         content: [{ type: "text", text: JSON.stringify(preferences, null, 2) }],
@@ -282,6 +290,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
     "sync",
     "Reconcile tracked open PRs against GitHub — mark merged/closed and recompute repo scores. Cheap; good for a daily startup call.",
     async () => {
+      scout.reloadLocal();
       try {
         const result = await withTimeout(scout.syncOpenPRs());
         return {
@@ -311,6 +320,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         .describe("GitHub issue URL (required for add/remove actions)"),
     },
     async ({ action, issueUrl }) => {
+      scout.reloadLocal();
       try {
         if ((action === "add" || action === "remove") && !issueUrl) {
           return {
@@ -357,7 +367,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           // and exact-match removal is the only way to clean them up.
           const wasPresent = scout
             .getSkippedIssues()
-            .some((s) => s.url === issueUrl);
+            .some((s) => s.url.toLowerCase() === issueUrl!.toLowerCase());
           scout.unskipIssue(issueUrl!);
           const synced = await scout.checkpoint();
           const syncNote = synced
@@ -383,7 +393,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         validateGitHubUrl(issueUrl!, ISSUE_URL_PATTERN, "issue");
         const saved = scout
           .getSavedResults()
-          .find((r) => r.issueUrl === issueUrl);
+          .find((r) => r.issueUrl.toLowerCase() === issueUrl!.toLowerCase());
         const metadata = saved
           ? {
               repo: saved.repo,
@@ -431,6 +441,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         ),
     },
     async ({ key, value }) => {
+      scout.reloadLocal();
       // Parse + validate via the shared field map so the CLI and MCP stay in
       // lockstep, including the +/- array syntax and the scope special case
       // (#153). applyPreferenceField throws ValidationError on a bad key/value.

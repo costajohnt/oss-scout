@@ -37,7 +37,9 @@ export async function runSkip(options: {
       // Try to enrich metadata from saved results
       const saved = scout
         .getSavedResults()
-        .find((r) => r.issueUrl === options.issueUrl);
+        .find(
+          (r) => r.issueUrl.toLowerCase() === options.issueUrl.toLowerCase(),
+        );
       const metadata = saved
         ? { repo: saved.repo, number: saved.number, title: saved.title }
         : parseIssueUrl(options.issueUrl);

@@ -21,6 +21,7 @@ function createMockScout(overrides: Partial<OssScout> = {}): OssScout {
       viabilityScore: 90,
       recommendation: "approve",
     }),
+    reloadLocal: vi.fn(),
     getPreferences: vi.fn().mockReturnValue({
       languages: ["typescript"],
       minStars: 50,
@@ -32,6 +33,7 @@ function createMockScout(overrides: Partial<OssScout> = {}): OssScout {
     skipIssue: vi.fn().mockReturnValue(true),
     unskipIssue: vi.fn(),
     clearSkippedIssues: vi.fn(),
+    syncOpenPRs: vi.fn().mockResolvedValue({ checked: 0 }),
     checkpoint: vi.fn().mockResolvedValue(true),
     isDirty: vi.fn().mockReturnValue(false),
     features: vi.fn().mockResolvedValue({
@@ -84,6 +86,31 @@ describe("registerTools", () => {
     expect(names).toContain("scout-features");
     expect(names).toContain("sync");
   });
+
+  it.each([
+    ["search", {}, "search"],
+    ["scout-features", {}, "features"],
+    ["vet", { issueUrl: "u" }, "vetIssue"],
+    ["skip", { action: "list" }, "getSkippedIssues"],
+    ["config", {}, "getPreferences"],
+    ["config-set", { key: "minStars", value: "1" }, "getPreferences"],
+    ["sync", {}, "syncOpenPRs"],
+  ] as const)(
+    "%s picks up saved changes before it reads the state (#440)",
+    async (tool, args, firstRead) => {
+      const order: string[] = [];
+      vi.mocked(scout.reloadLocal).mockImplementation(() => {
+        order.push("reload");
+      });
+      const original = vi.mocked(scout[firstRead]).getMockImplementation();
+      vi.mocked(scout[firstRead] as () => unknown).mockImplementation(() => {
+        order.push("read");
+        return original ? (original as () => unknown)() : [];
+      });
+      await getToolHandler(server, tool)(args, {});
+      expect(order.slice(0, 2)).toEqual(["reload", "read"]);
+    },
+  );
 
   describe("persistence reporting (#113)", () => {
     it("persists a skip add via checkpoint and reports no warning on success", async () => {
