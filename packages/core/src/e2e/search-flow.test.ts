@@ -133,7 +133,14 @@ const { fakeOctokit } = vi.hoisted(() => {
           return res;
         }
         if (typeof query === "string" && query.includes("linkedPRs")) {
-          return { repository: { issue: {} } };
+          return {
+            repository: {
+              issue: {
+                closedByPullRequestsReferences: { nodes: [] },
+                timelineItems: { nodes: [] },
+              },
+            },
+          };
         }
         if (typeof query === "string" && query.includes("repoMergeStats")) {
           return {

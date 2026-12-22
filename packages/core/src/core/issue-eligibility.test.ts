@@ -76,12 +76,18 @@ describe("checkNoExistingPR", () => {
   const pr = (
     number: number,
     state: "OPEN" | "CLOSED" | "MERGED",
-    over: { repo?: string; author?: string; updatedAt?: string } = {},
+    over: {
+      author?: string;
+      repo?: string;
+      updatedAt?: string;
+      closedAt?: string;
+    } = {},
   ) => ({
     number,
     state,
     url: `https://github.com/${over.repo ?? "owner/repo"}/pull/${number}`,
     updatedAt: over.updatedAt ?? new Date().toISOString(),
+    closedAt: over.closedAt,
     author: { login: over.author ?? `user${number}` },
   });
   type PR = ReturnType<typeof pr>;
@@ -145,6 +151,50 @@ describe("checkNoExistingPR", () => {
     expect((await checkWith([], mentions, "me")).linkedPR?.number).toBe(7);
     expect((await checkWith([], mentions)).linkedPR?.number).toBe(6);
     expect((await checkWith([], [stalled])).linkedPR?.number).toBe(5);
+    // Closing PRs go in the same order.
+    expect((await checkWith(mentions, [], "me")).linkedPR?.number).toBe(7);
+    expect((await checkWith(mentions, [])).linkedPR?.number).toBe(6);
+  });
+
+  describe("on a reopened issue", () => {
+    const REOPENED = "2026-06-01T00:00:00Z";
+    const before = { closedAt: "2026-05-01T00:00:00Z" };
+    const after = { closedAt: "2026-07-01T00:00:00Z" };
+    const checkReopened = (...closing: PR[]) => {
+      const reply = response(closing, []);
+      return check(
+        vi.fn().mockResolvedValue({
+          repository: {
+            issue: {
+              ...reply.repository.issue,
+              reopened: { nodes: [{ createdAt: REOPENED }] },
+            },
+          },
+        }),
+      );
+    };
+
+    it("ignores closing PRs from before a reopen that followed a merge", async () => {
+      expect(
+        await checkReopened(pr(2, "CLOSED", before), pr(3, "MERGED", before)),
+      ).toEqual({ passed: true, linkedPR: null, mergedBeforeReopen: 3 });
+    });
+
+    it("still reports a PR merged or closed after the reopen", async () => {
+      const old = pr(3, "MERGED", before);
+      expect(
+        (await checkReopened(old, pr(4, "MERGED", after))).linkedPR?.number,
+      ).toBe(4);
+      expect(
+        (await checkReopened(old, pr(5, "CLOSED", after))).linkedPR?.number,
+      ).toBe(5);
+    });
+
+    it("still reports a rejected PR when none was merged", async () => {
+      expect(
+        (await checkReopened(pr(2, "CLOSED", before))).linkedPR?.number,
+      ).toBe(2);
+    });
   });
 
   it("ignores PRs from other repos (#417)", async () => {
@@ -180,6 +230,30 @@ describe("checkNoExistingPR", () => {
     );
     expect(result.linkedPR?.number).toBe(9);
   });
+
+  it.each(["closedByPullRequestsReferences", "timelineItems"])(
+    "is inconclusive, not a pass, when partial data lacks %s",
+    async (connection) => {
+      const data = response([], []);
+      const issue = { ...data.repository.issue, [connection]: null };
+      const result = await check(
+        vi.fn().mockRejectedValue(
+          Object.assign(new Error("Something went wrong"), {
+            data: { repository: { issue } },
+          }),
+        ),
+      );
+      expect(result).toMatchObject({ passed: true, inconclusive: true });
+    },
+  );
+
+  it("propagates a rate limit even when it carries partial data", async () => {
+    const error = Object.assign(new Error("API rate limit exceeded"), {
+      errors: [{ type: "RATE_LIMITED" }],
+      data: response([pr(9, "MERGED")], []),
+    });
+    await expect(check(vi.fn().mockRejectedValue(error))).rejects.toBe(error);
+  });
 });
 
 describe("checkNoExistingPR with closingOnly", () => {
@@ -212,7 +286,10 @@ describe("checkNoExistingPR with closingOnly", () => {
           issue:
             nodes === undefined
               ? null
-              : { closedByPullRequestsReferences: { nodes } },
+              : {
+                  closedByPullRequestsReferences: { nodes },
+                  timelineItems: { nodes: [] },
+                },
         },
       }),
     });
@@ -310,13 +387,13 @@ describe("checkNoExistingPR with closingOnly", () => {
     });
   });
 
-  it("ignores null nodes", async () => {
+  it("is inconclusive when a closing node is null, unless another one blocks", async () => {
     const onlyNull = octokitWithClosingPRs([null]);
     expect(
       await checkNoExistingPR(onlyNull, "owner", "repo", 1, {
         closingOnly: true,
       }),
-    ).toEqual({ passed: true, linkedPR: null });
+    ).toMatchObject({ passed: true, inconclusive: true, linkedPR: null });
 
     const mixed = octokitWithClosingPRs([null, closingNode({ number: 4 })]);
     const result = await checkNoExistingPR(mixed, "owner", "repo", 1, {

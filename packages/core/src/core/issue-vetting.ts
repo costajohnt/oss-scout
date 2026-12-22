@@ -264,6 +264,8 @@ export interface RecommendationInput {
   claimReason?: string;
   /** Age in days of a lapsed claim: passes, with a note to ask first (#448). */
   staleClaimDays?: number;
+  /** A closing PR merged before the issue was reopened. */
+  mergedBeforeReopen?: number;
   mergedCountInconclusive: boolean;
   /** An AI-policy probe failed, so "no policy found" proves nothing (#416). */
   aiPolicyInconclusive?: boolean;
@@ -354,6 +356,10 @@ export function deriveRecommendation(
   else if (input.staleClaimDays !== undefined)
     notes.push(
       `Claimed ${Math.round(input.staleClaimDays / 30)} months ago, no open PR; ask first`,
+    );
+  if (input.mergedBeforeReopen !== undefined)
+    notes.push(
+      `Reopened after PR #${input.mergedBeforeReopen} was merged; check what that fix missed`,
     );
   if (input.existingPRInconclusive) {
     notes.push(
@@ -585,6 +591,7 @@ export function buildRecommendationInput(facts: VetFacts): RecommendationInput {
     existingPRInconclusive: !!existingPRCheck.inconclusive,
     existingPRReason: existingPRCheck.reason,
     staleClaimDays,
+    mergedBeforeReopen: existingPRCheck.mergedBeforeReopen,
     claimInconclusive: !!claimCheck.inconclusive,
     claimReason: claimCheck.reason,
     mergedCountInconclusive: facts.mergedPRCount === null,

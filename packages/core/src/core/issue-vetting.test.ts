@@ -590,6 +590,19 @@ describe("IssueVetter", () => {
       expect(live.vettingResult.checks.notClaimed).toBe(false);
     });
 
+    it("approves an issue reopened after a merged PR, with a note", async () => {
+      vi.mocked(checkNoExistingPR).mockResolvedValueOnce({
+        passed: true,
+        linkedPR: null,
+        mergedBeforeReopen: 9,
+      });
+      const result = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("approve");
+      expect(result.vettingResult.notes).toContain(
+        "Reopened after PR #9 was merged; check what that fix missed",
+      );
+    });
+
     it("rejects a pull request given as an issue URL (#439)", async () => {
       const octokit = makeMockOctokit();
       const get = vi.mocked(octokit.issues.get);

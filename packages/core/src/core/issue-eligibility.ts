@@ -35,6 +35,11 @@ export type ExistingPRCheckResult = CheckResult & {
    * be fixing it in pieces ("Part of #N").
    */
   openMentions?: LinkedPR[];
+  /**
+   * The newest closing PR that was merged before the issue was reopened. Not
+   * a block: its fix did not hold.
+   */
+  mergedBeforeReopen?: number;
 };
 
 const MODULE = "issue-eligibility";
@@ -341,6 +346,8 @@ type ClosingPRNode = {
   state: "OPEN" | "CLOSED" | "MERGED";
   url: string;
   updatedAt?: string;
+  /** Set for merged PRs too. */
+  closedAt?: string | null;
   author?: { login?: string } | null;
 };
 
@@ -349,11 +356,15 @@ type LinkedPRsResponse = {
     /** Canonical name; differs from the queried one after a rename. */
     nameWithOwner?: string;
     issue?: {
-      closedByPullRequestsReferences?: { nodes?: (ClosingPRNode | null)[] };
+      // Null when GraphQL could read only part of the issue.
+      closedByPullRequestsReferences?: {
+        nodes?: (ClosingPRNode | null)[] | null;
+      } | null;
       // `source` is `{}` when the cross-reference came from an issue.
       timelineItems?: {
-        nodes?: ({ source?: Partial<ClosingPRNode> | null } | null)[];
-      };
+        nodes?: ({ source?: Partial<ClosingPRNode> | null } | null)[] | null;
+      } | null;
+      reopened?: { nodes?: ({ createdAt?: string } | null)[] | null } | null;
     } | null;
   } | null;
 };
@@ -370,11 +381,18 @@ function toLinkedPR(pr: ClosingPRNode): LinkedPR {
   };
 }
 
-/**
- * Which closing PR decides the verdict. Open first: it is the live
- * competition, and the one worth naming (#417).
- */
-const CLOSING_PR_RANK = { OPEN: 0, MERGED: 1, CLOSED: 2 } as const;
+/** The open PR worth naming: the user's own, then an active one. */
+function pickOpenPR(prs: LinkedPR[], username: string): LinkedPR | undefined {
+  return (
+    prs.find((pr) => isBy(pr, username)) ??
+    prs.find((pr) => !isLinkedPRStalled(pr)) ??
+    prs[0]
+  );
+}
+
+function isBy(pr: LinkedPR, username: string): boolean {
+  return username !== "" && pr.author.toLowerCase() === username.toLowerCase();
+}
 
 /** One GraphQL call: the PRs that close the issue, and those that mention it. */
 async function fetchLinkedPRs(
@@ -390,7 +408,10 @@ async function fetchLinkedPRs(
           nameWithOwner
           issue(number: $number) {
             closedByPullRequestsReferences(first: 20, includeClosedPrs: true) {
-              nodes { number state url updatedAt author { login } }
+              nodes { number state url updatedAt closedAt author { login } }
+            }
+            reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 1) {
+              nodes { ... on ReopenedEvent { createdAt } }
             }
             timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 100) {
               nodes {
@@ -421,8 +442,12 @@ async function fetchLinkedPRs(
  *
  * 1. A PR that closes it ("Fixes #N" or a manual link): open, then merged,
  *    then closed. Merged and closed ones are hard skips for the caller, so a
- *    PR that only mentions the issue never gets there (#417).
- * 2. An open PR that only mentions it, the user's own first.
+ *    PR that only mentions the issue never gets there (#417), and neither
+ *    does one from before a reopen that followed a merge: that fix did not
+ *    hold.
+ * 2. An open PR that only mentions it.
+ *
+ * Of several open PRs the user's own is named first, then an active one.
  *
  * Mentions from other repos are ignored: "works around upstream#N" in a
  * downstream project says nothing about this issue. Closing PRs may come
@@ -461,11 +486,30 @@ export async function checkNoExistingPR(
     ).toLowerCase();
     const issueOwner = issueRepo.split("/")[0];
 
-    const closing = (issue.closedByPullRequestsReferences?.nodes ?? [])
+    const username = opts.username ?? "";
+
+    const closingNodes = issue.closedByPullRequestsReferences?.nodes;
+    const closing = (closingNodes ?? [])
       .filter((n): n is ClosingPRNode => n != null)
-      .filter((n) => parseGitHubUrl(n.url)?.owner.toLowerCase() === issueOwner)
-      .sort((a, b) => CLOSING_PR_RANK[a.state] - CLOSING_PR_RANK[b.state])[0];
-    if (closing) return { passed: false, linkedPR: toLinkedPR(closing) };
+      .filter((n) => parseGitHubUrl(n.url)?.owner.toLowerCase() === issueOwner);
+    const openClosing = pickOpenPR(
+      closing.filter((n) => n.state === "OPEN").map(toLinkedPR),
+      username,
+    );
+    if (openClosing) return { passed: false, linkedPR: openClosing };
+
+    const reopenedAt = Date.parse(issue.reopened?.nodes?.[0]?.createdAt ?? "");
+    const beforeReopen = (n: ClosingPRNode): boolean =>
+      Date.parse(n.closedAt ?? "") < reopenedAt;
+    const mergedBeforeReopen = closing
+      .filter((n) => n.state === "MERGED" && beforeReopen(n))
+      .at(-1)?.number;
+    const settled =
+      mergedBeforeReopen === undefined
+        ? closing
+        : closing.filter((n) => !beforeReopen(n));
+    const settledBy = settled.find((n) => n.state === "MERGED") ?? settled[0];
+    if (settledBy) return { passed: false, linkedPR: toLinkedPR(settledBy) };
 
     const openMentions = (issue.timelineItems?.nodes ?? [])
       .map((n) => n?.source)
@@ -480,20 +524,31 @@ export async function checkNoExistingPR(
         return pr && `${pr.owner}/${pr.repo}`.toLowerCase() === issueRepo;
       })
       .map(toLinkedPR);
-    const username = (opts.username ?? "").toLowerCase();
-    const active = openMentions.filter((pr) => !isLinkedPRStalled(pr));
-    const blocking =
-      openMentions.find(
-        (pr) => username !== "" && pr.author.toLowerCase() === username,
-      ) ?? (opts.closingOnly ? undefined : (active[0] ?? openMentions[0]));
+    const blocking = opts.closingOnly
+      ? openMentions.find((pr) => isBy(pr, username))
+      : pickOpenPR(openMentions, username);
     if (blocking) return { passed: false, linkedPR: blocking };
-    return {
-      passed: true,
+    const active = openMentions.filter((pr) => !isLinkedPRStalled(pr));
+    // A partial answer: what GraphQL held back may be the PR that blocks.
+    const partial =
+      !closingNodes ||
+      closingNodes.includes(null) ||
+      !issue.timelineItems?.nodes;
+    const pass = {
+      passed: true as const,
       linkedPR: null,
+      ...(mergedBeforeReopen === undefined ? {} : { mergedBeforeReopen }),
       ...(opts.closingOnly && active.length > 0
         ? { openMentions: active }
         : {}),
     };
+    return partial
+      ? {
+          ...pass,
+          inconclusive: true,
+          reason: "GitHub returned only some linked PRs",
+        }
+      : pass;
   } catch (error) {
     rethrowIfFatal(error);
     const errMsg = errorMessage(error);
