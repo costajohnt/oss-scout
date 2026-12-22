@@ -11,7 +11,10 @@
     "labels": ["bug"],
     "state": "closed",
     "createdAt": "2026-06-11T12:51:03Z",
-    "updatedAtObserved": "2026-06-11T22:00:48Z"
+    "updatedAtObserved": "2026-06-11T22:00:48Z",
+    "updatedAtVetTime": "2026-06-11T22:00:48Z",
+    "authorLogin": "TomFryersMidsummer",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 5173,

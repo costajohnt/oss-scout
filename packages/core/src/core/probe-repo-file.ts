@@ -7,8 +7,9 @@
  * 404-continue / fatal-propagate / base64-decode logic. This is the one
  * genuinely-shared primitive.
  *
- * The orchestration around it stays per-caller (parallel 4-path probe,
- * sequential 5-path probe, sequential family probe) and so do the return shapes
+ * The contribution guide has its own lookup below, shared by repo-health and
+ * anti-llm-policy. Other orchestration stays per-caller (sequential 5-path
+ * probe, sequential family probe) and so do the return shapes
  * (parsed guidelines, issue-ref set, policy scan). Only the single GET is
  * shared.
  *
@@ -120,4 +121,57 @@ export async function probeRepoFile(
     );
     return { text: null, transient: true };
   }
+}
+
+/** Used only when GitHub's own lookup is unavailable. */
+const CONTRIBUTING_FALLBACK_PATHS = [
+  "CONTRIBUTING.md",
+  ".github/CONTRIBUTING.md",
+  "docs/CONTRIBUTING.md",
+  "contributing.md",
+] as const;
+
+/**
+ * Find a repo's contribution guide the way GitHub does (#447): any extension
+ * or casing, in the root, `.github/` or `docs/`, or the owner's default guide
+ * from its `.github` repo. A fixed path list missed one guide in seven.
+ *
+ * When the GraphQL lookup fails, fall back to probing the common paths.
+ */
+export async function probeContributingGuide(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+): Promise<ProbeRepoFileResult> {
+  try {
+    const { repository } = await octokit.graphql<{
+      repository: { contributingGuidelines: { body: string | null } | null };
+    }>(
+      `query contributingGuide($owner: String!, $repo: String!) {
+        repository(owner: $owner, name: $repo) {
+          contributingGuidelines { body }
+        }
+      }`,
+      { owner, repo },
+    );
+    return {
+      text: repository.contributingGuidelines?.body || null,
+      transient: false,
+    };
+  } catch (error) {
+    rethrowIfFatal(error);
+    warn(
+      MODULE,
+      `Contribution guide lookup failed for ${owner}/${repo}, probing common paths: ${errorMessage(error)}`,
+    );
+  }
+  const results = await Promise.all(
+    CONTRIBUTING_FALLBACK_PATHS.map((path) =>
+      probeRepoFile(octokit, owner, repo, path),
+    ),
+  );
+  const text = results.find((r) => r.text)?.text ?? null;
+  // Four missing paths do not prove there is no guide: it may be an .rst or
+  // the owner's default, which only the failed lookup would have found.
+  return { text, transient: !text || results.some((r) => r.transient) };
 }

@@ -11,7 +11,10 @@
     "labels": [],
     "state": "closed",
     "createdAt": "2026-05-25T16:02:22Z",
-    "updatedAtObserved": "2026-05-26T11:22:41Z"
+    "updatedAtObserved": "2026-05-26T11:22:41Z",
+    "updatedAtVetTime": "2026-05-25T16:02:31Z",
+    "authorLogin": "BurningDev",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 20467,

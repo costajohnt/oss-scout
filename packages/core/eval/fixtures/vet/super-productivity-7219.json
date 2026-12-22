@@ -11,7 +11,10 @@
     "labels": [],
     "state": "closed",
     "createdAt": "2026-04-13T19:03:06Z",
-    "updatedAtObserved": "2026-04-16T16:03:47Z"
+    "updatedAtObserved": "2026-04-16T16:03:47Z",
+    "updatedAtVetTime": "2026-04-13T20:02:16Z",
+    "authorLogin": "calvin-fisher",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 20467,

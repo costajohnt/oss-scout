@@ -35,6 +35,7 @@ interface GhIssue {
   state: "open" | "closed";
   created_at: string;
   updated_at: string;
+  user: { login: string; type: string } | null;
   labels: Array<string | { name?: string }>;
 }
 
@@ -48,10 +49,28 @@ function ghApiJson<T>(path: string): T {
   return JSON.parse(out) as T;
 }
 
-function buildOne(entry: (typeof GROUND_TRUTH)[number]): VetFixture {
-  const issue = ghApiJson<GhIssue>(
-    `repos/${entry.owner}/${entry.repo}/issues/${entry.issueNumber}`,
+/** Newest activity up to the end of the vet date (see VetFixtureSchema). */
+function updatedAtVetTime(
+  issuePath: string,
+  createdAt: string,
+  vetDate: string,
+): string {
+  const out = execFileSync(
+    "gh",
+    ["api", "--paginate", "--slurp", `${issuePath}/timeline?per_page=100`],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
+  const pages = JSON.parse(out) as { created_at?: string }[][];
+  return pages
+    .flat()
+    .map((event) => event.created_at ?? "")
+    .filter((at) => at.slice(0, 10) <= vetDate)
+    .reduce((newest, at) => (at > newest ? at : newest), createdAt);
+}
+
+function buildOne(entry: (typeof GROUND_TRUTH)[number]): VetFixture {
+  const issuePath = `repos/${entry.owner}/${entry.repo}/issues/${entry.issueNumber}`;
+  const issue = ghApiJson<GhIssue>(issuePath);
   const repoMeta = ghApiJson<GhRepo>(`repos/${entry.owner}/${entry.repo}`);
 
   const fixture: VetFixture = {
@@ -70,6 +89,13 @@ function buildOne(entry: (typeof GROUND_TRUTH)[number]): VetFixture {
       state: issue.state,
       createdAt: issue.created_at,
       updatedAtObserved: issue.updated_at,
+      updatedAtVetTime: updatedAtVetTime(
+        issuePath,
+        issue.created_at,
+        entry.vetDate,
+      ),
+      authorLogin: issue.user?.login,
+      authorIsBot: issue.user?.type === "Bot",
     },
     repoMeta: {
       stars: repoMeta.stargazers_count,
@@ -79,6 +105,7 @@ function buildOne(entry: (typeof GROUND_TRUTH)[number]): VetFixture {
     outcome: entry.outcome,
     measurable: entry.measurable,
     expectedVerdict: entry.expectedVerdict,
+    knownMiss: entry.knownMiss,
     fidelityNote: entry.fidelityNote,
     vaultSource:
       "open-source/potential-issue-list.md, open-source/skipped-issues.md",

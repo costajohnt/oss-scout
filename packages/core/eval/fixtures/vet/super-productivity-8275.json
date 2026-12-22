@@ -11,7 +11,10 @@
     "labels": ["help wanted", "documentation gap"],
     "state": "open",
     "createdAt": "2026-06-11T14:16:36Z",
-    "updatedAtObserved": "2026-06-12T22:26:44Z"
+    "updatedAtObserved": "2026-06-12T22:26:44Z",
+    "updatedAtVetTime": "2026-06-12T22:26:44Z",
+    "authorLogin": "PeonyThePeon",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 20467,

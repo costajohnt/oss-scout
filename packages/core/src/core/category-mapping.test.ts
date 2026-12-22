@@ -8,6 +8,15 @@ import {
 import type { ProjectCategory } from "./types.js";
 
 describe("repoBelongsToCategory", () => {
+  it("knows the real Astro and Code for America orgs (#431)", () => {
+    expect(repoBelongsToCategory("withastro/astro", ["web-frameworks"])).toBe(
+      true,
+    );
+    expect(
+      repoBelongsToCategory("codeforamerica/vita-min", ["nonprofit"]),
+    ).toBe(true);
+  });
+
   it("returns false for empty categories", () => {
     expect(repoBelongsToCategory("eslint/eslint", [])).toBe(false);
   });

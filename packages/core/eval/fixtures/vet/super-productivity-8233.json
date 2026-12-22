@@ -11,7 +11,10 @@
     "labels": [],
     "state": "open",
     "createdAt": "2026-06-09T20:45:48Z",
-    "updatedAtObserved": "2026-06-09T20:45:48Z"
+    "updatedAtObserved": "2026-06-09T20:45:48Z",
+    "updatedAtVetTime": "2026-06-09T21:54:29Z",
+    "authorLogin": "johannesjo",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 20467,

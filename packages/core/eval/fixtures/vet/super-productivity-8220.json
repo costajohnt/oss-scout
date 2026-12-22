@@ -11,7 +11,10 @@
     "labels": [],
     "state": "closed",
     "createdAt": "2026-06-09T14:58:05Z",
-    "updatedAtObserved": "2026-06-09T20:43:50Z"
+    "updatedAtObserved": "2026-06-09T20:43:50Z",
+    "updatedAtVetTime": "2026-06-09T21:54:05Z",
+    "authorLogin": "GreenRoadrunner",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 20467,

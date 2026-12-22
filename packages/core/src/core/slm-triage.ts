@@ -11,8 +11,9 @@
  *
  * Design highlights:
  * - **Fail open.** Any failure (no model configured, Ollama down,
- *   timeout, malformed JSON, schema mismatch) returns `null`. Triage
- *   must never block the rest of the vetting pipeline.
+ *   timeout, malformed JSON, schema mismatch) returns `null`, with one
+ *   warning per host and model. Triage must never block the rest of the
+ *   vetting pipeline.
  * - **Schema-enforced JSON.** Uses Ollama's `format` parameter so the
  *   decoder produces JSON conformant to a fixed schema; eliminates the
  *   "model returned partial JSON" failure mode that plagues prompt-only
@@ -22,7 +23,7 @@
  *   Slower models simply produce `null` and don't block vetting.
  */
 import type { TrackedIssue, LinkedPR } from "./schemas.js";
-import { ValidationError } from "./errors.js";
+import { ValidationError, errorMessage } from "./errors.js";
 import { warn } from "./logger.js";
 
 const MODULE = "slm-triage";
@@ -156,6 +157,22 @@ export function assertValidTriageHost(value: string): void {
   );
 }
 
+/** Hosts and models already warned about, so a dead Ollama warns once. */
+const warnedFailures = new Set<string>();
+
+/** Report a failed triage once per host and model, then fail open. */
+function triageFailed(host: string, model: string, reason: string): null {
+  const key = `${host} ${model}`;
+  if (!warnedFailures.has(key)) {
+    warnedFailures.add(key);
+    warn(
+      MODULE,
+      `SLM triage with "${model}" at ${host} failed: ${reason}. Continuing without it.`,
+    );
+  }
+  return null;
+}
+
 /**
  * Run an SLM triage classification. Returns `null` on any failure path
  * — caller treats `null` as "no SLM signal available".
@@ -166,7 +183,8 @@ export async function triageWithSLM(
 ): Promise<SLMTriageResult | null> {
   if (!options.model) return null;
 
-  const host = options.host ?? DEFAULT_OLLAMA_HOST;
+  let host = options.host ?? DEFAULT_OLLAMA_HOST;
+  while (host.endsWith("/")) host = host.slice(0, -1);
   // Enforced at use time too, covering hosts written straight into
   // state.json without going through config-set (#300). Fail open like
   // every other triage failure path.
@@ -179,6 +197,9 @@ export async function triageWithSLM(
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = options.fetchImpl ?? fetch;
+
+  const fail = (reason: string): null =>
+    triageFailed(host, options.model, reason);
 
   let response: Response;
   try {
@@ -198,33 +219,34 @@ export async function triageWithSLM(
       // Ollama never redirects, so this costs nothing.
       redirect: "error",
     });
-  } catch {
+  } catch (error) {
     // Connection refused, timeout, DNS error, etc.
-    return null;
+    return fail(errorMessage(error));
   }
 
-  if (!response.ok) return null;
+  if (!response.ok) return fail(`HTTP ${response.status}`);
 
   let payload: unknown;
   try {
     payload = await response.json();
   } catch {
-    return null;
+    return fail("the response is not JSON");
   }
 
   // Ollama `chat` returns { message: { content: string }, ... }.
   const content = (payload as { message?: { content?: string } })?.message
     ?.content;
-  if (typeof content !== "string") return null;
+  if (typeof content !== "string") return fail("the response has no content");
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);
   } catch {
-    return null;
+    return fail("the model did not answer in JSON");
   }
 
-  if (!isValidTriageShape(parsed)) return null;
+  if (!isValidTriageShape(parsed))
+    return fail("the model's answer does not fit the schema");
 
   return {
     decision: parsed.decision,

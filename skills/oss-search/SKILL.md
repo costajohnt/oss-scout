@@ -95,7 +95,7 @@ Each issue is scored using a base-50 additive/subtractive model. The raw score i
 | Org affinity | +5 | Merged PRs in other repos under same org |
 | Category match | +5 | Matches your preferred project categories |
 | Existing PR | -30 | Someone already submitted a fix |
-| Claimed | -20 | Someone commented they're working on it |
+| Claimed | -20 | Assigned to someone else, or someone commented they're working on it |
 | Closed-without-merge history | -15 | Repo has rejected your PRs before (no merges) |
 
 ### Interpreting Scores
@@ -122,11 +122,11 @@ Each issue is checked against 6 signals in parallel:
 
 | Check | What it detects | Method |
 |-------|----------------|--------|
-| Existing PRs | Someone already submitted a fix | Timeline API |
-| Claimed | "I'm working on this" in comments | Comment text scanning |
+| Existing PRs | A PR closes the issue, or an open PR in the repo mentions it | Closing references and issue timeline |
+| Claimed | Assigned to someone else, or "I'm working on this" in comments | Assignees, comment text scanning |
 | Project health | Is the repo active and maintained? | Commit history, stars, forks |
 | Clear requirements | Can you actually implement this? | Body analysis (steps, code blocks, keywords) |
-| Contribution guidelines | Branch naming, test framework, CLA | CONTRIBUTING.md probing |
+| Contribution guidelines | Branch naming, test framework, CLA | GitHub's contribution guide lookup (any extension, organisation default) |
 | Your merge history | Have your PRs been merged here before? | Search API (cached) |
 
 ## Vetting Workflow

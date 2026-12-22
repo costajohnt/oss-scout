@@ -11,7 +11,10 @@
     "labels": ["Type: Bug"],
     "state": "closed",
     "createdAt": "2026-04-09T20:52:15Z",
-    "updatedAtObserved": "2026-04-14T01:16:05Z"
+    "updatedAtObserved": "2026-04-14T01:16:05Z",
+    "updatedAtVetTime": "2026-04-11T15:29:11Z",
+    "authorLogin": "cliftonmcintosh",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 373,
@@ -34,6 +37,6 @@
   },
   "measurable": true,
   "expectedVerdict": "skip",
-  "fidelityNote": "isClaimed=true matches checkNotClaimed's assignee check.",
+  "fidelityNote": "isClaimed=true matches vetIssue's assignee check (#424).",
   "vaultSource": "open-source/potential-issue-list.md, open-source/skipped-issues.md"
 }
