@@ -16,6 +16,7 @@ import {
   type IssueCandidate,
   type ProjectCategory,
   type ProjectHealth,
+  type CheckResult,
   type ScoutPreferences,
   type ScoutState,
   type MergedPRRecord,
@@ -530,6 +531,11 @@ export class IssueVetter {
     const complexityUnlocked = complexMode === "warm" && hasMergedPRsInRepo;
 
     const username = this.stateReader.getGitHubUsername?.() ?? "";
+    // Anyone else assigned means the issue is taken, whatever the comments
+    // say (#424). The user's own assignment is not a claim against them.
+    const assignedToOther = (core.assignees ?? []).some(
+      (login) => login.toLowerCase() !== username.toLowerCase(),
+    );
 
     // Run all vetting checks in parallel — delegates to standalone functions
     const [
@@ -543,7 +549,15 @@ export class IssueVetter {
         closingOnly: complexityUnlocked,
         username,
       }),
-      checkNotClaimed(this.octokit, owner, repo, number, core.commentCount),
+      assignedToOther
+        ? ({ passed: false } as CheckResult)
+        : checkNotClaimed(
+            this.octokit,
+            owner,
+            repo,
+            number,
+            core.commentCount,
+          ),
       checkProjectHealth(this.octokit, owner, repo),
       fetchContributionGuidelines(this.octokit, owner, repo),
       hasMergedPRsInRepo
@@ -867,6 +881,7 @@ export class IssueVetter {
       authorIsMaintainer: MAINTAINER_ASSOCIATIONS.has(
         ghIssue.author_association ?? "",
       ),
+      assignees: (ghIssue.assignees ?? []).map((a) => a.login),
     };
   }
 

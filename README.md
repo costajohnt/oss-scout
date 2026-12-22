@@ -121,7 +121,7 @@ The starred strategy is skipped when your GitHub REST search quota is critically
 | Feature | Label search | oss-scout |
 |---------|-------------|-----------|
 | Personalized to your history | No | Yes — prioritizes repos you've contributed to |
-| Checks if issue is claimed | No | Yes — scans comments for claim phrases |
+| Checks if issue is claimed | No | Yes — checks assignees and scans comments for claim phrases |
 | Checks for existing PRs | No | Yes — uses timeline API |
 | Project health check | No | Yes — commit recency, stars, CONTRIBUTING.md |
 | Viability scoring | No | Yes — 0-100 with transparent factors |
@@ -135,7 +135,7 @@ Every issue candidate goes through 6 parallel checks:
 | Check | What it detects | Method |
 |-------|----------------|--------|
 | Existing PRs | Someone already submitted a fix | Timeline API |
-| Claimed | "I'm working on this" in comments | Comment text scanning |
+| Claimed | Assigned to someone else, or "I'm working on this" in comments | Assignees, comment text scanning |
 | Project health | Is the repo active and maintained? | Commit history, stars, forks |
 | Clear requirements | Can you actually implement this? | Body analysis (steps, code blocks) |
 | Contribution guidelines | Branch naming, test framework, CLA | CONTRIBUTING.md probing |
@@ -386,7 +386,7 @@ await scout.checkpoint();
 | Org affinity | +5 | Merged PRs in other repos under same org |
 | Category match | +5 | Matches your preferred project categories |
 | Existing PR | -30 | Someone already submitted a fix |
-| Claimed | -20 | Someone commented they're working on it |
+| Claimed | -20 | Assigned to someone else, or someone commented they're working on it |
 | Closed-without-merge history | -15 | Repo has rejected your PRs before (no merges) |
 
 Score is clamped to 0-100. Results sorted by: search priority > recommendation > score.

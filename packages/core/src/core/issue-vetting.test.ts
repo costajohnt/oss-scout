@@ -347,6 +347,59 @@ describe("IssueVetter", () => {
       expect(result.issue.updatedAt).toBe("2026-04-01T00:00:00Z");
     });
 
+    describe("assignees (#424)", () => {
+      const vetAssigned = (assignees: string[], username: string) =>
+        makeVetter({ getGitHubUsername: vi.fn(() => username) }).vetIssue(
+          VALID_ISSUE_URL,
+          { prefetched: assignedCore(assignees) },
+        );
+      const assignedCore = (assignees: string[]): PrefetchedIssueCore => ({
+        id: 7,
+        title: "Fix the bug",
+        body: "1. repro\n2. expected\n```js\ncode\n```",
+        state: "open",
+        labels: [],
+        commentCount: 0,
+        createdAt: "2026-02-01T00:00:00Z",
+        updatedAt: "2026-04-01T00:00:00Z",
+        assignees,
+      });
+
+      it.each([
+        [["alice"], "octocat"],
+        [["OctoCat", "alice"], "octocat"],
+        [["alice"], ""],
+      ])("assigned to %j is a claim for user %j", async (assignees, user) => {
+        const result = await vetAssigned(assignees, user);
+        expect(result.vettingResult.checks.notClaimed).toBe(false);
+        expect(result.recommendation).toBe("needs_review");
+        expect(result.reasonsToSkip).toContain("Already claimed");
+      });
+
+      it.each([[["OctoCat"]], [[]]])(
+        "assigned to %j is free for octocat",
+        async (assignees) => {
+          const result = await vetAssigned(assignees, "octocat");
+          expect(result.vettingResult.checks.notClaimed).toBe(true);
+          expect(result.recommendation).toBe("approve");
+        },
+      );
+
+      it("reads assignees from the REST fetch too", async () => {
+        const octokit = makeMockOctokit();
+        const get = vi.mocked(octokit.issues.get);
+        const { data } = await get();
+        get.mockResolvedValue({
+          data: { ...data, assignees: [{ login: "alice" }] },
+        } as never);
+        const result = await new IssueVetter(
+          octokit,
+          makeStubStateReader(),
+        ).vetIssue(VALID_ISSUE_URL);
+        expect(result.vettingResult.checks.notClaimed).toBe(false);
+      });
+    });
+
     it("hard-skips an issue filed by a bot-typed account", async () => {
       const vetter = makeVetter();
       const result = await vetter.vetIssue(VALID_ISSUE_URL, {
