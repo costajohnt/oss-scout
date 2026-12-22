@@ -875,6 +875,12 @@ export class IssueVetter {
       repo,
       issue_number: number,
     });
+    // GitHub's issues API also answers for pull request numbers (#439).
+    if (ghIssue.pull_request) {
+      throw new ValidationError(
+        `Not an issue: https://github.com/${owner}/${repo}/pull/${number} is a pull request`,
+      );
+    }
     return {
       id: ghIssue.id,
       title: ghIssue.title,

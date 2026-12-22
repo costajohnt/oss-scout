@@ -565,6 +565,22 @@ describe("IssueVetter", () => {
       );
     });
 
+    it("rejects a pull request given as an issue URL (#439)", async () => {
+      const octokit = makeMockOctokit();
+      const get = vi.mocked(octokit.issues.get);
+      const { data } = await get();
+      get.mockResolvedValue({
+        data: { ...data, pull_request: { url: "u" } },
+      } as never);
+      await expect(
+        new IssueVetter(octokit, makeStubStateReader()).vetIssue(
+          VALID_ISSUE_URL,
+        ),
+      ).rejects.toThrow(
+        "https://github.com/owner/repo/pull/1 is a pull request",
+      );
+    });
+
     it("throws ValidationError for invalid URL", async () => {
       const vetter = makeVetter();
       await expect(vetter.vetIssue("not-a-url")).rejects.toThrow(
