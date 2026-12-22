@@ -7,7 +7,8 @@ import type { ScoutState } from "./schemas.js";
 
 let tempDir: string;
 
-vi.mock("./utils.js", () => ({
+vi.mock("./utils.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./utils.js")>()),
   getDataDir: () => tempDir,
 }));
 
@@ -683,6 +684,78 @@ describe("GistStateStore", () => {
       const urls = written.mergedPRs.map((p: { url: string }) => p.url);
       expect(urls).toContain("https://github.com/x/y/pull/99");
       expect(urls).toContain("https://github.com/x/y/pull/1");
+    });
+
+    it("keeps this machine's persistence when merging the gist", async () => {
+      const update = vi.fn().mockResolvedValue({ data: { id: "gist-1" } });
+      const store = new GistStateStore(
+        makeOctokit({
+          list: vi.fn().mockResolvedValue({
+            data: [{ id: "gist-1", description: "oss-scout-state" }],
+          }),
+          get: vi.fn().mockResolvedValue(gistResponse(makeState(), "gist-1")),
+          update,
+        }),
+      );
+      await store.bootstrap();
+
+      const mine = ScoutStateSchema.parse({
+        version: 1,
+        preferences: { persistence: "gist" },
+      });
+      // Set later elsewhere, so a plain merge would take it.
+      const theirs = ScoutStateSchema.parse({
+        version: 1,
+        preferencesUpdatedAt: "2026-06-05T00:00:00.000Z",
+        preferenceTimestamps: {
+          asOf: "2026-06-05T00:00:00.000Z",
+          keys: { persistence: "2026-06-05T00:00:00.000Z" },
+        },
+      });
+      store["octokit"].gists.get = vi
+        .fn()
+        .mockResolvedValue(gistResponse(theirs, "gist-1"));
+      await store.push(mine);
+
+      const written = JSON.parse(
+        update.mock.calls[0][0].files["state.json"].content,
+      ) as ScoutState;
+      expect(written.preferences.persistence).toBe("gist");
+    });
+
+    it("keeps changes that another process's failed push left in the cache", async () => {
+      const get = vi
+        .fn()
+        .mockResolvedValue(gistResponse(makeState(), "gist-1"));
+      const octokit = makeOctokit({
+        list: vi.fn().mockResolvedValue({
+          data: [{ id: "gist-1", description: "oss-scout-state" }],
+        }),
+        get,
+        update: vi.fn().mockResolvedValue({ data: { id: "gist-1" } }),
+      });
+      const [one, two] = [
+        new GistStateStore(octokit),
+        new GistStateStore(octokit),
+      ];
+      await one.bootstrap();
+      const { state } = await two.bootstrap();
+
+      const url = "https://github.com/x/y/pull/1";
+      get.mockRejectedValueOnce(
+        Object.assign(new Error("refused"), { status: 401 }),
+      );
+      await expect(
+        one.push(
+          makeState({
+            mergedPRs: [{ url, title: "t", mergedAt: "2026-06-02T00:00:00Z" }],
+          }),
+        ),
+      ).rejects.toThrow("refused");
+      expect(await two.push(state)).toBe(true);
+
+      const next = await new GistStateStore(octokit).bootstrap();
+      expect(next.state.mergedPRs.map((p) => p.url)).toEqual([url]);
     });
 
     it("returns false on API error but still writes cache", async () => {

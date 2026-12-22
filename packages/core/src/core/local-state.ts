@@ -81,26 +81,53 @@ const LOCK_ATTEMPTS = 500;
 /** Attempts (about 2 s) before a lock may be judged by its age. */
 const ATTEMPTS_BEFORE_AGE_CHECK = 100;
 
-let holdsStateLock = false;
+/**
+ * Locks this process holds: lock file path to owner line. Global, because a
+ * second copy of this package in the process would otherwise wait for a lock
+ * that cannot be released while it waits.
+ */
+const HELD_LOCKS_KEY = Symbol.for("oss-scout.heldLocks");
+const globals = globalThis as { [HELD_LOCKS_KEY]?: Map<string, string> };
+const heldLocks = (globals[HELD_LOCKS_KEY] ??= new Map());
+
+/** `withFileLock` for `state.json`. */
+export function withStateLock<T>(fn: () => T): T {
+  return withFileLock(getStatePath(), fn);
+}
 
 /**
- * Run a load-change-save of `state.json` while no other process runs one, so
- * that none of them overwrites another's change (#409). `fn` must do its work
+ * Run a load-change-save of a file while no other process runs one, so that
+ * none of them overwrites another's change (#409). `fn` must do its work
  * synchronously; the lock is released when it returns. Nested calls share the
  * outer lock. Throws, without running `fn`, when the lock stays taken.
  */
-export function withStateLock<T>(fn: () => T): T {
-  if (holdsStateLock) return fn();
-  const lockPath = `${getStatePath()}.lock`;
+export function withFileLock<T>(filePath: string, fn: () => T): T {
+  const lockPath = `${filePath}.lock`;
+  if (heldLocks.has(lockPath)) return fn();
   const owner = `${process.pid} ${os.hostname()} ${randomUUID()}`;
   acquireLock(lockPath, owner);
-  holdsStateLock = true;
+  heldLocks.set(lockPath, owner);
   try {
     return fn();
   } finally {
-    holdsStateLock = false;
-    // Not ours any more if this process was suspended and another took over.
-    if (readLockOwner(lockPath) === owner) fs.rmSync(lockPath, { force: true });
+    heldLocks.delete(lockPath);
+    releaseLock(lockPath, owner);
+  }
+}
+
+/** Not ours any more if this process was suspended and another took over. */
+function releaseLock(lockPath: string, owner: string): void {
+  if (readLockOwner(lockPath) === owner) fs.rmSync(lockPath, { force: true });
+}
+
+/** Throw when another process took over the lock we hold on `filePath`. */
+function assertStillLocked(filePath: string): void {
+  const lockPath = `${filePath}.lock`;
+  const owner = heldLocks.get(lockPath);
+  if (owner !== undefined && readLockOwner(lockPath) !== owner) {
+    throw new ConfigurationError(
+      `Another oss-scout process saved ${filePath} while this one was suspended, so nothing was saved. Try again.`,
+    );
   }
 }
 
@@ -161,7 +188,7 @@ function clearStaleLock(
   try {
     if (isStaleLock(lockPath, checkAge)) fs.rmSync(lockPath, { force: true });
   } finally {
-    fs.rmSync(takeoverPath, { force: true });
+    releaseLock(takeoverPath, owner);
   }
 }
 
@@ -219,9 +246,10 @@ export function writeFileAtomic(filePath: string, data: string): void {
   const tmpPath = `${filePath}.tmp.${process.pid}.${tmpCounter++}`;
   try {
     fs.writeFileSync(tmpPath, data, { mode: 0o600 });
+    assertStillLocked(filePath);
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
-    // Do not leave an orphan tmp file behind on a failed write or rename
+    // Do not leave an orphan tmp file behind on a failure above
     try {
       fs.unlinkSync(tmpPath);
     } catch {

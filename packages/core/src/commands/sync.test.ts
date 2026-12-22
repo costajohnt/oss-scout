@@ -102,6 +102,14 @@ describe("runSync", () => {
     expect(fakeScout.saveLocal).toHaveBeenCalledOnce();
   });
 
+  it("reports the original failure when saving fails as well", async () => {
+    fakeScout.syncOpenPRs.mockRejectedValueOnce(new Error("Bad credentials"));
+    fakeScout.saveLocal.mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    await expect(runSync()).rejects.toThrow("Bad credentials");
+  });
+
   it("still checkpoints for gist-mode scouts", async () => {
     await runSync();
     expect(fakeScout.checkpoint).toHaveBeenCalled();

@@ -4,6 +4,8 @@
  * scores. Cheaper than a full bootstrap; meant for periodic / daily runs.
  */
 
+import { errorMessage } from "../core/errors.js";
+import { warn } from "../core/logger.js";
 import { persistScout, withScout } from "./with-scout.js";
 import type { ScoutState } from "../core/schemas.js";
 import type { SyncResult } from "../core/types.js";
@@ -21,7 +23,11 @@ export async function runSync(options?: {
       result = await scout.syncOpenPRs();
     } catch (err) {
       // An auth or rate-limit error can land after PR changes were recorded.
-      scout.saveLocal();
+      try {
+        scout.saveLocal();
+      } catch (saveErr) {
+        warn("sync", `State was not saved: ${errorMessage(saveErr)}`);
+      }
       throw err;
     }
     // persistScout retries a failed gist push and prints a warning, so its

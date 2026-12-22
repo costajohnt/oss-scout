@@ -190,6 +190,39 @@ describe("local-state", () => {
       expect(fs.readdirSync(tmpDir)).toEqual([]);
     });
 
+    it("does not save after another process took the lock over", () => {
+      const state = ScoutStateSchema.parse({ version: 1 });
+      saveLocalState(state);
+      const before = fs.readFileSync(path.join(tmpDir, "state.json"), "utf-8");
+
+      expect(() =>
+        withStateLock(() => {
+          holdLock(live());
+          saveLocalState({ ...state, lastSearchAt: "2026-01-01" });
+        }),
+      ).toThrow("nothing was saved");
+
+      expect(fs.readFileSync(path.join(tmpDir, "state.json"), "utf-8")).toBe(
+        before,
+      );
+      // The new owner's lock stays, and no tmp file does.
+      expect(fs.readdirSync(tmpDir).sort()).toEqual([
+        "state.json",
+        "state.json.lock",
+      ]);
+      expect(fs.readFileSync(lockPath(), "utf-8")).toBe(live());
+    });
+
+    it("nests with a second copy of this module in the process", async () => {
+      vi.resetModules();
+      const copy = await import("./local-state.js");
+      expect(copy.withStateLock).not.toBe(withStateLock);
+      expect(withStateLock(() => copy.withStateLock(() => "inner"))).toBe(
+        "inner",
+      );
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
+    });
+
     it("recovers when a process crashed while taking over a lock", () => {
       const dead = `999999999 ${os.hostname()} x`;
       holdLock(dead);

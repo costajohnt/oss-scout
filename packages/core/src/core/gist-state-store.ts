@@ -10,7 +10,7 @@ import * as path from "path";
 import { ScoutStateSchema, parseScoutState } from "./schemas.js";
 import type { ScoutState } from "./schemas.js";
 import { getDataDir } from "./utils.js";
-import { readStateFile, writeFileAtomic } from "./local-state.js";
+import { readStateFile, withFileLock, writeFileAtomic } from "./local-state.js";
 import { mergeGistState } from "./state-merge.js";
 import { debug, warn } from "./logger.js";
 import {
@@ -430,10 +430,22 @@ export class GistStateStore {
     }
   }
 
+  /**
+   * Merges with what is there: after another process's failed push, the cache
+   * holds the only copy of its changes. `gistId` is this state's, because the
+   * cached one may name a deleted gist (#410).
+   */
   private writeCache(state: ScoutState): void {
     if (this.cacheUnreadable) return;
     try {
-      writeFileAtomic(getCachePath(), JSON.stringify(state, null, 2) + "\n");
+      const cachePath = getCachePath();
+      withFileLock(cachePath, () => {
+        const cached = readStateFile(cachePath);
+        const toWrite = cached
+          ? { ...mergeGistState(state, cached), gistId: state.gistId }
+          : state;
+        writeFileAtomic(cachePath, JSON.stringify(toWrite, null, 2) + "\n");
+      });
     } catch (err) {
       warn(MODULE, `Failed to write cache: ${errorMessage(err)}`);
     }
