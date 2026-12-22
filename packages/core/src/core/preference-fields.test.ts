@@ -95,15 +95,15 @@ describe("preference-fields", () => {
 
     describe("strict number parsing (issue #421)", () => {
       it("rejects a trailing non-digit in an integer field (50O)", () => {
-        expect(() =>
-          applyPreferenceField(defaults, "minStars", "50O"),
-        ).toThrow('Invalid number for "minStars"');
+        expect(() => applyPreferenceField(defaults, "minStars", "50O")).toThrow(
+          'Invalid number for "minStars"',
+        );
       });
 
       it("rejects scientific notation in an integer field (1e3)", () => {
-        expect(() =>
-          applyPreferenceField(defaults, "minStars", "1e3"),
-        ).toThrow('Invalid number for "minStars"');
+        expect(() => applyPreferenceField(defaults, "minStars", "1e3")).toThrow(
+          'Invalid number for "minStars"',
+        );
       });
 
       it("rejects a negative minStars", () => {
@@ -125,14 +125,15 @@ describe("preference-fields", () => {
       });
 
       it("accepts a valid integer", () => {
-        expect(
-          applyPreferenceField(defaults, "minStars", "100").minStars,
-        ).toBe(100);
+        expect(applyPreferenceField(defaults, "minStars", "100").minStars).toBe(
+          100,
+        );
       });
 
       it("accepts a valid float", () => {
         expect(
-          applyPreferenceField(defaults, "diversityRatio", "0.75").diversityRatio,
+          applyPreferenceField(defaults, "diversityRatio", "0.75")
+            .diversityRatio,
         ).toBe(0.75);
       });
     });

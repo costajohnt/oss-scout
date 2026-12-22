@@ -476,10 +476,7 @@ function clampNegativeMinStars(
     return state;
   }
   const preferences = prefs as Record<string, unknown>;
-  if (
-    typeof preferences.minStars !== "number" ||
-    preferences.minStars >= 0
-  ) {
+  if (typeof preferences.minStars !== "number" || preferences.minStars >= 0) {
     return state;
   }
   return { ...state, preferences: { ...preferences, minStars: 50 } };
