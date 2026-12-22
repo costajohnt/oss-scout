@@ -125,6 +125,12 @@ export interface IssueCandidate {
    * lack it and read as open.
    */
   issueState?: "open" | "closed";
+  /**
+   * Why the existing-PR or claim check could not be completed, e.g. an API
+   * error (#450). Those checks then report a pass in `vettingResult`, which
+   * must not be read as "nobody is working on it". Absent when both completed.
+   */
+  availabilityUnknown?: string;
   vettingResult: IssueVettingResult;
   projectHealth: ProjectHealth;
   antiLLMPolicy: AntiLLMPolicyResult;

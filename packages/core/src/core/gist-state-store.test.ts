@@ -186,6 +186,31 @@ describe("GistStateStore", () => {
       expect(fs.readFileSync(cachePath, "utf-8")).toBe("precious");
     });
 
+    it("adopts the gist when only the reply to creating it was lost (#450)", async () => {
+      const create = vi
+        .fn()
+        .mockRejectedValue(
+          Object.assign(new Error("socket hang up"), { status: 500 }),
+        );
+      const list = vi
+        .fn()
+        .mockResolvedValueOnce({ data: [] })
+        .mockResolvedValue({
+          data: [{ id: "made-it", description: "oss-scout-state" }],
+        });
+      const octokit = makeOctokit({
+        create,
+        list,
+        get: vi.fn().mockResolvedValue(gistResponse(makeState(), "made-it")),
+      });
+
+      const result = await new GistStateStore(octokit).bootstrap();
+
+      expect(result.gistId).toBe("made-it");
+      expect(result.degraded).toBeUndefined();
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
     it("stops searching after a short page (account fully scanned)", async () => {
       const octokit = makeOctokit({
         list: vi.fn().mockResolvedValue({

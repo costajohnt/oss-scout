@@ -260,6 +260,7 @@ describe("IssueVetter", () => {
       const result = await vetter.vetIssue(VALID_ISSUE_URL);
       // The degraded verdict must not be pinned for the cache TTL
       expect(result.recommendation).toBe("needs_review");
+      expect(result.availabilityUnknown).toBe("Network error");
       expect(cacheSet).not.toHaveBeenCalled();
     });
 
@@ -318,6 +319,7 @@ describe("IssueVetter", () => {
       expect(result.vettingResult.passedAllChecks).toBe(true);
       expect(result.viabilityScore).toBeGreaterThan(0);
       expect(result.issueState).toBe("open");
+      expect(result).not.toHaveProperty("availabilityUnknown");
     });
 
     it("uses a prefetched core instead of calling issues.get (#169)", async () => {

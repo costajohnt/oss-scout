@@ -118,7 +118,12 @@ export function toGistOctokit(octokit: Octokit): GistOctokitLike {
         return { data: { id: data.id, files } };
       },
       async create(params) {
-        const { data } = await octokit.gists.create(params);
+        // A lost reply does not mean nothing was created, so the client must
+        // not send this again (#450).
+        const { data } = await octokit.gists.create({
+          ...params,
+          request: { retries: 0 },
+        });
         if (!data.id) throw new Error("Gist create returned no id");
         return { data: { id: data.id } };
       },
@@ -540,12 +545,30 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       if (firstHardError) break;
       const task = this.vetIssue(item.issueUrl)
         .then((candidate) => {
+          const status = this.classifyVetResult(candidate);
+          // A failed check reports a pass, so "available" would be a guess.
+          // As an error it leaves the recorded status alone (#450).
+          if (
+            status === "still_available" &&
+            candidate.availabilityUnknown !== undefined
+          ) {
+            results.push({
+              issueUrl: item.issueUrl,
+              repo: item.repo,
+              number: item.number,
+              title: item.title,
+              status: "error",
+              ok: false,
+              errorMessage: `Could not check availability: ${candidate.availabilityUnknown}`,
+            });
+            return;
+          }
           results.push({
             issueUrl: item.issueUrl,
             repo: item.repo,
             number: item.number,
             title: item.title,
-            status: this.classifyVetResult(candidate),
+            status,
             ok: true,
             recommendation: candidate.recommendation,
             viabilityScore: candidate.viabilityScore,
@@ -631,9 +654,11 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
 
     let prunedCount: number | undefined;
     if (options?.prune) {
+      // "error" says nothing about the issue, so an outage must not empty the
+      // list (#450).
       const unavailableUrls = new Set(
         results
-          .filter((r) => r.status !== "still_available")
+          .filter((r) => r.status !== "still_available" && r.status !== "error")
           .map((r) => r.issueUrl),
       );
       const before = (this.state.savedResults ?? []).length;

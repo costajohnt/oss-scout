@@ -239,24 +239,7 @@ export class GistStateStore {
 
     // 2. Search user's gists
     const search = await this.searchForGist();
-    if (search.id) {
-      debug(MODULE, `Found gist via search: ${search.id}`);
-      this.saveGistId(search.id);
-      this.gistId = search.id;
-      const fetched = await this.fetchGistState(search.id);
-      if (fetched.kind === "ok") {
-        const state = this.mergeCacheInto(fetched.state);
-        this.writeCache(state);
-        return { gistId: search.id, state, created: false };
-      }
-      // Gist exists but content failed validation — fall back to cache
-      // to avoid overwriting the user's data by creating a new gist.
-      warn(
-        MODULE,
-        `Found existing gist ${search.id} but content failed validation. Using local cache to avoid data loss.`,
-      );
-      return this.bootstrapFromCache("unknown");
-    }
+    if (search.id) return this.adoptGist(search.id);
     if (!search.exhaustive) {
       // The account has more gists than we scanned; an existing state gist
       // may sit beyond the scan window, and creating a new one would fork
@@ -275,11 +258,41 @@ export class GistStateStore {
     const state: ScoutState = cached
       ? { ...cached, gistId: undefined }
       : ScoutStateSchema.parse({ version: 1 });
-    const newId = await this.createGist(state);
+    let newId: string;
+    try {
+      newId = await this.createGist(state);
+    } catch (err) {
+      // The gist may exist even though the reply never arrived; use it rather
+      // than leave it behind and create another one next time (#450).
+      rethrowIfFatal(err);
+      const retry = await this.searchForGist();
+      if (!retry.id) throw err;
+      return this.adoptGist(retry.id);
+    }
     this.saveGistId(newId);
     this.gistId = newId;
     this.writeCache(state);
     return { gistId: newId, state, created: true };
+  }
+
+  /** Use an existing state gist found by search. */
+  private async adoptGist(gistId: string): Promise<BootstrapResult> {
+    debug(MODULE, `Found gist via search: ${gistId}`);
+    this.saveGistId(gistId);
+    this.gistId = gistId;
+    const fetched = await this.fetchGistState(gistId);
+    if (fetched.kind === "ok") {
+      const state = this.mergeCacheInto(fetched.state);
+      this.writeCache(state);
+      return { gistId, state, created: false };
+    }
+    // Gist exists but content failed validation — fall back to cache
+    // to avoid overwriting the user's data by creating a new gist.
+    warn(
+      MODULE,
+      `Found existing gist ${gistId} but content failed validation. Using local cache to avoid data loss.`,
+    );
+    return this.bootstrapFromCache("unknown");
   }
 
   private bootstrapFromCache(reason: DegradedReason): BootstrapResult {

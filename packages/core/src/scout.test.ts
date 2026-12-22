@@ -1387,10 +1387,13 @@ describe("toGistOctokit adapter (#162)", () => {
   });
 
   it("create returns the id and throws without one", async () => {
-    const ok = toGistOctokit(
-      fakeOctokit({ create: async () => ({ data: { id: "new" } }) }),
-    );
+    const create = vi.fn(async () => ({ data: { id: "new" } }));
+    const ok = toGistOctokit(fakeOctokit({ create }));
     expect((await ok.gists.create({ files: {} })).data.id).toBe("new");
+    // A resend after a lost reply would leave a second gist (#450).
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ request: { retries: 0 } }),
+    );
 
     const bad = toGistOctokit(
       fakeOctokit({ create: async () => ({ data: { id: undefined } }) }),

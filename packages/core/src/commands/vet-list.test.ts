@@ -416,7 +416,7 @@ describe("vetList", () => {
       callCount++;
       if (callCount === 1) return makeIssueCandidate(); // still_available
       if (callCount === 2) return makeIssueCandidate({ notClaimed: false }); // claimed
-      throw new Error("Not Found"); // closed
+      throw Object.assign(new Error("Not Found"), { status: 404 }); // closed
     });
 
     const result = await scout.vetList({ prune: true });
@@ -426,6 +426,48 @@ describe("vetList", () => {
     expect(scout.getSavedResults()[0].issueUrl).toBe(
       "https://github.com/a/b/issues/1",
     );
+  });
+
+  it("keeps results it could not read when pruning (#450)", async () => {
+    const { OssScout } = await import("../scout.js");
+    const state = ScoutStateSchema.parse({ version: 1 });
+    state.savedResults = [makeSavedCandidate()];
+    const scout = new OssScout("fake-token", state);
+    vi.spyOn(scout, "vetIssue").mockRejectedValue(
+      Object.assign(new Error("Server Error"), { status: 500 }),
+    );
+
+    const result = await scout.vetList({ prune: true });
+
+    expect(result.summary.errors).toBe(1);
+    expect(result.prunedCount).toBe(0);
+    expect(scout.getSavedResults()).toHaveLength(1);
+    expect(scout.getState().tombstones).toEqual([]);
+  });
+
+  it("does not call an issue available when its PR check failed (#450)", async () => {
+    const { OssScout } = await import("../scout.js");
+    const state = ScoutStateSchema.parse({ version: 1 });
+    state.savedResults = [makeSavedCandidate({ lastStatus: "has_pr" })];
+    const scout = new OssScout("fake-token", state);
+    const vet = vi.spyOn(scout, "vetIssue");
+    vet.mockResolvedValue({
+      ...makeIssueCandidate(),
+      availabilityUnknown: "Server Error",
+    });
+
+    const result = await scout.vetList({ prune: true });
+
+    expect(result.results).toMatchObject([{ status: "error", ok: false }]);
+    expect(result.transitions).toEqual([]);
+    expect(scout.getSavedResults()[0].lastStatus).toBe("has_pr");
+
+    // A check that did complete still counts.
+    vet.mockResolvedValue({
+      ...makeIssueCandidate({ notClaimed: false }),
+      availabilityUnknown: "Server Error",
+    });
+    expect((await scout.vetList()).results[0].status).toBe("claimed");
   });
 
   it("does not prune when prune option is false", async () => {
