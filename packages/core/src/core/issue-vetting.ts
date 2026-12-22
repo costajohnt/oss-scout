@@ -829,6 +829,9 @@ export class IssueVetter {
       viabilityScore,
       searchPriority,
       ...(complexityUnlocked ? { complexityUnlocked: true } : {}),
+      ...(existingPRCheck.inconclusive || claimCheck.inconclusive
+        ? { availabilityUnknown: existingPRCheck.reason ?? claimCheck.reason }
+        : {}),
     };
 
     // Cache the vetting result to avoid redundant API calls on repeated

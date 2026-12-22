@@ -6,6 +6,7 @@ import type { ScoutState, RepoScore } from "../core/schemas.js";
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();
 const mockSaveResults = vi.fn();
+const mockSaveLocal = vi.fn();
 const mockCheckpoint = vi.fn<() => Promise<boolean>>();
 const mockGetState = vi.fn<() => ScoutState>();
 const mockGetRepoScoreRecord = vi.fn<(repo: string) => RepoScore | undefined>();
@@ -16,6 +17,7 @@ vi.mock("../scout.js", () => ({
     Promise.resolve({
       search: mockSearch,
       saveResults: mockSaveResults,
+      saveLocal: mockSaveLocal,
       checkpoint: mockCheckpoint,
       getState: mockGetState,
       getRepoScoreRecord: mockGetRepoScoreRecord,
@@ -30,7 +32,6 @@ vi.mock("../core/utils.js", () => ({
 }));
 
 vi.mock("../core/local-state.js", () => ({
-  saveLocalState: vi.fn(),
   loadLocalState: vi.fn(() => ({
     version: 1,
     preferences: { persistence: "local" },
@@ -251,7 +252,6 @@ describe("runSearch", () => {
   });
 
   it("saves state after search", async () => {
-    const { saveLocalState } = await import("../core/local-state.js");
     mockSearch.mockResolvedValue({
       candidates: [],
       excludedRepos: [],
@@ -267,7 +267,7 @@ describe("runSearch", () => {
     const { runSearch } = await import("./search.js");
     await runSearch({ maxResults: 5 });
 
-    expect(saveLocalState).toHaveBeenCalled();
+    expect(mockSaveLocal).toHaveBeenCalled();
   });
 
   it("calls checkpoint after search", async () => {
@@ -292,7 +292,6 @@ describe("runSearch", () => {
     // The language-rotation cursor advances even on a zero-candidate broad run
     // (#249 follow-up) — that advance must land on disk before rethrowing.
     const { ValidationError } = await import("../core/errors.js");
-    const { saveLocalState } = await import("../core/local-state.js");
     mockSearch.mockRejectedValue(
       new ValidationError("No issue candidates found", ["broad"]),
     );
@@ -304,12 +303,11 @@ describe("runSearch", () => {
       "No issue candidates found",
     );
 
-    expect(saveLocalState).toHaveBeenCalled();
+    expect(mockSaveLocal).toHaveBeenCalled();
     expect(mockCheckpoint).toHaveBeenCalled();
   });
 
   it("persists the run start on other failures and keeps their error (#419)", async () => {
-    const { saveLocalState } = await import("../core/local-state.js");
     mockSearch.mockRejectedValue(new Error("network exploded"));
     mockIsDirty.mockReturnValue(true);
     mockCheckpoint.mockRejectedValueOnce(new Error("gist exploded"));
@@ -319,8 +317,21 @@ describe("runSearch", () => {
       "network exploded",
     );
 
-    expect(saveLocalState).toHaveBeenCalled();
+    expect(mockSaveLocal).toHaveBeenCalled();
     expect(mockCheckpoint).toHaveBeenCalled();
+  });
+
+  it("keeps the search's error when saving fails as well", async () => {
+    mockSearch.mockRejectedValue(new Error("network exploded"));
+    mockIsDirty.mockReturnValue(true);
+    mockSaveLocal.mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+
+    const { runSearch } = await import("./search.js");
+    await expect(runSearch({ maxResults: 5 })).rejects.toThrow(
+      "network exploded",
+    );
   });
 
   it("marks linkedPR.isStalled when the linked PR is open and stale (#97)", async () => {

@@ -22,6 +22,8 @@ function createMockScout(overrides: Partial<OssScout> = {}): OssScout {
       viabilityScore: 90,
       recommendation: "approve",
     }),
+    reloadLocal: vi.fn(),
+    withLocalLock: vi.fn((fn: () => unknown) => fn()),
     getPreferences: vi.fn().mockReturnValue({
       languages: ["typescript"],
       minStars: 50,
@@ -30,9 +32,10 @@ function createMockScout(overrides: Partial<OssScout> = {}): OssScout {
     saveResults: vi.fn(),
     getSavedResults: vi.fn().mockReturnValue([]),
     getSkippedIssues: vi.fn().mockReturnValue([]),
-    skipIssue: vi.fn(),
+    skipIssue: vi.fn().mockReturnValue(true),
     unskipIssue: vi.fn(),
     clearSkippedIssues: vi.fn(),
+    syncOpenPRs: vi.fn().mockResolvedValue({ checked: 0 }),
     checkpoint: vi.fn().mockResolvedValue(true),
     isDirty: vi.fn().mockReturnValue(false),
     features: vi.fn().mockResolvedValue({
@@ -85,6 +88,31 @@ describe("registerTools", () => {
     expect(names).toContain("scout-features");
     expect(names).toContain("sync");
   });
+
+  it.each([
+    ["search", {}, "search"],
+    ["scout-features", {}, "features"],
+    ["vet", { issueUrl: "u" }, "vetIssue"],
+    ["skip", { action: "list" }, "getSkippedIssues"],
+    ["config", {}, "getPreferences"],
+    ["config-set", { key: "minStars", value: "1" }, "getPreferences"],
+    ["sync", {}, "syncOpenPRs"],
+  ] as const)(
+    "%s picks up saved changes before it reads the state (#440)",
+    async (tool, args, firstRead) => {
+      const order: string[] = [];
+      vi.mocked(scout.reloadLocal).mockImplementation(() => {
+        order.push("reload");
+      });
+      const original = vi.mocked(scout[firstRead]).getMockImplementation();
+      vi.mocked(scout[firstRead] as () => unknown).mockImplementation(() => {
+        order.push("read");
+        return original ? (original as () => unknown)() : [];
+      });
+      await getToolHandler(server, tool)(args, {});
+      expect(order.slice(0, 2)).toEqual(["reload", "read"]);
+    },
+  );
 
   it("marks which tools only read and which can remove data (#453)", () => {
     const hints = Object.fromEntries(
@@ -144,6 +172,18 @@ describe("registerTools", () => {
       expect(result.content[0].text).toContain("failed to persist");
     });
 
+    it("sync warns when its changes were not saved (#439)", async () => {
+      const handler = getToolHandler(server, "sync");
+      const text = async () =>
+        ((await handler({}, {})) as { content: Array<{ text: string }> })
+          .content[0].text;
+      expect(await text()).not.toContain("persistWarning");
+      vi.mocked(scout.syncOpenPRs).mockResolvedValue({
+        persistFailed: true,
+      } as Awaited<ReturnType<OssScout["syncOpenPRs"]>>);
+      expect(await text()).toContain("persistWarning");
+    });
+
     // #212: the JSON tools (search, scout-features, config-set) used to await
     // checkpoint() and discard the boolean, silently swallowing a persist
     // failure. They now carry a top-level persistWarning field on failure.
@@ -186,6 +226,44 @@ describe("registerTools", () => {
         expect(parsed.persistWarning).toBeUndefined();
       },
     );
+  });
+
+  it("config-set holds the state lock from the reload to the save (#409)", async () => {
+    let holding = false;
+    const locked: boolean[] = [];
+    vi.mocked(scout.withLocalLock).mockImplementation((fn) => {
+      holding = true;
+      try {
+        return fn();
+      } finally {
+        holding = false;
+      }
+    });
+    vi.mocked(scout.reloadLocal).mockImplementation(() => {
+      locked.push(holding);
+    });
+    vi.mocked(scout.checkpoint).mockImplementation(async () => {
+      locked.push(holding);
+      return true;
+    });
+    const handler = getToolHandler(server, "config-set");
+    await handler({ key: "minStars", value: "5" }, {});
+    expect(locked).toEqual([true, true]);
+  });
+
+  it("config-set protects a blocklist entry another process just added (#434)", async () => {
+    let stored: string[] = [];
+    vi.mocked(scout.reloadLocal).mockImplementation(() => {
+      stored = ["o/banned"];
+    });
+    vi.mocked(scout.getPreferences).mockImplementation(() =>
+      ScoutPreferencesSchema.parse({ aiPolicyBlocklist: stored }),
+    );
+    const handler = getToolHandler(server, "config-set");
+    expect(
+      await handler({ key: "aiPolicyBlocklist", value: "o/other" }, {}),
+    ).toMatchObject({ isError: true });
+    expect(scout.updatePreferences).not.toHaveBeenCalled();
   });
 
   describe("config-set on aiPolicyBlocklist (#434)", () => {
@@ -257,6 +335,27 @@ describe("registerTools", () => {
         "https://github.com/owner/repo/issues/12",
         undefined,
       );
+    });
+
+    it("reports an issue as already skipped only when nothing changed (#407)", async () => {
+      const handler = getToolHandler(server, "skip");
+      const args = {
+        action: "add",
+        issueUrl: "https://github.com/o/r/issues/1",
+      };
+      vi.mocked(scout.getSkippedIssues).mockReturnValue([
+        { url: args.issueUrl, permanent: false },
+      ] as ReturnType<OssScout["getSkippedIssues"]>);
+
+      expect(await handler(args, {})).toMatchObject({
+        content: [{ text: `Skipped: ${args.issueUrl}` }],
+      });
+      vi.mocked(scout.skipIssue).mockReturnValue(false);
+      expect(await handler(args, {})).toMatchObject({
+        content: [{ text: `Already in skip list: ${args.issueUrl}` }],
+      });
+      // The entry's new date has to be saved too.
+      expect(scout.checkpoint).toHaveBeenCalledTimes(2);
     });
 
     it("remove stays unvalidated so legacy junk entries can be cleaned", async () => {

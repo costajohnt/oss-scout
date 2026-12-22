@@ -376,6 +376,19 @@ describe("search pipeline e2e (#161)", () => {
     );
   });
 
+  it("does not return an issue skipped with different URL casing (#440)", async () => {
+    const scout = freshScout();
+    scout.skipIssue("https://github.com/Test-Org/Test-Repo/issues/7");
+    await expect(
+      scout.search({
+        maxResults: 5,
+        strategies: ["broad"],
+        interPhaseDelayMs: 0,
+        broadPhaseDelayMs: 0,
+      }),
+    ).rejects.toThrow("No issue candidates found");
+  });
+
   it("advances the persisted language-rotation offset across consecutive runs (#249 follow-up)", async () => {
     const scout = freshScout();
     expect(scout.getState().searchRotation.languageOffset).toBe(0);

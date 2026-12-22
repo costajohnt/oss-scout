@@ -177,7 +177,9 @@ function dropReason(
   if (orgName && config.excludeOrgs.has(orgName)) return "excluded orgs";
   if (config.aiBlocklisted.has(repoLower)) return "AI-policy repos";
   if (config.lowScoringRepos.has(repoLower)) return "low-scoring repos";
-  if (config.skippedUrls.has(item.html_url)) return "skipped or recently shown";
+  if (config.skippedUrls.has(item.html_url.toLowerCase())) {
+    return "skipped or recently shown";
+  }
   // An unparseable updated_at (the adapters map a missing timestamp to
   // "") makes daysBetween return NaN, and NaN > maxAgeDays is false — so
   // undated issues sailed through the staleness filter (#289). Treat an
@@ -1042,7 +1044,9 @@ export class IssueDiscovery {
       ),
       aiBlocklisted,
       lowScoringRepos,
-      skippedUrls: options.skippedUrls ?? new Set<string>(),
+      skippedUrls: new Set(
+        [...(options.skippedUrls ?? [])].map((u) => u.toLowerCase()),
+      ),
       now: new Date(),
       includeDocIssues: config.includeDocIssues ?? true,
       complexRepos: new Set(
