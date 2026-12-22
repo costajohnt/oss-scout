@@ -95,7 +95,7 @@ export function buildReport(summary: VetEvalSummary, meta: ReportMeta): string {
   for (const r of summary.measurable) {
     lines.push(
       `| ${r.fixture.id} | ${r.fixture.outcome.label} | ${r.fixture.expectedVerdict} | ` +
-        `${r.recommendation} | ${r.viabilityScore} | ${gradeIcon[r.verdictGrade]} ${r.verdictGrade} |`,
+        `${r.recommendation} | ${r.viabilityScore} | ${gradeIcon[r.verdictGrade]} ${r.verdictGrade}${r.fixture.knownMiss ? " (known miss)" : ""} |`,
     );
   }
   lines.push("");

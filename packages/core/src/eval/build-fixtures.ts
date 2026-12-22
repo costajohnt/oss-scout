@@ -105,6 +105,7 @@ function buildOne(entry: (typeof GROUND_TRUTH)[number]): VetFixture {
     outcome: entry.outcome,
     measurable: entry.measurable,
     expectedVerdict: entry.expectedVerdict,
+    knownMiss: entry.knownMiss,
     fidelityNote: entry.fidelityNote,
     vaultSource:
       "open-source/potential-issue-list.md, open-source/skipped-issues.md",

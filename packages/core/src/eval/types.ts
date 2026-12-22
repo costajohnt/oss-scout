@@ -25,6 +25,11 @@ export type OutcomeLabel = z.infer<typeof OutcomeLabelSchema>;
 export const VetTimeFactsSchema = z.object({
   /** Was there already a PR addressing this issue at vet time? */
   hasExistingPR: z.boolean(),
+  /** The PR behind hasExistingPR, when it had closed without merging by vet
+   * time. Unset means an open PR, or none. */
+  closedPR: z
+    .object({ number: z.number().int(), author: z.string(), url: z.string() })
+    .optional(),
   /** Was the issue already claimed (assignee or claim comment) at vet time? */
   isClaimed: z.boolean(),
   /** Was the repo judged active (recent commits, not abandoned)? */
@@ -94,6 +99,9 @@ export const VetFixtureSchema = z
     /** What the ground truth says the right call was, independent of
      * whether oss-scout's current features could detect it. */
     expectedVerdict: z.enum(["pursue", "skip"]),
+    /** Why the current rules get this one wrong and are kept anyway. It still
+     * counts as wrong, but does not fail CI, until the verdict changes. */
+    knownMiss: z.string().min(1).optional(),
     /** Free-text: why measurable is what it is, provenance of vetTimeFacts,
      * and any known drift between reconstruction and actual vet-time state. */
     fidelityNote: z.string(),
@@ -102,6 +110,9 @@ export const VetFixtureSchema = z
   })
   .refine((f) => f.issue.updatedAtVetTime.slice(0, 10) <= f.vetDate, {
     message: "issue.updatedAtVetTime must not be after vetDate",
+  })
+  .refine((f) => !f.vetTimeFacts.closedPR || f.vetTimeFacts.hasExistingPR, {
+    message: "vetTimeFacts.closedPR needs hasExistingPR",
   });
 export type VetFixture = z.infer<typeof VetFixtureSchema>;
 

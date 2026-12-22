@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { VetFixture } from "./types.js";
 import {
   describeWrongVerdicts,
+  evalFailures,
   gradeVerdict,
   runFixture,
   summarize,
@@ -211,6 +212,45 @@ describe("describeWrongVerdicts", () => {
     expect(
       describeWrongVerdicts(summarize([runFixture(makeFixture())])),
     ).toEqual([]);
+  });
+});
+
+describe("evalFailures", () => {
+  const { issue, vetTimeFacts } = makeFixture();
+  const closedPR = {
+    number: 9,
+    author: "alice",
+    url: "https://github.com/o/r/pull/9",
+  };
+  // A closed closing PR is a skip, so "pursue" is a miss.
+  const miss = {
+    issue,
+    vetTimeFacts: { ...vetTimeFacts, hasExistingPR: true, closedPR },
+  };
+  const knownMiss = "kept on purpose";
+  const failures = (overrides: Partial<VetFixture>) =>
+    evalFailures(summarize([runFixture(makeFixture(overrides))]));
+
+  it("fails on a wrong verdict, but not on a known miss", () => {
+    expect(failures({})).toEqual([]);
+    expect(failures(miss)).toEqual(["synthetic-1: wrong verdict"]);
+    expect(failures({ ...miss, knownMiss })).toEqual([]);
+  });
+
+  it("still counts and prints a known miss as wrong", () => {
+    const summary = summarize([
+      runFixture(makeFixture({ ...miss, knownMiss })),
+    ]);
+    expect(summary.accuracy.wrong).toBe(1);
+    expect(describeWrongVerdicts(summary)).toEqual([
+      expect.stringContaining("[known miss: kept on purpose]"),
+    ]);
+  });
+
+  it("fails once a known miss is no longer wrong", () => {
+    expect(failures({ knownMiss })).toEqual([
+      "synthetic-1: no longer a miss, remove its knownMiss",
+    ]);
   });
 });
 

@@ -80,7 +80,12 @@ export function runFixture(
       authorLooksLikeBot: looksLikeBotLogin(issue.authorLogin),
     },
     username: "",
-    existingPRCheck: { passed: !vetTimeFacts.hasExistingPR, linkedPR: null },
+    existingPRCheck: {
+      passed: !vetTimeFacts.hasExistingPR,
+      linkedPR: vetTimeFacts.closedPR
+        ? { ...vetTimeFacts.closedPR, state: "closed", merged: false }
+        : null,
+    },
     claimCheck: { passed: !vetTimeFacts.isClaimed },
     projectHealth: {
       repo: `${fixture.owner}/${fixture.repo}`,
@@ -203,13 +208,34 @@ export function summarize(results: VetEvalResult[]): VetEvalSummary {
   };
 }
 
-/** What the CLI prints and exits with 1 for: confidently wrong verdicts. */
+/** Confidently wrong verdicts, known misses included. */
 export function describeWrongVerdicts(summary: VetEvalSummary): string[] {
   return summary.measurable
     .filter((r) => r.verdictGrade === "wrong")
     .map(
       (r) =>
         `${r.fixture.id}: ${r.recommendation}, expected ${r.fixture.expectedVerdict}` +
-        ` (${r.reasonsToSkip.join("; ") || "no reasons to skip"})`,
+        ` (${r.reasonsToSkip.join("; ") || "no reasons to skip"})` +
+        (r.fixture.knownMiss ? ` [known miss: ${r.fixture.knownMiss}]` : ""),
     );
+}
+
+/**
+ * What the CLI exits with 1 for: wrong verdicts nobody has accepted, and
+ * knownMiss markers that no longer hold.
+ */
+export function evalFailures(summary: VetEvalSummary): string[] {
+  const isWrong = (r: VetEvalResult) => r.verdictGrade === "wrong";
+  const fresh = summary.measurable.filter(
+    (r) => isWrong(r) && !r.fixture.knownMiss,
+  );
+  const fixed = summary.results.filter(
+    (r) => r.fixture.knownMiss && !isWrong(r),
+  );
+  return [
+    ...fresh.map((r) => `${r.fixture.id}: wrong verdict`),
+    ...fixed.map(
+      (r) => `${r.fixture.id}: no longer a miss, remove its knownMiss`,
+    ),
+  ];
 }

@@ -30,6 +30,7 @@ export interface ManifestEntry {
   };
   measurable: boolean;
   expectedVerdict: "pursue" | "skip";
+  knownMiss?: string;
   fidelityNote: string;
 }
 
@@ -347,7 +348,12 @@ export const GROUND_TRUTH: ManifestEntry[] = [
     issueNumber: 8216,
     vetDate: "2026-04-12",
     vetTimeFacts: {
-      hasExistingPR: false,
+      hasExistingPR: true,
+      closedPR: {
+        number: 8500,
+        author: "officialasishkumar",
+        url: "https://github.com/backstage/community-plugins/pull/8500",
+      },
       isClaimed: false,
       projectActive: true,
       contributionGuidelinesFound: true,
@@ -362,10 +368,12 @@ export const GROUND_TRUTH: ManifestEntry[] = [
         "cycle (verified live: merged=true)",
       prUrl: "https://github.com/backstage/community-plugins/pull/8547",
     },
-    measurable: false,
+    measurable: true,
     expectedVerdict: "pursue",
+    knownMiss:
+      "The reporter-offer rule skips every issue whose reporter offered the fix, and a closed closing PR is a skip too. Here ours merged anyway.",
     fidelityNote:
-      "Not graded: the outcome was a won race. By the vet date the reporter had answered 'Yes I am willing to submit a PR!', a maintainer had invited that PR (2026-04-07) and someone else's closing PR #8500 had been opened and withdrawn (2026-04-09). The reporter's own PR #8584 followed on 2026-04-16. Skipping an issue its reporter offered to fix is the intended rule, and nothing at vet time showed that our PR would win. Checked against the live timeline on 2026-12-21.",
+      "Graded: the vetter models both signals that decide it. By the vet date the reporter had answered 'Yes I am willing to submit a PR!', a maintainer had invited that PR (2026-04-07), and someone else's closing PR #8500 had been opened and closed unmerged (2026-04-09), recorded in closedPR. Pursuing still paid off: our PR #8547 merged, while the reporter's own #8584, opened 2026-04-16, was closed. The rules stay as they are, so this is a known miss. Checked against the live timeline on 2026-12-21.",
   },
 
   // ---------------------------------------------------------------------
