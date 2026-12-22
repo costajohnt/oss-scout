@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { info } from "./logger.js";
 import type { Octokit } from "@octokit/rest";
 import type { SearchBudgetTracker } from "./search-budget.js";
 import type { GitHubSearchItem } from "./issue-filtering.js";
@@ -9,7 +10,7 @@ import {
   sweepStarredRepos,
 } from "./starred-sweep.js";
 
-vi.mock("./logger.js", () => ({ warn: vi.fn() }));
+vi.mock("./logger.js", () => ({ info: vi.fn(), warn: vi.fn() }));
 
 const octokit = {} as Octokit;
 const tracker = {} as SearchBudgetTracker;
@@ -95,6 +96,40 @@ describe("sweepStarredRepos", () => {
     expect(res.cursors["a/1"]).toBe("2026-12-02T00:00:00.000Z");
   });
 
+  it("queries the repos of an overflowing batch one by one", async () => {
+    const search = vi.fn(async (_octokit: unknown, { q }: { q: string }) =>
+      q.includes("repo:a/busy")
+        ? {
+            total_count: 500,
+            items: [item("a/busy", 1, "2026-12-02T00:00:00Z")],
+          }
+        : {
+            total_count: 1,
+            items: [item("a/quiet", 1, "2026-12-12T00:00:00Z")],
+          },
+    );
+    const res = await sweepStarredRepos(
+      octokit,
+      ["a/busy", "a/quiet"],
+      {
+        "a/busy": "2026-12-01T00:00:00.000Z",
+        "a/quiet": "2026-12-10T00:00:00.000Z",
+      },
+      NOW,
+      tracker,
+      search as unknown as Parameters<typeof sweepStarredRepos>[5],
+    );
+    expect(search).toHaveBeenCalledTimes(3);
+    expect(res.items.map((i) => i.html_url.slice(19))).toEqual([
+      "a/busy/issues/1",
+      "a/quiet/issues/1",
+    ]);
+    expect(res.cursors).toEqual({
+      "a/busy": "2026-12-02T00:00:00.000Z",
+      "a/quiet": NOW.toISOString(),
+    });
+  });
+
   it("keeps cursors of a failed batch and reports all-failed", async () => {
     const search = vi.fn().mockRejectedValue(new Error("502"));
     const cursors = { "a/1": "2026-12-01T00:00:00.000Z" };
@@ -113,7 +148,7 @@ describe("sweepStarredRepos", () => {
 });
 
 describe("interleaveByRepo", () => {
-  it("takes one issue per repo per round, newest first", () => {
+  it("takes one issue per repo per round, oldest first, leading from both ends", () => {
     const items = [
       item("a/1", 1, "2026-12-01T00:00:00Z"),
       item("a/1", 2, "2026-12-02T00:00:00Z"),
@@ -123,10 +158,10 @@ describe("interleaveByRepo", () => {
     ];
     expect(interleaveByRepo(items).map((i) => i.html_url.slice(19))).toEqual([
       "b/2/issues/1",
-      "a/1/issues/3",
+      "a/1/issues/1",
       "c/3/issues/1",
       "a/1/issues/2",
-      "a/1/issues/1",
+      "a/1/issues/3",
     ]);
   });
 });
@@ -135,11 +170,32 @@ describe("holdCursors", () => {
   it("moves a cursor back before the oldest unhandled issue of its repo only", () => {
     const now = NOW.toISOString();
     expect(
-      holdCursors({ "a/1": now, "b/2": now }, [
-        item("a/1", 2, "2026-12-03T00:00:00Z"),
-        item("a/1", 1, "2026-12-01T00:00:00Z"),
-      ]),
+      holdCursors(
+        { "a/1": now, "b/2": now },
+        [
+          item("a/1", 2, "2026-12-03T00:00:00Z"),
+          item("a/1", 1, "2026-12-01T00:00:00Z"),
+        ],
+        NOW,
+      ),
     ).toEqual({ "a/1": "2026-11-30T23:59:59.000Z", "b/2": now });
+  });
+
+  it("holds a cursor for at most the first-sweep lookback and logs the rest", () => {
+    expect(
+      holdCursors(
+        { "a/1": NOW.toISOString() },
+        [
+          item("a/1", 1, "2026-10-01T00:00:00Z"),
+          item("a/1", 2, "2026-12-01T00:00:00Z"),
+        ],
+        NOW,
+      ),
+    ).toEqual({ "a/1": "2026-11-14T00:00:00.000Z" });
+    expect(info).toHaveBeenCalledWith(
+      "starred-sweep",
+      expect.stringContaining("a/1 (1)"),
+    );
   });
 });
 

@@ -1089,6 +1089,18 @@ describe("IssueDiscovery", () => {
         complete: false,
       });
       expect(await windowsRead()).toEqual({ starred: false, seedOrgs: false });
+
+      // Listed, but the rate limit came while vetting: returned, then thrown.
+      mockFilterVetAndScore.mockResolvedValueOnce({
+        candidates: [],
+        allVetFailed: false,
+        rateLimitHit: true,
+      });
+      expect(await windowsRead()).toEqual({ starred: false, seedOrgs: false });
+      mockFilterVetAndScore.mockRejectedValueOnce(
+        Object.assign(new Error("API rate limit exceeded"), { status: 403 }),
+      );
+      expect(await windowsRead()).toEqual({ starred: false, seedOrgs: false });
     });
 
     describe("Phase 3: rate limits are reported as such (#439)", () => {
@@ -2373,7 +2385,7 @@ describe("IssueDiscovery", () => {
       await expect(run()).rejects.toThrow("Unauthorized");
     });
 
-    it("vets repos in turn, newest first, and moves a cursor only past settled issues", async () => {
+    it("vets repos in turn, oldest first, and moves a cursor only past settled issues", async () => {
       const { discovery, vet, run } = setup(["star/a", "star/b"]);
       mockSearchIssuesGraphQLFirst.mockResolvedValue({
         total_count: 4,
@@ -2390,20 +2402,55 @@ describe("IssueDiscovery", () => {
         candidates: [makeCandidate("star/b", "starred")],
         allFailed: false,
         rateLimitHit: false,
-        settledUrls: [url("star/a", 3), url("star/b", 1)],
+        settledUrls: [url("star/a", 1), url("star/b", 1)],
       });
 
       await run();
 
-      expect((vet.mock.calls[0]![0] as string[]).slice(0, 2)).toEqual([
-        url("star/a", 3),
+      expect((vet.mock.calls[0]![0] as string[]).slice(0, 3)).toEqual([
         url("star/b", 1),
+        url("star/a", 1),
+        url("star/a", 2),
       ]);
       const cursors = discovery.starredSweepCursors!;
-      expect(cursors["star/a"]).toBe("2026-12-02T23:59:59.000Z");
+      expect(cursors["star/a"]).toBe("2026-12-03T23:59:59.000Z");
       expect(Date.parse(cursors["star/b"]!)).toBeGreaterThan(
         Date.parse("2026-12-05T00:00:00Z"),
       );
+    });
+
+    it("reads a good issue again when other results took its place", async () => {
+      const { discovery, vet } = setup(["star/a"]);
+      mockSearchIssuesGraphQLFirst.mockResolvedValue({
+        total_count: 1,
+        items: [sweptItem("star/a", 1, 5)],
+      });
+      const swept = makeCandidate("star/a", "starred");
+      vet.mockResolvedValue({
+        candidates: [swept],
+        allFailed: false,
+        rateLimitHit: false,
+        settledUrls: [swept.issue.url],
+      });
+      const search = (maxResults: number) =>
+        discovery.searchIssues({
+          maxResults,
+          strategies: ["merged", "starred"],
+          full: true,
+          starredSweep: { cursors: { "star/a": LAST_SWEEP } },
+        });
+
+      const { candidates } = await search(1);
+      expect(candidates.map((c) => c.issue.repo)).toEqual(["org/merged"]);
+      expect(discovery.starredSweepCursors!["star/a"]).toBe(
+        "2026-12-04T23:59:59.000Z",
+      );
+
+      // Shown this time, so the cursor moves on.
+      expect((await search(2)).candidates).toHaveLength(2);
+      expect(
+        Date.parse(discovery.starredSweepCursors!["star/a"]!),
+      ).toBeGreaterThan(Date.parse("2026-12-05T00:00:00Z"));
     });
 
     it("does not vet or return an issue the labeled pass already found", async () => {

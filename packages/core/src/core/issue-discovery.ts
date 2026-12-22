@@ -481,8 +481,8 @@ async function runPhase2(
 /**
  * Phase 3: Actively maintained repos. Reads the seed and starred repos first
  * and looks for further repos (by topic, language, stars and recent push) only
- * when those yield nothing viable. `listingComplete` is false when some of the
- * seed and starred repos were not read.
+ * when those yield nothing viable. `windowsRead` is false when some of the seed
+ * and starred repos were not read, or a rate limit cut their vetting short.
  */
 async function runPhase3(
   octokit: Octokit,
@@ -499,12 +499,12 @@ async function runPhase3(
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
   rotationOffset: number,
   seedSources: RepoSource[],
-): Promise<PhaseResult & { listingComplete: boolean }> {
+): Promise<PhaseResult & { windowsRead: boolean }> {
   info(MODULE, "Phase 3: Searching actively maintained repos...");
 
   const seenRepos = new Set(existingCandidates.map((c) => c.issue.repo));
   const candidates: IssueCandidate[] = [];
-  let listingComplete = true;
+  let windowsRead = true;
   let vetFailed = false;
   let rateLimitHit = false;
 
@@ -564,13 +564,16 @@ async function runPhase3(
 
   if (known.size > 0) {
     try {
-      listingComplete = await listAndVet(sources, "Phase 3 (known repos)");
+      windowsRead = await listAndVet(sources, "Phase 3 (known repos)");
     } catch (err) {
       if (getHttpStatusCode(err) === 401) throw err;
       error = errorMessage(err);
       rateLimitHit ||= isRateLimitError(err);
       warn(MODULE, `Phase 3 vetting failed: ${error}`);
     }
+    // Issues that were listed but not vetted for lack of quota were not
+    // offered to the user, so their repos keep their turn (#414).
+    if (rateLimitHit) windowsRead = false;
   }
 
   // Step 2: look for other repos. Skips from step 1 don't count (#437). After a
@@ -612,7 +615,7 @@ async function runPhase3(
     candidates,
     error: error ?? (vetFailed ? "all vetting failed" : null),
     rateLimitHit,
-    listingComplete,
+    windowsRead,
   };
 }
 
@@ -680,6 +683,9 @@ export class IssueDiscovery {
    */
   starredSweepCursors: Record<string, string> | null = null;
 
+  /** Issues behind the viable candidates the last starred sweep returned. */
+  private sweptViable: GitHubSearchItem[] = [];
+
   /**
    * Which rotating windows the maintained phase of the last searchIssues()
    * read to the end; null when that phase did not run. A window cut short by a
@@ -703,11 +709,12 @@ export class IssueDiscovery {
       MODULE,
       `Starred sweep: ${repos.length} starred repos, no label filter`,
     );
+    const now = new Date();
     const sweep = await sweepStarredRepos(
       this.octokit,
       repos,
       cursors,
-      new Date(),
+      now,
       this.budgetTracker,
     );
     const foundUrls = new Set(found.map((c) => c.issue.url));
@@ -721,15 +728,16 @@ export class IssueDiscovery {
       this.starredSweepCursors = holdCursors(
         sweep.cursors,
         queue.filter((i) => !settled.has(i.html_url)),
+        now,
       );
     };
-    saveCursors([]);
     info(
       MODULE,
       `Starred sweep: ${sweep.items.length} raw, ${queue.length} to vet`,
     );
     // Vetting right after a rate limit would only hit it again.
     if (queue.length === 0 || sweep.rateLimitHit) {
+      saveCursors([]);
       return {
         candidates: [],
         error: sweep.allFailed ? "All starred sweep batches failed" : null,
@@ -756,12 +764,17 @@ export class IssueDiscovery {
       const { candidates, allFailed, rateLimitHit, settledUrls } =
         await this.vetter.vetIssuesParallel(toVet, wanted, "starred");
       saveCursors(settledUrls);
+      const viable = new Set(
+        candidates.filter(isViable).map((c) => c.issue.url),
+      );
+      this.sweptViable = queue.filter((i) => viable.has(i.html_url));
       return {
         candidates,
         error: allFailed ? "all vetting failed" : null,
         rateLimitHit,
       };
     } catch (error) {
+      saveCursors([]);
       if (getHttpStatusCode(error) === 401) throw error;
       const errMsg = errorMessage(error);
       warn(MODULE, `Error vetting starred sweep issues: ${errMsg}`);
@@ -930,6 +943,7 @@ export class IssueDiscovery {
     // Pre-flight rate limit check
     this.rateLimitWarning = null;
     this.starredSweepCursors = null;
+    this.sweptViable = [];
     this.maintainedWindowsRead = null;
     // Fresh GraphQL broad-search counter for this run so the summary reports
     // only this search's GraphQL query spend.
@@ -1243,8 +1257,8 @@ export class IssueDiscovery {
             activitySeeds.rateLimitHit,
         });
         this.maintainedWindowsRead = {
-          starred: result.listingComplete,
-          seedOrgs: result.listingComplete && !orgSeeds.rateLimitHit,
+          starred: result.windowsRead,
+          seedOrgs: result.windowsRead && !orgSeeds.rateLimitHit,
         };
         strategiesUsed.push("maintained");
       },
@@ -1637,6 +1651,17 @@ export class IssueDiscovery {
       maxResults,
       options.diversityRatio ?? 0,
     );
+
+    // A good sweep issue that lost its place to other results was never shown,
+    // so the next sweep has to read it again.
+    if (this.starredSweepCursors) {
+      const shown = new Set(finalPicks.map((c) => c.issue.url));
+      this.starredSweepCursors = holdCursors(
+        this.starredSweepCursors,
+        this.sweptViable.filter((i) => !shown.has(i.html_url)),
+        new Date(),
+      );
+    }
 
     info(
       MODULE,

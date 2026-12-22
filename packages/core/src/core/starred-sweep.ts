@@ -11,7 +11,7 @@
 import type { Octokit } from "@octokit/rest";
 import { errorMessage, getHttpStatusCode, isRateLimitError } from "./errors.js";
 import type { GitHubSearchItem } from "./issue-filtering.js";
-import { warn } from "./logger.js";
+import { info, warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
 import { interleaveArrays, searchIssuesGraphQLFirst } from "./search-phases.js";
 import { extractRepoFromUrl } from "./utils.js";
@@ -55,44 +55,66 @@ const createdMs = (item: GitHubSearchItem): number =>
   Date.parse(String(item.created_at ?? ""));
 
 /**
- * Vetting order for swept issues: one issue per repo per round, newest first,
- * with the repo that has the newest issue leading. Taking them in read order
- * instead gave the whole vet budget to the first few repos of the star list.
+ * Vetting order for swept issues: one issue per repo per round. Within a repo
+ * the oldest comes first, so every settled issue lets the repo's cursor move.
+ * Repos lead in turn from both ends of the backlog: the one whose next issue is
+ * newest, then the one whose next issue is oldest, and so on. When there are
+ * more repos than vets, neither the quiet repos nor the busy ones starve.
  */
 export function interleaveByRepo(
   items: GitHubSearchItem[],
 ): GitHubSearchItem[] {
   const byRepo = new Map<string, GitHubSearchItem[]>();
-  const newestFirst = [...items].sort(
-    (a, b) => (createdMs(b) || 0) - (createdMs(a) || 0),
+  const oldestFirst = [...items].sort(
+    (a, b) => (createdMs(a) || 0) - (createdMs(b) || 0),
   );
-  for (const item of newestFirst) {
+  for (const item of oldestFirst) {
     const queue = byRepo.get(item.repository_url);
     if (queue) queue.push(item);
     else byRepo.set(item.repository_url, [item]);
   }
-  return interleaveArrays([...byRepo.values()]);
+  // Ordered by each repo's oldest issue, since that is how they were added.
+  const oldestLead = [...byRepo.values()];
+  const newestLead = [...oldestLead].reverse();
+  const bothEnds = interleaveArrays([newestLead, oldestLead]);
+  return interleaveArrays([...new Set(bothEnds)]);
 }
 
 /**
  * Move cursors back to just before the oldest issue in `unhandled` for each
- * repo, so the next sweep reads those issues again. Issues of the same repo
- * that were handled come back too; the caller's skip and recently-surfaced
- * lists drop them.
+ * repo, so the next sweep reads those issues again. A cursor is held for at
+ * most {@link SWEEP_INITIAL_LOOKBACK_DAYS}: a repo that files issues faster
+ * than they can be vetted gives up its oldest ones (logged) instead of falling
+ * further behind every run.
  */
 export function holdCursors(
   cursors: Record<string, string>,
   unhandled: GitHubSearchItem[],
+  now: Date,
 ): Record<string, string> {
+  const limit = now.getTime() - SWEEP_INITIAL_LOOKBACK_DAYS * 86_400_000;
   const held = { ...cursors };
+  const givenUp = new Map<string, number>();
   for (const item of unhandled) {
     const repo = extractRepoFromUrl(item.repository_url);
     // GitHub timestamps have second precision and the query is `created:>`.
     const before = createdMs(item) - 1000;
     if (!repo || !held[repo] || Number.isNaN(before)) continue;
-    if (before < Date.parse(held[repo])) {
-      held[repo] = new Date(before).toISOString();
+    if (before < limit) givenUp.set(repo, (givenUp.get(repo) ?? 0) + 1);
+    const target = Math.max(before, limit);
+    if (target < Date.parse(held[repo])) {
+      held[repo] = new Date(target).toISOString();
     }
+  }
+  if (givenUp.size > 0) {
+    info(
+      MODULE,
+      `Starred sweep: giving up on issues older than ${SWEEP_INITIAL_LOOKBACK_DAYS} days that were never vetted: ${[
+        ...givenUp,
+      ]
+        .map(([repo, count]) => `${repo} (${count})`)
+        .join(", ")}`,
+    );
   }
   return held;
 }
@@ -112,9 +134,11 @@ export interface StarredSweepResult {
 /**
  * Search `repos` in batches for open, unassigned, lightly-discussed issues
  * created after each repo's cursor. A batch queries from its oldest cursor
- * and drops items older than their own repo's cursor. Results are sorted
- * oldest first, so a truncated batch advances its cursors only to the newest
- * issue returned and the rest is picked up next run.
+ * and drops items older than their own repo's cursor. When a batch has more
+ * issues than one page, its repos are queried one by one instead, so a repo
+ * with a backlog cannot fill the page and hide its neighbours' new issues.
+ * Results are sorted oldest first: a repo that still overflows its page
+ * advances its cursor only to the newest issue returned.
  */
 export async function sweepStarredRepos(
   octokit: Octokit,
@@ -134,8 +158,12 @@ export async function sweepStarredRepos(
   let rateLimitHit = false;
   let batches = 0;
 
+  const queue: string[][] = [];
   for (let i = 0; i < repos.length; i += SWEEP_REPOS_PER_QUERY) {
-    const batch = repos.slice(i, i + SWEEP_REPOS_PER_QUERY);
+    queue.push(repos.slice(i, i + SWEEP_REPOS_PER_QUERY));
+  }
+
+  for (let batch = queue.shift(); batch; batch = queue.shift()) {
     batches++;
     const since = batch.map(sinceOf).sort()[0]!;
     const q = [
@@ -150,6 +178,11 @@ export async function sweepStarredRepos(
         { q, sort: "created", order: "asc", per_page: 100 },
         tracker,
       );
+      const truncated = res.total_count > res.items.length;
+      if (truncated && batch.length > 1) {
+        queue.unshift(...batch.map((r) => [r]));
+        continue;
+      }
       let newest = NaN;
       for (const item of res.items) {
         // NaN when the source omitted it: the item is kept, the cursor ignores it.
@@ -160,7 +193,6 @@ export async function sweepStarredRepos(
         if (hasNoiseLabel(item)) continue;
         items.push(item);
       }
-      const truncated = res.total_count > res.items.length;
       const advanceTo = truncated ? newest : now.getTime();
       if (!Number.isNaN(advanceTo)) {
         for (const r of batch) {
