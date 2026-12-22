@@ -27,8 +27,20 @@ case "$command" in
 esac
 
 # One line per push/rebase in the command; see git-ops.awk for the rules.
-# A failure here must not surface: exit 2 would block the user's command.
-ops=$(printf '%s\n' "$command" | LC_ALL=C awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk" 2>/dev/null) || ops=""
+# If it fails, ask: exit 2 would block the command, and silence would let a
+# force push through.
+if ! ops=$(printf '%s\n' "$command" | LC_ALL=C awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk" 2>/dev/null); then
+  cat <<'EOF'
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "ask",
+    "permissionDecisionReason": "The git guard could not analyse this command. Check that it does not force-push before allowing it."
+  }
+}
+EOF
+  exit 0
+fi
 
 # Block a force push without a lease. --force and +refspec override
 # --force-with-lease, so a command with both is blocked too.

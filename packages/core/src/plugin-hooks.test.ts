@@ -43,7 +43,7 @@ function runHook(
   script: string,
   command: string,
 ): { decision?: string; systemMessage?: string } {
-  const result = spawnSync("bash", [path.join(hooksDir, script)], {
+  const result = spawnSync("bash", [path.resolve(hooksDir, script)], {
     cwd: repo,
     input: JSON.stringify({ tool_input: { command } }),
     encoding: "utf-8",
@@ -121,6 +121,13 @@ describe("guard-git-operations.sh (#432)", () => {
   ])("%j -> %s", (command, decision) => {
     expect(runHook(GUARD, command).decision).toBe(decision);
   });
+});
+
+it("the guard asks when it cannot analyse the command", () => {
+  // The hook without its awk program next to it.
+  const script = path.join(tmp, "guard.sh");
+  fs.copyFileSync(path.join(hooksDir, GUARD), script);
+  expect(runHook(script, "git push origin feat").decision).toBe("ask");
 });
 
 it("the guard reads a very long command in time (#432)", () => {
