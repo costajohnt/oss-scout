@@ -48,12 +48,13 @@ $ oss-scout setup
 
 Detecting GitHub username...
 GitHub username [yourname]:
-Preferred languages (or "any" for all) [any]: typescript, rust
+Preferred languages (comma-separated, or "any" for all) [any]: typescript, rust
 Issue labels to search for [good first issue, help wanted]:
-Difficulty scope (beginner, intermediate, advanced) [all]: beginner, intermediate
+Difficulty scope (beginner, intermediate, advanced, or "all") [all]: beginner, intermediate
 Minimum repo stars [50]: 100
-Project categories (nonprofit, devtools, infrastructure, web-frameworks, data-ml, education) [none]: devtools
-Repos to exclude (owner/repo, comma-separated, optional):
+Project categories (nonprofit, devtools, infrastructure, web-frameworks, data-ml, education, or "none") [none]: devtools
+Repos to exclude (owner/repo, comma-separated, or "none") [none]:
+Local SLM triage model for faster pre-filtering (Ollama model id, e.g. gemma4:e4b, or "none") [none]:
 
 ✅ Setup complete! Preferences saved.
 ```
@@ -219,8 +220,10 @@ Each preference is merged on its own, and the value set last wins, so two machin
 ### Interactive setup
 
 ```bash
-oss-scout setup    # first-run interactive configuration
+oss-scout setup    # interactive configuration
 ```
+
+Safe to run again: each prompt shows the current value, Enter keeps it, and preferences that setup does not ask about stay as they are.
 
 ### View and update individual settings
 
@@ -402,7 +405,7 @@ Note: --debug is program-level; --json is a per-subcommand flag (it goes after
 the command, e.g. `oss-scout search --json`, not `oss-scout --json search`).
 
 Setup:
-  setup                         Interactive first-run configuration
+  setup                         Interactive configuration (safe to re-run)
   bootstrap                     Import starred repos and PR history from GitHub
   sync                          Reconcile tracked open PRs (mark merged/closed)
 

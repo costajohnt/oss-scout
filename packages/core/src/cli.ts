@@ -22,11 +22,7 @@ import {
   errorMessage,
   resolveErrorCode,
 } from "./core/errors.js";
-import {
-  hasLocalState,
-  loadLocalState,
-  saveLocalState,
-} from "./core/local-state.js";
+import { hasLocalState, loadLocalState } from "./core/local-state.js";
 import { CONCRETE_STRATEGIES, SearchStrategySchema } from "./core/schemas.js";
 import { parseStrictInt } from "./commands/validation.js";
 import type { SearchStrategy } from "./core/schemas.js";
@@ -73,16 +69,12 @@ program.hook("preAction", (_thisCommand, _actionCommand) => {
 
 program
   .command("setup")
-  .description("Interactive first-run configuration")
+  .description("Interactive configuration; Enter keeps the current value")
   .option("--json", "Output as JSON")
   .action(async (options: { json?: boolean }) =>
     runAction(options, async () => {
-      const { runSetup } = await import("./commands/setup.js");
-      const prefs = await runSetup();
-      const state = loadLocalState();
-      state.preferences = prefs;
-      state.preferencesUpdatedAt = new Date().toISOString(); // #117 merge recency
-      saveLocalState(state);
+      const { runSetupAndSave } = await import("./commands/setup.js");
+      const prefs = await runSetupAndSave();
       if (options.json) {
         console.log(formatJsonSuccess(prefs));
       }

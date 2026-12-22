@@ -2,6 +2,7 @@
  * Setup command — interactive first-run configuration for oss-scout.
  */
 
+import { isDeepStrictEqual } from "util";
 import * as readline from "readline";
 import { execFile } from "child_process";
 import type {
@@ -15,6 +16,12 @@ import {
   IssueScopeSchema,
 } from "../core/schemas.js";
 import { ConfigurationError } from "../core/errors.js";
+import {
+  hasLocalState,
+  loadLocalState,
+  saveLocalState,
+} from "../core/local-state.js";
+import { applyPreferences } from "../core/state-merge.js";
 
 const ALL_CATEGORIES =
   ProjectCategorySchema.options as readonly ProjectCategory[];
@@ -84,11 +91,12 @@ function parseCSV(input: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-function parseMultiSelect<T extends string>(
+/** Parse a choice from fixed options; keep `current` when none is valid. */
+function pickFrom<T extends string, C extends T[] | undefined>(
   input: string,
   options: readonly T[],
-): T[] {
-  if (!input) return [];
+  current: C,
+): T[] | C {
   const selected = parseCSV(input);
   // Say which tokens were dropped instead of silently ignoring a typo —
   // "smal" quietly meaning "all scopes" was indistinguishable from
@@ -101,18 +109,58 @@ function parseMultiSelect<T extends string>(
       `  (ignoring unrecognized value(s): ${unrecognized.join(", ")} — valid: ${options.join(", ")})`,
     );
   }
-  return selected.filter((s): s is T =>
-    (options as readonly string[]).includes(s),
-  );
+  const valid = options.filter((o) => selected.includes(o));
+  return valid.length > 0 ? valid : current;
+}
+
+/** Answer that empties a list or text preference; Enter keeps it (#406). */
+const CLEAR_WORD = "none";
+
+/** What the prompts offer when nothing is configured yet. */
+function firstRunPreferences(): ScoutPreferences {
+  return ScoutPreferencesSchema.parse({ scope: [...ALL_SCOPES] });
 }
 
 export interface SetupOptions {
+  /** Preferences to start from: shown as prompt defaults, kept on Enter. */
+  current?: ScoutPreferences;
   rl?: ReadlineInterface;
   detectUsername?: () => Promise<string>;
 }
 
 /**
- * Run the interactive setup flow and return the configured preferences.
+ * Run setup against the local state file: start from the stored preferences
+ * and save only what the user changed.
+ */
+export async function runSetupAndSave(
+  options?: Omit<SetupOptions, "current">,
+): Promise<ScoutPreferences> {
+  const current = hasLocalState()
+    ? loadLocalState().preferences
+    : firstRunPreferences();
+  const answers = await runSetup({ ...options, current });
+
+  // Load again: another command may have saved while the prompts were open.
+  // Only changed keys count as set by the user, so pressing Enter through
+  // setup on a new machine does not override synced preferences (#405).
+  const firstRun = !hasLocalState();
+  const state = loadLocalState();
+  if (firstRun) state.preferences = current;
+  applyPreferences(
+    state,
+    Object.fromEntries(
+      Object.entries(answers).filter(
+        ([key, value]) => !isDeepStrictEqual(value, current[key]),
+      ),
+    ),
+  );
+  saveLocalState(state);
+  return state.preferences;
+}
+
+/**
+ * Run the interactive setup flow and return the configured preferences:
+ * `options.current` (or the defaults) with the answers applied.
  */
 export async function runSetup(
   options?: SetupOptions,
@@ -127,17 +175,20 @@ export async function runSetup(
   }
   const rl = options?.rl ?? createReadlineInterface();
   const detect = options?.detectUsername ?? detectGitHubUsername;
+  const current = options?.current ?? firstRunPreferences();
 
   try {
     // Interactive chrome goes to stderr; stdout stays pure for --json (#131)
     console.error("\n🔧 oss-scout setup\n");
 
     // Detect GitHub username
-    console.error("Detecting GitHub username...");
-    const detectedUsername = await detect();
-    const usernameDefault = detectedUsername || "";
-    const usernamePrompt = detectedUsername
-      ? `GitHub username [${detectedUsername}]: `
+    let usernameDefault = current.githubUsername;
+    if (!usernameDefault) {
+      console.error("Detecting GitHub username...");
+      usernameDefault = await detect();
+    }
+    const usernamePrompt = usernameDefault
+      ? `GitHub username [${usernameDefault}]: `
       : "GitHub username: ";
     const usernameInput = await ask(rl, usernamePrompt);
     const githubUsername = usernameInput || usernameDefault;
@@ -150,66 +201,81 @@ export async function runSetup(
     }
 
     // Languages
-    const defaultLangs = "any (all languages)";
     const langsInput = await ask(
       rl,
-      `Preferred languages (comma-separated, or "any" for all) [${defaultLangs}]: `,
+      `Preferred languages (comma-separated, or "any" for all) [${current.languages.join(", ")}]: `,
     );
-    const languages = langsInput ? parseCSV(langsInput) : ["any"];
+    const languages = langsInput ? parseCSV(langsInput) : current.languages;
 
     // Issue labels
-    const defaultLabels = "good first issue, help wanted";
     const labelsInput = await ask(
       rl,
-      `Issue labels to search for [${defaultLabels}]: `,
+      `Issue labels to search for [${current.labels.join(", ")}]: `,
     );
-    const labels = labelsInput
-      ? parseCSV(labelsInput)
-      : ["good first issue", "help wanted"];
+    const labels = labelsInput ? parseCSV(labelsInput) : current.labels;
 
     // Difficulty scope
-    const scopeOptions = ALL_SCOPES.join(", ");
+    const scopeDefault =
+      !current.scope || current.scope.length === ALL_SCOPES.length
+        ? "all"
+        : current.scope.join(", ");
     const scopeInput = await ask(
       rl,
-      `Difficulty scope (${scopeOptions}) [all]: `,
+      `Difficulty scope (${ALL_SCOPES.join(", ")}, or "all") [${scopeDefault}]: `,
     );
-    const scope = scopeInput
-      ? parseMultiSelect(scopeInput, ALL_SCOPES)
-      : [...ALL_SCOPES];
+    const scope =
+      scopeInput.toLowerCase() === "all"
+        ? [...ALL_SCOPES]
+        : pickFrom(scopeInput, ALL_SCOPES, current.scope);
 
     // Minimum stars — floor at 0 so a typo like "-5" can't persist (#314).
-    const minStarsInput = await ask(rl, "Minimum repo stars [50]: ");
-    const minStarsParsed = minStarsInput ? parseInt(minStarsInput, 10) : 50;
+    const minStarsInput = await ask(
+      rl,
+      `Minimum repo stars [${current.minStars}]: `,
+    );
+    const minStarsParsed = parseInt(minStarsInput, 10);
     const minStars = Number.isNaN(minStarsParsed)
-      ? 50
+      ? current.minStars
       : Math.max(0, minStarsParsed);
 
     // Project categories
-    const categoryOptions = ALL_CATEGORIES.join(", ");
     const categoriesInput = await ask(
       rl,
-      `Project categories (${categoryOptions}) [none]: `,
+      `Project categories (${ALL_CATEGORIES.join(", ")}, or "${CLEAR_WORD}") [${current.projectCategories.join(", ") || CLEAR_WORD}]: `,
     );
-    const projectCategories = parseMultiSelect(categoriesInput, ALL_CATEGORIES);
+    const projectCategories =
+      categoriesInput.toLowerCase() === CLEAR_WORD
+        ? []
+        : pickFrom(categoriesInput, ALL_CATEGORIES, current.projectCategories);
 
     // Repos to exclude
     const excludeInput = await ask(
       rl,
-      "Repos to exclude (owner/repo, comma-separated, optional): ",
+      `Repos to exclude (owner/repo, comma-separated, or "${CLEAR_WORD}") [${current.excludeRepos.join(", ") || CLEAR_WORD}]: `,
     );
-    const excludeRepos = parseCSV(excludeInput);
+    const excludeRepos =
+      excludeInput.toLowerCase() === CLEAR_WORD
+        ? []
+        : excludeInput
+          ? parseCSV(excludeInput)
+          : current.excludeRepos;
 
     // Optional local SLM pre-triage (Ollama). Empty leaves it disabled.
-    const slmTriageModel = await ask(
+    const slmInput = await ask(
       rl,
-      "Local SLM triage model for faster pre-filtering (Ollama model id, e.g. gemma4:e4b, optional): ",
+      `Local SLM triage model for faster pre-filtering (Ollama model id, e.g. gemma4:e4b, or "${CLEAR_WORD}") [${current.slmTriageModel || CLEAR_WORD}]: `,
     );
+    const slmTriageModel =
+      slmInput.toLowerCase() === CLEAR_WORD
+        ? ""
+        : slmInput || current.slmTriageModel;
 
     const prefs = ScoutPreferencesSchema.parse({
+      ...current,
       githubUsername,
       languages,
       labels,
-      scope: scope.length > 0 ? scope : undefined,
+      scope,
       excludeRepos,
       projectCategories,
       minStars,
