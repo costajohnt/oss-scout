@@ -63,7 +63,8 @@ vi.mock("./http-cache.js", () => ({
   getHttpCache: vi.fn(() => mockCache),
 }));
 
-vi.mock("./issue-filtering.js", () => ({
+vi.mock("./issue-filtering.js", async (importActual) => ({
+  ...(await importActual<typeof import("./issue-filtering.js")>()),
   detectLabelFarmingRepos: vi.fn(() => new Set<string>()),
 }));
 
@@ -72,8 +73,10 @@ vi.mock("./issue-vetting.js", () => ({
 }));
 
 const mockGraphqlSearchIssues = vi.fn();
+const mockGraphqlSearchRepos = vi.fn();
 vi.mock("./issue-graphql.js", () => ({
   graphqlSearchIssues: (...args: unknown[]) => mockGraphqlSearchIssues(...args),
+  graphqlSearchRepos: (...args: unknown[]) => mockGraphqlSearchRepos(...args),
 }));
 
 import {
@@ -83,7 +86,7 @@ import {
   searchIssuesGraphQLFirst,
   getGraphQLSearchQueryCount,
   resetGraphQLSearchQueryCount,
-  fetchIssuesFromMaintainedRepos,
+  searchMaintainedRepos,
   searchWithChunkedLabels,
   searchAcrossLanguagesAndLabels,
   buildLanguageVariants,
@@ -164,6 +167,7 @@ function makeMockVetter(
       candidates,
       allFailed: opts?.allFailed ?? false,
       rateLimitHit: opts?.rateLimitHit ?? false,
+      attempted: candidates.length,
     }),
   } as unknown as IssueVetter;
 }
@@ -634,11 +638,13 @@ describe("fetchIssuesFromKnownRepos", () => {
           candidates: [candidate1],
           allFailed: false,
           rateLimitHit: false,
+          attempted: 1,
         })
         .mockResolvedValueOnce({
           candidates: [candidate2],
           allFailed: false,
           rateLimitHit: false,
+          attempted: 1,
         }),
     } as unknown as IssueVetter;
 
@@ -801,6 +807,7 @@ describe("fetchIssuesFromKnownRepos", () => {
         candidates: urls.slice(0, max).map((u) => makeCandidate(u, 100)),
         allFailed: false,
         rateLimitHit: false,
+        attempted: 1,
       })),
     } as unknown as IssueVetter;
   }
@@ -844,7 +851,6 @@ describe("fetchIssuesFromKnownRepos", () => {
     expect(listForRepo).toHaveBeenCalledTimes(3);
     expect(vetter.vetIssuesParallel).toHaveBeenCalledTimes(3);
     for (const call of vi.mocked(vetter.vetIssuesParallel).mock.calls) {
-      expect(call[0]).toHaveLength(KNOWN_REPO_PER_REPO_CAP * 2);
       expect(call[1]).toBe(KNOWN_REPO_PER_REPO_CAP);
     }
     expect(result.candidates).toHaveLength(6);
@@ -855,6 +861,39 @@ describe("fetchIssuesFromKnownRepos", () => {
         ),
       ).toHaveLength(KNOWN_REPO_PER_REPO_CAP);
     }
+  });
+
+  it("keeps reading repos while the vetter only returns skips (#437)", async () => {
+    const octokit = makeTenIssueOctokit();
+    const vetter = makeMockVetter([
+      { ...makeCandidate("https://github.com/a/b/issues/1", 100) },
+      { ...makeCandidate("https://github.com/a/b/issues/2", 100) },
+    ]);
+    vi.mocked(vetter.vetIssuesParallel).mockResolvedValueOnce({
+      candidates: [1, 2].map((n) => ({
+        ...makeCandidate(`https://github.com/x/y/issues/${n}`, 100),
+        recommendation: "skip" as const,
+      })),
+      allFailed: false,
+      rateLimitHit: false,
+      attempted: 1,
+      settledUrls: [],
+    });
+
+    const result = await fetchIssuesFromKnownRepos(
+      octokit,
+      vetter,
+      ["x/y", "a/b", "e/f"],
+      [],
+      2,
+      "starred",
+      (items) => items,
+    );
+
+    expect(vetter.vetIssuesParallel).toHaveBeenCalledTimes(2);
+    expect(
+      result.candidates.filter((c) => c.recommendation !== "skip"),
+    ).toHaveLength(2);
   });
 
   it("stops once the spread-out cap reaches maxResults and never exceeds it", async () => {
@@ -1047,6 +1086,33 @@ describe("fetchIssuesFromKnownRepos", () => {
     ).issues.listForRepo.mock.calls[0][0];
     expect(call).not.toHaveProperty("labels");
   });
+
+  it("stops after two vets per result asked for, across repos", async () => {
+    const vetter = {
+      vetIssuesParallel: vi.fn(async (urls: string[], max: number) => ({
+        candidates: [],
+        allFailed: false,
+        rateLimitHit: false,
+        settledUrls: [],
+        attempted: Math.min(urls.length, max * 2),
+      })),
+    };
+    await fetchIssuesFromKnownRepos(
+      makeTenIssueOctokit(),
+      vetter as unknown as IssueVetter,
+      ["a/1", "a/2", "a/3", "a/4", "a/5"],
+      [],
+      3,
+      "starred",
+      (items) => items,
+    );
+    const attempts = await Promise.all(
+      vetter.vetIssuesParallel.mock.results.map(
+        async (r) => (await r.value).attempted,
+      ),
+    );
+    expect(attempts).toEqual([4, 2]);
+  });
 });
 
 describe("searchWithChunkedLabels", () => {
@@ -1192,20 +1258,24 @@ describe("buildLanguageVariants", () => {
 
   it("returns a single language qualifier for one language", () => {
     expect(buildLanguageVariants(["typescript"], false, true)).toEqual([
-      "language:typescript",
+      'language:"typescript"',
     ]);
   });
 
   it("combines multi-language into one ANDed clause when no labels are present", () => {
     expect(
       buildLanguageVariants(["typescript", "python"], false, false),
-    ).toEqual(["language:typescript language:python"]);
+    ).toEqual(['language:"typescript" language:"python"']);
   });
 
   it("fans out per-language when 2+ languages combine with labels", () => {
     expect(
       buildLanguageVariants(["typescript", "python", "rust"], false, true),
-    ).toEqual(["language:typescript", "language:python", "language:rust"]);
+    ).toEqual([
+      'language:"typescript"',
+      'language:"python"',
+      'language:"rust"',
+    ]);
   });
 });
 
@@ -1235,7 +1305,7 @@ describe("searchAcrossLanguagesAndLabels", () => {
     const call = (
       octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
     ).mock.calls[0][0];
-    expect(call.q).toContain("language:typescript");
+    expect(call.q).toContain('language:"typescript"');
   });
 
   it("fans out one call per language when 2+ languages combine with labels", async () => {
@@ -1259,10 +1329,10 @@ describe("searchAcrossLanguagesAndLabels", () => {
       octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
     ).mock.calls;
     const queries = calls.map((c) => c[0].q);
-    expect(queries[0]).toContain("language:typescript");
-    expect(queries[0]).not.toContain("language:python");
-    expect(queries[1]).toContain("language:python");
-    expect(queries[2]).toContain("language:rust");
+    expect(queries[0]).toContain('language:"typescript"');
+    expect(queries[0]).not.toContain('language:"python"');
+    expect(queries[1]).toContain('language:"python"');
+    expect(queries[2]).toContain('language:"rust"');
   });
 
   it("issues a single combined-language call when 2+ languages have no labels", async () => {
@@ -1282,8 +1352,8 @@ describe("searchAcrossLanguagesAndLabels", () => {
     const call = (
       octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
     ).mock.calls[0][0];
-    expect(call.q).toContain("language:typescript");
-    expect(call.q).toContain("language:python");
+    expect(call.q).toContain('language:"typescript"');
+    expect(call.q).toContain('language:"python"');
   });
 
   it("deduplicates issues that appear in multiple language results", async () => {
@@ -1365,6 +1435,36 @@ describe("searchAcrossLanguagesAndLabels", () => {
     expect(q).not.toContain(" OR ");
   });
 
+  it("lets the languages take turns in the result (#418)", async () => {
+    mockGraphqlSearchIssues.mockImplementation(
+      async (_o: unknown, q: string) => {
+        const lang = q.match(/language:"([^"]+)"/)![1]!;
+        return {
+          total_count: 3,
+          items: [1, 2, 3].map((n) =>
+            makeItem(`https://github.com/${lang}/r/issues/${n}`, `${lang}/r`),
+          ),
+        };
+      },
+    );
+    const items = await searchAcrossLanguagesAndLabels(
+      {} as Octokit,
+      ["go", "Jupyter Notebook"],
+      false,
+      ["bug"],
+      (langQ) => `is:issue ${langQ}`,
+      30,
+    );
+    expect(items.map((i) => i.html_url.slice(19))).toEqual([
+      "go/r/issues/1",
+      "Jupyter Notebook/r/issues/1",
+      "go/r/issues/2",
+      "Jupyter Notebook/r/issues/2",
+      "go/r/issues/3",
+      "Jupyter Notebook/r/issues/3",
+    ]);
+  });
+
   describe("startOffset rotation (#249 follow-up)", () => {
     it("rotates the variant order so the offset-th language leads", async () => {
       const items = [makeItem("https://github.com/a/b/issues/1", "a/b")];
@@ -1386,9 +1486,9 @@ describe("searchAcrossLanguagesAndLabels", () => {
       ).mock.calls;
       const queries = calls.map((c) => c[0].q);
       // offset 1 → [python, rust, typescript]
-      expect(queries[0]).toContain("language:python");
-      expect(queries[1]).toContain("language:rust");
-      expect(queries[2]).toContain("language:typescript");
+      expect(queries[0]).toContain('language:"python"');
+      expect(queries[1]).toContain('language:"rust"');
+      expect(queries[2]).toContain('language:"typescript"');
     });
 
     it("wraps via modulo when the offset is >= the variant count", async () => {
@@ -1410,9 +1510,9 @@ describe("searchAcrossLanguagesAndLabels", () => {
         octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
       ).mock.calls;
       const queries = calls.map((c) => c[0].q);
-      expect(queries[0]).toContain("language:python");
-      expect(queries[1]).toContain("language:rust");
-      expect(queries[2]).toContain("language:typescript");
+      expect(queries[0]).toContain('language:"python"');
+      expect(queries[1]).toContain('language:"rust"');
+      expect(queries[2]).toContain('language:"typescript"');
     });
 
     it("is a no-op with a single variant regardless of offset", async () => {
@@ -1434,237 +1534,59 @@ describe("searchAcrossLanguagesAndLabels", () => {
       const call = (
         octokit.search.issuesAndPullRequests as ReturnType<typeof vi.fn>
       ).mock.calls[0][0];
-      expect(call.q).toContain("language:typescript");
+      expect(call.q).toContain('language:"typescript"');
     });
   });
 });
 
-describe("fetchIssuesFromMaintainedRepos", () => {
+describe("searchMaintainedRepos (#435)", () => {
+  const octokit = {} as Octokit;
   beforeEach(() => {
     vi.clearAllMocks();
+    resetGraphQLSearchQueryCount();
   });
 
-  function makeMockOctokitForRest(opts: {
-    repoData?: {
-      pushed_at: string;
-      stargazers_count: number;
-      archived: boolean;
-    };
-    issues?: Array<{
-      html_url: string;
-      updated_at: string;
-      title: string;
-      labels: Array<{ name?: string } | string>;
-      pull_request?: unknown;
-    }>;
-    repoError?: Error;
-  }): Octokit {
-    return {
-      repos: {
-        get: opts.repoError
-          ? vi.fn().mockRejectedValue(opts.repoError)
-          : vi.fn().mockResolvedValue({
-              data: opts.repoData ?? {
-                pushed_at: new Date().toISOString(),
-                stargazers_count: 200,
-                archived: false,
-              },
-            }),
-      },
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({
-          data: opts.issues ?? [],
+  it("searches every topic, ten per query, and lets the topics take turns", async () => {
+    const topics = Array.from({ length: 12 }, (_, i) => `t${i}`);
+    mockGraphqlSearchRepos.mockImplementation(
+      async (_o: unknown, queries: string[]) =>
+        queries.map((q) => {
+          const topic = q.match(/topic:(\S+)/)![1];
+          return [`${topic}/first`, "shared/repo", `${topic}/second`];
         }),
-      },
-    } as unknown as Octokit;
-  }
+    );
 
-  it("fetches issues from actively maintained repos", async () => {
-    const octokit = makeMockOctokitForRest({
-      repoData: {
-        pushed_at: new Date().toISOString(),
-        stargazers_count: 200,
-        archived: false,
-      },
-      issues: [
-        {
-          html_url: "https://github.com/owner/repo/issues/1",
-          updated_at: "2026-01-01T00:00:00Z",
-          title: "Fix bug",
-          labels: [{ name: "bug" }],
-        },
-      ],
-    });
-
-    const result = await fetchIssuesFromMaintainedRepos(
+    const repos = await searchMaintainedRepos(
       octokit,
-      ["owner/repo"],
-      50,
-      10,
+      topics,
+      'language:"go"',
+      70,
+      40,
     );
 
-    expect(result).toHaveLength(1);
-    expect(result[0].html_url).toBe("https://github.com/owner/repo/issues/1");
-    expect(result[0].repository_url).toBe(
-      "https://api.github.com/repos/owner/repo",
+    const queries = mockGraphqlSearchRepos.mock.calls.flatMap(
+      (c) => c[1] as string[],
     );
-    expect(result[0].title).toBe("Fix bug");
+    expect(queries).toHaveLength(12);
+    expect(queries[0]).toMatch(
+      /^topic:t0 language:"go" stars:>=70 pushed:>=\d{4}-\d\d-\d\d archived:false is:public sort:updated-desc$/,
+    );
+    expect(repos.slice(0, 13)).toEqual([
+      ...topics.map((t) => `${t}/first`),
+      "shared/repo",
+    ]);
+    expect(repos).toHaveLength(25);
+    expect(mockGraphqlSearchRepos).toHaveBeenCalledTimes(2);
+    expect(getGraphQLSearchQueryCount()).toBe(2);
   });
 
-  it("skips repos that were pushed more than 30 days ago", async () => {
-    const sixtyDaysAgo = new Date();
-    sixtyDaysAgo.setDate(sixtyDaysAgo.getDate() - 60);
-
-    const octokit = makeMockOctokitForRest({
-      repoData: {
-        pushed_at: sixtyDaysAgo.toISOString(),
-        stargazers_count: 200,
-        archived: false,
-      },
-      issues: [
-        {
-          html_url: "https://github.com/owner/repo/issues/1",
-          updated_at: "2026-01-01T00:00:00Z",
-          title: "Bug",
-          labels: [],
-        },
-      ],
-    });
-
-    const result = await fetchIssuesFromMaintainedRepos(
-      octokit,
-      ["owner/repo"],
-      50,
-      10,
-    );
-
-    expect(result).toHaveLength(0);
-  });
-
-  it("skips repos below minimum star threshold", async () => {
-    const octokit = makeMockOctokitForRest({
-      repoData: {
-        pushed_at: new Date().toISOString(),
-        stargazers_count: 10,
-        archived: false,
-      },
-    });
-
-    const result = await fetchIssuesFromMaintainedRepos(
-      octokit,
-      ["owner/repo"],
-      50, // minStars = 50, repo has 10
-      10,
-    );
-
-    expect(result).toHaveLength(0);
-  });
-
-  it("skips archived repos", async () => {
-    const octokit = makeMockOctokitForRest({
-      repoData: {
-        pushed_at: new Date().toISOString(),
-        stargazers_count: 200,
-        archived: true,
-      },
-    });
-
-    const result = await fetchIssuesFromMaintainedRepos(
-      octokit,
-      ["owner/repo"],
-      50,
-      10,
-    );
-
-    expect(result).toHaveLength(0);
-  });
-
-  it("filters out pull requests from the issues endpoint", async () => {
-    const octokit = makeMockOctokitForRest({
-      issues: [
-        {
-          html_url: "https://github.com/owner/repo/issues/1",
-          updated_at: "2026-01-01T00:00:00Z",
-          title: "Real issue",
-          labels: [],
-        },
-        {
-          html_url: "https://github.com/owner/repo/pull/2",
-          updated_at: "2026-01-01T00:00:00Z",
-          title: "A pull request",
-          labels: [],
-          pull_request: {
-            url: "https://api.github.com/repos/owner/repo/pulls/2",
-          },
-        },
-      ],
-    });
-
-    const result = await fetchIssuesFromMaintainedRepos(
-      octokit,
-      ["owner/repo"],
-      50,
-      10,
-    );
-
-    expect(result).toHaveLength(1);
-    expect(result[0].title).toBe("Real issue");
-  });
-
-  it("handles API errors gracefully and continues", async () => {
-    const octokit = makeMockOctokitForRest({
-      repoError: new Error("Not Found"),
-    });
-
-    const result = await fetchIssuesFromMaintainedRepos(
-      octokit,
-      ["bad/repo"],
-      50,
-      10,
-    );
-
-    expect(result).toHaveLength(0);
-  });
-
-  it("stops fetching when maxResults * 3 items are collected", async () => {
-    // Create an octokit that returns 4 issues per repo
-    const makeIssues = (repoName: string) =>
-      Array.from({ length: 4 }, (_, i) => ({
-        html_url: `https://github.com/${repoName}/issues/${i + 1}`,
-        updated_at: "2026-01-01T00:00:00Z",
-        title: `Issue ${i + 1}`,
-        labels: [],
-      }));
-
-    const octokit = {
-      repos: {
-        get: vi.fn().mockResolvedValue({
-          data: {
-            pushed_at: new Date().toISOString(),
-            stargazers_count: 200,
-            archived: false,
-          },
-        }),
-      },
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({
-          data: makeIssues("owner/repo"),
-        }),
-      },
-    } as unknown as Octokit;
-
-    // maxResults=1, so cap is 1*3=3 items
-    const result = await fetchIssuesFromMaintainedRepos(
-      octokit,
-      ["owner/repo1", "owner/repo2", "owner/repo3"],
-      50,
-      1,
-    );
-
-    // Should stop after collecting >= 3 items (cap is maxResults * 3)
-    expect(result.length).toBeLessThanOrEqual(4); // first repo yields 4, then stops
-    expect(
-      (octokit.repos.get as ReturnType<typeof vi.fn>).mock.calls.length,
-    ).toBe(1);
+  it("runs one search without a topic when no category is chosen", async () => {
+    mockGraphqlSearchRepos.mockResolvedValue([["a/b"]]);
+    expect(await searchMaintainedRepos(octokit, [], "", 0, 40)).toEqual([
+      "a/b",
+    ]);
+    const [, queries, first] = mockGraphqlSearchRepos.mock.calls[0]!;
+    expect(queries).toEqual([expect.stringMatching(/^stars:>=0 pushed:/)]);
+    expect(first).toBe(40);
   });
 });
