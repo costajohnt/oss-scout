@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { ScoutStateSchema } from "../core/schemas.js";
 import type { SavedCandidate } from "../core/schemas.js";
+import { IssueDiscovery } from "../core/issue-discovery.js";
 
 // Mock local-state module
 vi.mock("../core/local-state.js", () => {
@@ -253,6 +254,10 @@ describe("skip command", () => {
 });
 
 describe("OssScout skip methods", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("skipIssue adds to list and marks dirty", async () => {
     const { OssScout } = await import("../scout.js");
     const state = ScoutStateSchema.parse({ version: 1 });
@@ -400,6 +405,11 @@ describe("OssScout skip methods", () => {
   });
 
   it("search culls expired non-permanent skips but preserves permanent ones (#348)", async () => {
+    vi.spyOn(IssueDiscovery.prototype, "searchIssues").mockResolvedValue({
+      candidates: [],
+      strategiesUsed: [],
+    });
+
     const { OssScout } = await import("../scout.js");
     const state = ScoutStateSchema.parse({ version: 1 });
     const scout = new OssScout("fake-token", state);
@@ -418,9 +428,7 @@ describe("OssScout skip methods", () => {
     ];
     const cull = vi.spyOn(scout, "cullExpiredSkips");
 
-    await scout
-      .search({ maxResults: 1, strategies: ["merged"] })
-      .catch(() => {});
+    await scout.search({ maxResults: 1, strategies: ["merged"] });
 
     expect(cull).toHaveBeenCalledOnce();
     expect(scout.getSkippedIssues()).toHaveLength(1);
