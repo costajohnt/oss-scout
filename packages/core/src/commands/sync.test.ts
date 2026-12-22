@@ -96,6 +96,12 @@ describe("runSync", () => {
     stderr.mockRestore();
   });
 
+  it("saves what was recorded before a failure, and still reports it", async () => {
+    fakeScout.syncOpenPRs.mockRejectedValueOnce(new Error("Bad credentials"));
+    await expect(runSync()).rejects.toThrow("Bad credentials");
+    expect(fakeScout.saveLocal).toHaveBeenCalledOnce();
+  });
+
   it("still checkpoints for gist-mode scouts", async () => {
     await runSync();
     expect(fakeScout.checkpoint).toHaveBeenCalled();

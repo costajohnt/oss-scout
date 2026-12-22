@@ -133,9 +133,12 @@ export class GistStateStore {
    * Push state to the gist. Also writes to local cache as fallback.
    */
   async push(state: ScoutState): Promise<boolean> {
+    // First, because an auth or rate-limit error below throws. The next
+    // bootstrap merges the cache into the gist, so nothing is lost.
+    this.writeCache(state);
+
     if (!this.gistId) {
       warn(MODULE, "No gist ID — cannot push");
-      this.writeCache(state);
       return false;
     }
 
@@ -160,7 +163,6 @@ export class GistStateStore {
         // newer state version or recoverable corruption. Overwriting would
         // destroy it; mirror the bootstrap guard ("using local cache to
         // avoid data loss") and report sync failure instead (#286).
-        this.writeCache(state);
         warn(
           MODULE,
           "Remote gist content failed validation — not overwriting it. Changes saved locally; gist sync skipped.",

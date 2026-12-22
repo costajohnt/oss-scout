@@ -16,7 +16,14 @@ export async function runSync(options?: {
   // only persistScout writes ~/.oss-scout/state.json. Without it, sync
   // reported success while discarding every update (#275).
   return withScout(options?.state, async (scout) => {
-    const result = await scout.syncOpenPRs();
+    let result: SyncResult;
+    try {
+      result = await scout.syncOpenPRs();
+    } catch (err) {
+      // An auth or rate-limit error can land after PR changes were recorded.
+      scout.saveLocal();
+      throw err;
+    }
     // persistScout retries a failed gist push and prints a warning, so its
     // outcome is the one to report (#439).
     const persisted = await persistScout(scout);
