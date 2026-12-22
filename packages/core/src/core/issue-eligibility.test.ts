@@ -970,15 +970,38 @@ describe("text matchers stay fast on hostile input (#444)", () => {
     ["analyzeRequirements", analyzeRequirements],
   ])("%s", (_name, matcher) => {
     for (const unit of units) {
-      const text = unit.repeat(65_536).slice(0, 65_536);
-      const start = performance.now();
-      matcher(text);
-      expect(
-        performance.now() - start,
-        `unit ${JSON.stringify(unit)}`,
-      ).toBeLessThan(500);
+      const run = unit.repeat(65_536);
+      // The second text puts a claim behind the longest run that is read.
+      for (const text of [
+        run.slice(0, 65_536),
+        run.slice(0, 19_900) + " i'll take this",
+      ]) {
+        const start = performance.now();
+        matcher(text);
+        expect(
+          performance.now() - start,
+          `unit ${JSON.stringify(unit)}`,
+        ).toBeLessThan(500);
+      }
     }
   });
+
+  it.each(["@a ", "@a\n", "@a,", "@", "@a \t", "/unassign @a\n"])(
+    "checkNotClaimed on a run of %j",
+    async (unit) => {
+      const body = unit.repeat(65_536).slice(0, 65_536);
+      const octokit = makeMockOctokit({
+        issues: {
+          listComments: vi
+            .fn()
+            .mockResolvedValue({ data: [{ body, user: { login: "x" } }] }),
+        },
+      });
+      const start = performance.now();
+      await checkNotClaimed(octokit, "owner", "repo", 1, 1);
+      expect(performance.now() - start).toBeLessThan(500);
+    },
+  );
 });
 
 describe("bodyClaimsIssue", () => {
@@ -1140,6 +1163,75 @@ describe("checkNotClaimed", () => {
     });
     expect(await check(400, 10)).toEqual({ passed: false });
     expect(await check(90)).toEqual({ passed: false });
+    expect(await check(91)).toEqual({ passed: true, staleClaimDays: 91 });
+  });
+
+  describe("dates a claim by later activity", () => {
+    const check = (
+      ...comments: [login: string, days: number, body: string][]
+    ) =>
+      checkNotClaimed(
+        makeCommentsOctokit(
+          vi.fn().mockResolvedValue({
+            data: comments.map(([login, days, body]) => ({
+              body,
+              user: { login },
+              created_at: new Date(
+                Date.now() - days * 86_400_000,
+              ).toISOString(),
+            })),
+          }),
+        ),
+        "owner",
+        "repo",
+        1,
+        comments.length,
+      );
+    const claim: [string, number, string] = ["Alice", 200, "I'll take this"];
+
+    it.each([
+      ["the claimant's own", ["Alice", 20, "Tests pass locally now."]],
+      ["a reply to them", ["bob", 20, "@alice that approach looks right."]],
+    ] as [string, [string, number, string]][])(
+      "keeps it alive after %s comment",
+      async (_name, later) => {
+        expect(await check(claim, later)).toEqual({ passed: false });
+      },
+    );
+
+    it.each([
+      ["bob", 20, "@alice are you still working on this?"],
+      ["bob", 20, "Hi @alice,\n\nare you still working on this?"],
+      ["bob", 20, "@carol this also breaks on Windows."],
+      ["stale[bot]", 20, "@alice this issue is stale."],
+    ] as [string, number, string][])(
+      "lets it lapse despite %s, %i days ago: %s",
+      async (...later) => {
+        expect(await check(claim, later)).toEqual({
+          passed: true,
+          staleClaimDays: 200,
+        });
+      },
+    );
+
+    it("ends it when a maintainer unassigns the claimant", async () => {
+      expect(
+        await check(
+          ["Alice", 20, "I'll take this"],
+          ["bob", 10, "/unassign @alice"],
+        ),
+      ).toEqual({ passed: true });
+    });
+
+    it.each(["/unassign", "@zulipbot abandon", "I gave up on this, sorry."])(
+      "ends it when the claimant writes %s",
+      async (body) => {
+        const fresh: [string, number, string] = ["Alice", 20, "I'll take this"];
+        expect(await check(fresh, ["Alice", 10, body])).toEqual({
+          passed: true,
+        });
+      },
+    );
   });
 
   it("returns passed:true when comments are normal discussion", async () => {

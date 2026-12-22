@@ -248,8 +248,10 @@ const THIRD_PERSON_VETO =
  * same phrase. One behind a comma or "but" is about something else ("you
  * don't assign issues, but I'll take this"), as is "if not I'll take this".
  */
-const NEGATED_LEAD_IN =
-  /(?:(?<!\bif )\bnot|n't|\bcannot|\bnever|\bdoubt)\b(?!.*(?:[,;]|\bbut\b|\bso\b))/;
+function isNegated(lead: string): boolean {
+  const phrase = lead.split(/[,;]|\bbut\b|\bso\b/).at(-1) ?? "";
+  return /(?:(?<!\bif )\bnot|n't|\bcannot|\bnever|\bdoubt)\b/.test(phrase);
+}
 
 /** Handing the issue back, whatever else the sentence says. */
 const GIVES_UP =
@@ -264,7 +266,7 @@ function leadIn(clause: string, match: RegExpExecArray): string {
 function asserts(clause: string, patterns: readonly RegExp[]): boolean {
   return patterns.some((p) => {
     const match = p.exec(clause);
-    return !!match && !NEGATED_LEAD_IN.test(leadIn(clause, match));
+    return !!match && !isNegated(leadIn(clause, match));
   });
 }
 
@@ -272,8 +274,7 @@ function saysWorkingOnIssue(clause: string): boolean {
   const first = FIRST_PERSON_WORKING.exec(clause);
   if (first) {
     const lead = leadIn(clause, first);
-    if (!FIRST_PERSON_VETO.test(lead) && !NEGATED_LEAD_IN.test(lead))
-      return true;
+    if (!FIRST_PERSON_VETO.test(lead) && !isNegated(lead)) return true;
   }
   const third = THIRD_PERSON_WORKING.exec(clause);
   return !!third && !THIRD_PERSON_VETO.test(leadIn(clause, third));
@@ -338,6 +339,30 @@ export function bodyClaimsIssue(body: string): boolean {
     if (isQuestion(clause)) return false;
     return offersFix(clause) || BODY_CLAIM_PATTERNS.some((p) => p.test(clause));
   });
+}
+
+/** "/unassign", "@zulipbot abandon", "I gave up on this". */
+function handsIssueBack(comment: string): boolean {
+  return statementClauses(comment).some(
+    (clause) =>
+      /^(?:\/unassign|@zulipbot (?:abandon|unclaim))\b/.test(clause) ||
+      GIVES_UP.test(clause),
+  );
+}
+
+/** The people addressed in a statement, not asked "are you still on this?". */
+function mentionedInStatement(comment: string): string[] {
+  return (
+    statementClauses(
+      // A greeting on its own line belongs to the sentence below it.
+      comment
+        .slice(0, MAX_MATCH_CHARS)
+        .replace(/(@[\w-]+)[,:!]?[ \t]*\r?\n\s*/g, "$1 "),
+    )
+      .filter((clause) => !isQuestion(clause))
+      .join(" ")
+      .match(/@[\w-]+/g) ?? []
+  ).map((mention) => mention.slice(1));
 }
 
 /** A PR that will close the issue on merge, from GraphQL. */
@@ -640,8 +665,8 @@ const STALE_CLAIM_DAYS = 90;
 
 export type ClaimCheckResult = CheckResult & {
   /**
-   * Age in days of the newest claim when it is over STALE_CLAIM_DAYS. The
-   * check passes: the caller decides, since it knows about assignees and PRs.
+   * Days since the last sign of life from any claimant, when that is over
+   * STALE_CLAIM_DAYS. The check passes: the caller decides, since it knows about assignees and PRs.
    */
   staleClaimDays?: number;
 };
@@ -651,6 +676,10 @@ export type ClaimCheckResult = CheckResult & {
  * by scanning recent comments for claim phrases. Comments by `username` are
  * skipped (the user's own claim is not competition), and so are bots, whose
  * boilerplate talks about claiming.
+ *
+ * A claim is as old as the claimant's latest comment of any kind, or as the
+ * latest statement someone else addressed to them. It ends when they hand the
+ * issue back.
  */
 export async function checkNotClaimed(
   octokit: Octokit,
@@ -705,23 +734,33 @@ export async function checkNotClaimed(
     }
 
     const me = username.toLowerCase();
-    let newestClaimAge = Infinity;
+    // Claimant to last sign of life, in ms. Comments come oldest first.
+    const claims = new Map<string, number>();
     for (const comment of recentComments) {
       const login = comment.user?.login?.toLowerCase() ?? "";
       if (login !== "" && login === me) continue;
       if (comment.user?.type === "Bot" || login.endsWith("[bot]")) continue;
-      if (!commentClaimsIssue(comment.body || "")) continue;
-      // An undated claim counts as fresh.
-      const age = comment.created_at
-        ? daysBetween(new Date(comment.created_at))
-        : 0;
-      newestClaimAge = Math.min(newestClaimAge, age);
+      const body = comment.body || "";
+      // An undated comment counts as fresh.
+      const at = comment.created_at
+        ? Date.parse(comment.created_at)
+        : Date.now();
+      const unassigns = /^\/unassign\b/im.test(body);
+      for (const name of mentionedInStatement(body)) {
+        if (unassigns) claims.delete(name);
+        else if (claims.has(name)) claims.set(name, at);
+      }
+      if (commentClaimsIssue(body)) claims.set(login, at);
+      else if (handsIssueBack(body)) claims.delete(login);
+      // Without a login there is no telling whose comment it is.
+      else if (login !== "" && claims.has(login)) claims.set(login, at);
     }
-    if (newestClaimAge <= STALE_CLAIM_DAYS) return { passed: false };
+    if (claims.size === 0) return { passed: true };
 
-    return newestClaimAge === Infinity
-      ? { passed: true }
-      : { passed: true, staleClaimDays: newestClaimAge };
+    const age = daysBetween(new Date(Math.max(...claims.values())));
+    return age <= STALE_CLAIM_DAYS
+      ? { passed: false }
+      : { passed: true, staleClaimDays: age };
   } catch (error) {
     rethrowIfFatal(error);
     const errMsg = errorMessage(error);
