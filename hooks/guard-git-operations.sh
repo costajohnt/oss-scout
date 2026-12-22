@@ -21,17 +21,18 @@ if [ -z "$command" ]; then
   exit 0
 fi
 
-# Block `git push --force` (without --force-with-lease)
-# Match --force or -f but NOT --force-with-lease
-# This is a guardrail against accidental agent behavior, not a security
-# boundary: wrappers like `command git push -f` or `sh -c '...'` bypass it.
-if echo "$command" | grep -qE 'git\s+push\b' && echo "$command" | grep -qE '(\s--force\b|\s-f\b)' && ! echo "$command" | grep -qE '\s--force-with-lease'; then
+# One line per push/rebase in the command; see git-ops.awk for the rules.
+ops=$(printf '%s\n' "$command" | awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk")
+
+# Block a force push without a lease. --force and +refspec override
+# --force-with-lease, so a command with both is blocked too.
+if grep -qx force <<<"$ops"; then
   cat <<'EOF'
 {
   "hookSpecificOutput": {
     "hookEventName": "PreToolUse",
     "permissionDecision": "deny",
-    "permissionDecisionReason": "Never use `git push --force`. Use `git push --force-with-lease` instead — it prevents overwriting commits pushed by others. Before pushing, always fetch the remote branch first: `git fetch <remote> <branch>`."
+    "permissionDecisionReason": "Never use a bare force push (`--force`, `-f` or a `+` refspec). Use `git push --force-with-lease` instead — it prevents overwriting commits pushed by others. Before pushing, always fetch the remote branch first: `git fetch <remote> <branch>`."
   },
   "systemMessage": "BLOCKED: bare git push --force. Use --force-with-lease after fetching the remote branch."
 }
@@ -40,7 +41,7 @@ EOF
 fi
 
 # Warn before rebase: remind to fetch first
-if echo "$command" | grep -qE 'git\s+rebase\b'; then
+if grep -qx rebase <<<"$ops"; then
   cat <<'EOF'
 {
   "hookSpecificOutput": {
@@ -54,7 +55,7 @@ EOF
 fi
 
 # Warn before force-with-lease push: remind to fetch first
-if echo "$command" | grep -qE 'git\s+push\b.*--force-with-lease'; then
+if grep -qx lease <<<"$ops"; then
   cat <<'EOF'
 {
   "hookSpecificOutput": {
