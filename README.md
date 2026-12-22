@@ -327,7 +327,7 @@ jobs:
   digest:
     runs-on: ubuntu-latest
     steps:
-      - uses: costajohnt/oss-scout@core-v1.14.2 # x-release-please-version
+      - uses: costajohnt/oss-scout@core-v1.15.0 # x-release-please-version
         with:
           github-username: your-github-login
           search-token: ${{ secrets.OSS_SCOUT_TOKEN }} # PAT for personalization (optional)

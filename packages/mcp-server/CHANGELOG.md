@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.14.0](https://github.com/costajohnt/oss-scout/compare/mcp-server-v0.13.2...mcp-server-v0.14.0) (2026-12-22)
+
+
+### Features
+
+* **mcp:** mark which tools only read and which can remove data ([#453](https://github.com/costajohnt/oss-scout/issues/453)) ([c4d6d15](https://github.com/costajohnt/oss-scout/commit/c4d6d15718841fd5374b7df3afd0e6a84af0a3e2))
+
+
+### Bug Fixes
+
+* **action:** search every strategy and accept an unset search-token ([#411](https://github.com/costajohnt/oss-scout/issues/411)) ([875d6db](https://github.com/costajohnt/oss-scout/commit/875d6db87eb924d04baf99ad49db53d34d2a0468))
+* **cli:** add the missing vet --json fields, honor config set --json, and clean skip list titles ([#439](https://github.com/costajohnt/oss-scout/issues/439)) ([685001a](https://github.com/costajohnt/oss-scout/commit/685001ab3319c6dffad438665d82c7ace74239dd))
+* **cli:** stop commands from freezing when a GitHub quota is used up ([#436](https://github.com/costajohnt/oss-scout/issues/436)) ([685001a](https://github.com/costajohnt/oss-scout/commit/685001ab3319c6dffad438665d82c7ace74239dd))
+* **config:** merge preferences per key, so turning on gist sync keeps the synced ones ([#405](https://github.com/costajohnt/oss-scout/issues/405)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **config:** reject inherited property names as config keys ([#453](https://github.com/costajohnt/oss-scout/issues/453)) ([c4d6d15](https://github.com/costajohnt/oss-scout/commit/c4d6d15718841fd5374b7df3afd0e6a84af0a3e2))
+* **config:** show every preference in the config output ([#422](https://github.com/costajohnt/oss-scout/issues/422)) ([875d6db](https://github.com/costajohnt/oss-scout/commit/875d6db87eb924d04baf99ad49db53d34d2a0468))
+* **deps:** clear high/critical audit findings ([#392](https://github.com/costajohnt/oss-scout/issues/392)) ([738df99](https://github.com/costajohnt/oss-scout/commit/738df995c82b3d3febc51aa0b1bc41c0d48044c3))
+* **deps:** clear the critical, high and production security advisories ([#449](https://github.com/costajohnt/oss-scout/issues/449)) ([a0e9ce6](https://github.com/costajohnt/oss-scout/commit/a0e9ce651f0c5d801eccea93410620c17b812cc7))
+* **features:** honor the skip list, and make results --new-only follow the last run ([#419](https://github.com/costajohnt/oss-scout/issues/419)) ([685001a](https://github.com/costajohnt/oss-scout/commit/685001ab3319c6dffad438665d82c7ace74239dd))
+* **features:** read many anchor repos in seconds instead of two seconds each ([#452](https://github.com/costajohnt/oss-scout/issues/452)) ([685001a](https://github.com/costajohnt/oss-scout/commit/685001ab3319c6dffad438665d82c7ace74239dd))
+* **features:** tell an outage from no results, hide rejected issues, and read busy repos ([#429](https://github.com/costajohnt/oss-scout/issues/429)) ([685001a](https://github.com/costajohnt/oss-scout/commit/685001ab3319c6dffad438665d82c7ace74239dd))
+* **gist:** keep changes locally when a push fails ([#439](https://github.com/costajohnt/oss-scout/issues/439)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **gist:** rebuild a deleted state gist from the local cache ([#410](https://github.com/costajohnt/oss-scout/issues/410)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **mcp:** leave CONTRIBUTING.md text out of results and mark them as untrusted ([#412](https://github.com/costajohnt/oss-scout/issues/412)) ([685001a](https://github.com/costajohnt/oss-scout/commit/685001ab3319c6dffad438665d82c7ace74239dd))
+* **plugin:** catch force pushes with git -C, + refspecs and grouped flags, and stop blocking safe commands ([#432](https://github.com/costajohnt/oss-scout/issues/432)) ([875d6db](https://github.com/costajohnt/oss-scout/commit/875d6db87eb924d04baf99ad49db53d34d2a0468))
+* **plugin:** keep the session hook working without a writable HOME ([#453](https://github.com/costajohnt/oss-scout/issues/453)) ([c4d6d15](https://github.com/costajohnt/oss-scout/commit/c4d6d15718841fd5374b7df3afd0e6a84af0a3e2))
+* **plugin:** let the format hook work from subfolders and with non-ASCII file names ([#453](https://github.com/costajohnt/oss-scout/issues/453)) ([c4d6d15](https://github.com/costajohnt/oss-scout/commit/c4d6d15718841fd5374b7df3afd0e6a84af0a3e2))
+* **plugin:** never auto-approve a command that contains a git push ([#404](https://github.com/costajohnt/oss-scout/issues/404)) ([875d6db](https://github.com/costajohnt/oss-scout/commit/875d6db87eb924d04baf99ad49db53d34d2a0468))
+* **plugin:** repair the agents' fallback gh commands ([#420](https://github.com/costajohnt/oss-scout/issues/420)) ([875d6db](https://github.com/costajohnt/oss-scout/commit/875d6db87eb924d04baf99ad49db53d34d2a0468))
+* **search:** report GraphQL rate limits as such, and drop repos that only rejected you ([#431](https://github.com/costajohnt/oss-scout/issues/431)) ([685001a](https://github.com/costajohnt/oss-scout/commit/685001ab3319c6dffad438665d82c7ace74239dd))
+* **security:** keep the data folder private and refuse blocklist removals over MCP ([#434](https://github.com/costajohnt/oss-scout/issues/434)) ([875d6db](https://github.com/costajohnt/oss-scout/commit/875d6db87eb924d04baf99ad49db53d34d2a0468))
+* **setup:** keep existing preferences when setup is run again ([#406](https://github.com/costajohnt/oss-scout/issues/406)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **skip:** keep manual skips when another machine clears results or skips again ([#445](https://github.com/costajohnt/oss-scout/issues/445)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **skip:** let skip add override an automatic skip, and keep results it unlocks ([#407](https://github.com/costajohnt/oss-scout/issues/407)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **state:** keep every change when several commands run at once ([#409](https://github.com/costajohnt/oss-scout/issues/409)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **state:** keep starred sweep progress and repo health updates when merging ([#408](https://github.com/costajohnt/oss-scout/issues/408)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **state:** never replace a state file that could not be read ([#438](https://github.com/costajohnt/oss-scout/issues/438)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **state:** reload settings in MCP, match skips in any case, count merged PRs once ([#440](https://github.com/costajohnt/oss-scout/issues/440)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **state:** stop leaving temporary files behind ([#453](https://github.com/costajohnt/oss-scout/issues/453)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **sync:** say when synced PR changes could not be saved ([#439](https://github.com/costajohnt/oss-scout/issues/439)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+* **vet-list:** stop a temporary GitHub error from changing saved results ([#450](https://github.com/costajohnt/oss-scout/issues/450)) ([37073f8](https://github.com/costajohnt/oss-scout/commit/37073f8d0ea7c2efcb3b16a6d5165903ac02d3b5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @oss-scout/core bumped to 1.15.0
+
 ## [0.13.2](https://github.com/costajohnt/oss-scout/compare/mcp-server-v0.13.1...mcp-server-v0.13.2) (2026-11-13)
 
 
