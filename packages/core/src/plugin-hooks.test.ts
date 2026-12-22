@@ -42,9 +42,10 @@ afterAll(() => {
 function runHook(
   script: string,
   command: string,
+  cwd = repo,
 ): { decision?: string; systemMessage?: string } {
   const result = spawnSync("bash", [path.resolve(hooksDir, script)], {
-    cwd: repo,
+    cwd,
     input: JSON.stringify({ tool_input: { command } }),
     encoding: "utf-8",
     env: { ...process.env, HOME: tmp },
@@ -142,26 +143,91 @@ describe("auto-format-before-push.sh (#404)", () => {
     expect(decision).toBeUndefined();
   });
 
-  it("commits formatting in an opted-in repo without deciding", () => {
+  it("commits only the branch's files, from a subfolder too (#453)", () => {
     const trust = path.join(tmp, ".oss-scout");
     fs.mkdirSync(trust, { recursive: true });
-    const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd: repo,
-      encoding: "utf-8",
-    });
-    fs.writeFileSync(path.join(trust, "format-trusted-repos"), root);
+    const gitOut = (...args: string[]) =>
+      execFileSync("git", args, { cwd: repo, encoding: "utf-8" });
+    fs.writeFileSync(
+      path.join(trust, "format-trusted-repos"),
+      gitOut("rev-parse", "--show-toplevel"),
+    );
     git("config", "user.name", "t");
     git("config", "user.email", "t@example.invalid");
+    fs.mkdirSync(path.join(repo, "sub"));
+    fs.writeFileSync(path.join(repo, "unrelated.txt"), "old\n");
+    const format =
+      'for f in sub/caf\u00e9.js \'sub/q"x.js\' unrelated.txt; do echo formatted > "$f"; done';
     fs.writeFileSync(
       path.join(repo, "package.json"),
-      JSON.stringify({ scripts: { format: "echo formatted > a.txt" } }),
+      JSON.stringify({ scripts: { format } }),
     );
     git("add", ".");
     git("commit", "-qm", "three");
-    const { decision, systemMessage } = runHook(FORMAT, "git push origin feat");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+    for (const name of ["caf\u00e9.js", 'q"x.js']) {
+      fs.writeFileSync(path.join(repo, "sub", name), "raw\n");
+    }
+    git("add", ".");
+    git("commit", "-qm", "four");
+
+    const { decision, systemMessage } = runHook(
+      FORMAT,
+      "git push origin feat",
+      path.join(repo, "sub"),
+    );
     fs.rmSync(trust, { recursive: true });
+
     expect(systemMessage).toContain("Auto-formatted changed files");
     expect(decision).toBeUndefined();
+    expect(gitOut("status", "--porcelain")).toBe("");
+    expect(
+      gitOut("show", "-z", "--name-only", "--format=", "HEAD")
+        .split("\0")
+        .filter(Boolean)
+        .sort(),
+    ).toEqual(["sub/caf\u00e9.js", 'sub/q"x.js']);
+    expect(fs.readFileSync(path.join(repo, "unrelated.txt"), "utf-8")).toBe(
+      "old\n",
+    );
+  });
+});
+
+describe("session-start.sh (#453)", () => {
+  it("still prints its JSON when HOME is unset or not writable", () => {
+    // A stand-in plugin whose bundle is newer than its package.json, so the
+    // hook does not try to build.
+    const plugin = path.join(tmp, "plugin");
+    fs.mkdirSync(path.join(plugin, "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(plugin, "packages/core/dist"), { recursive: true });
+    fs.copyFileSync(
+      path.join(hooksDir, "session-start.sh"),
+      path.join(plugin, "hooks/session-start.sh"),
+    );
+    fs.writeFileSync(
+      path.join(plugin, "packages/core/package.json"),
+      '{"version":"1.0.0"}',
+    );
+    fs.writeFileSync(
+      path.join(plugin, "packages/core/dist/cli.bundle.cjs"),
+      "",
+    );
+    // A file, not a folder: nobody can create ~/.oss-scout inside it.
+    const notADir = path.join(tmp, "not-a-dir");
+    fs.writeFileSync(notADir, "");
+    for (const HOME of [undefined, notADir]) {
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME };
+      if (HOME === undefined) delete env.HOME;
+      const result = spawnSync(
+        "bash",
+        [path.join(plugin, "hooks/session-start.sh")],
+        { encoding: "utf-8", env },
+      );
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout).hookSpecificOutput.hookEventName).toBe(
+        "SessionStart",
+      );
+    }
   });
 });
 
