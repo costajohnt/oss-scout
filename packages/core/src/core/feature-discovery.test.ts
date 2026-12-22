@@ -944,9 +944,9 @@ describe("buildBroadFeatureSearchQuery", () => {
       languages: ["typescript", "python"],
     });
     expect(queries).toHaveLength(2);
-    expect(queries[0]).toContain("language:typescript");
-    expect(queries[0]).not.toContain("language:python");
-    expect(queries[1]).toContain("language:python");
+    expect(queries[0]).toContain('language:"typescript"');
+    expect(queries[0]).not.toContain('language:"python"');
+    expect(queries[1]).toContain('language:"python"');
     // No query uses an OR-group at all (labels are one comma-joined qualifier)
     for (const q of queries) {
       expect(q).not.toContain(" OR ");
@@ -1013,7 +1013,7 @@ describe("discoverFeaturesBroad", () => {
     });
     expect(search).toHaveBeenCalledTimes(1);
     const call = search.mock.calls[0][0];
-    expect(call.q).toContain("language:typescript");
+    expect(call.q).toContain('language:"typescript"');
     expect(call.q).toContain("-repo:foo/bar");
     expect(call.sort).toBe("interactions");
     expect(call.order).toBe("desc");
@@ -1128,8 +1128,8 @@ describe("discoverFeaturesBroad", () => {
     });
 
     expect(search).toHaveBeenCalledTimes(2);
-    expect(search.mock.calls[0][0].q).toContain("language:typescript");
-    expect(search.mock.calls[1][0].q).toContain("language:python");
+    expect(search.mock.calls[0][0].q).toContain('language:"typescript"');
+    expect(search.mock.calls[1][0].q).toContain('language:"python"');
     // Issue 2 appeared in both result sets but is vetted once
     const vetted = (
       vetter as unknown as { vetIssue: ReturnType<typeof vi.fn> }
@@ -1140,6 +1140,39 @@ describe("discoverFeaturesBroad", () => {
       "https://github.com/x/y/issues/3",
     ]);
     expect(result.message).toBeNull();
+  });
+
+  it("vets issues of every language when the results exceed maxToVet (#418)", async () => {
+    const page = (lang: string) => ({
+      data: {
+        items: [1, 2, 3, 4].map((n) => ({
+          html_url: `https://github.com/${lang}/r/issues/${n}`,
+          title: `feature ${n}`,
+          labels: [{ name: "enhancement" }],
+          number: n,
+        })),
+      },
+    });
+    const search = vi.fn(async ({ q }: { q: string }) =>
+      page(q.includes('language:"Jupyter Notebook"') ? "nb" : "ts"),
+    );
+    const vetter = makeVetter();
+    await discoverFeaturesBroad({
+      octokit: { search: { issuesAndPullRequests: search } } as never,
+      vetter,
+      count: 10,
+      languages: ["typescript", "Jupyter Notebook"],
+      maxToVet: 4,
+    });
+    const vetted = (
+      vetter as unknown as { vetIssue: ReturnType<typeof vi.fn> }
+    ).vetIssue.mock.calls.map((c) => (c[0] as string).slice(19));
+    expect(vetted).toEqual([
+      "ts/r/issues/1",
+      "nb/r/issues/1",
+      "ts/r/issues/2",
+      "nb/r/issues/2",
+    ]);
   });
 
   it("propagates 401 errors from the Search API", async () => {

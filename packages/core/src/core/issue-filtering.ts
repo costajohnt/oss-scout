@@ -58,37 +58,105 @@ export const MAINTAINER_ASSOCIATIONS: ReadonlySet<string> = new Set([
 const NON_ACTIONABLE_LABELS = new Set(["question", "discussion", "support"]);
 
 /**
- * Question-shaped title: a wh-word, or an auxiliary verb followed by a
- * pronoun/determiner ("Does the X work", "Is there a way", "Can we add").
- * Requiring the continuation keeps negated and imperative bug titles
- * ("Can't open", "Does not compile", "Should not throw", "Will crash if")
- * out of the question bucket.
+ * Labels that invite contributors, in any spelling ("good-first-issue",
+ * "status: help wanted", "PRs welcome"). A maintainer already judged the
+ * issue workable, so a title ending in "?" is fine (#427).
  */
-const QUESTION_TITLE =
-  /^(?:(?:how|why|what|when|where|which|who)\b|(?:is|are|does|do|can|could|should|would|will|has|have)\s+(?:i|we|you|it|this|that|these|those|the|a|an|any|anyone|someone|there|my|your|our)\b)/i;
+const CONTRIBUTOR_LABEL =
+  /good[\s_-]*first|first[\s_-]*timers|help[\s_-]*wanted|(?:contributions?|prs?)[\s_-]*welcome|up[\s_-]*for[\s_-]*grabs|low[\s_-]*hanging|hacktoberfest|\bbeginner|^(?:easy|starter|newbie)$/i;
 
 /**
- * Drop issues that are not a change request (#332): labelled as a
- * question/discussion/support thread, titled as a question ("Does X work
- * with Y?"), or given a placeholder title under three words ("logan").
+ * Question-shaped title: an auxiliary verb followed by a pronoun/determiner
+ * ("Does the X work", "Is there a way"), or a wh-word followed by a question
+ * ("How do I", "Why isn't", "What's the best way"). Requiring the
+ * continuation keeps ordinary titles out: negated and imperative ones ("Can't
+ * open", "Do the migration once", "Have a dark theme") and those that merely
+ * start with a wh-word ("When saving a file, the editor crashes", "Where
+ * clause with NULL throws", "What's New dialog is empty"). "When", "where" and
+ * "who" also start plain clauses, so there the auxiliary must be followed by a
+ * pronoun or determiner, or the title must end with a question mark ("When are
+ * two tabs open the state desyncs" is a bug report). A "How to ..." title that
+ * names a page and what is wrong with it is a docs bug.
+ */
+const QUESTION_TITLE = new RegExp(
+  "^(?:" +
+    [
+      "(?:is|are|does|can|could|should|would|will|has)\\s+(?:i|we|you|it|this|that|these|those|the|a|an|any|anyone|someone|there|my|your|our)\\b",
+      "(?:do|have)\\s+(?:i|we|you|they|any|anyone|someone)\\b",
+      "(?:how|why|what|which)\\s+(?:do|does|did|is|are|was|were|can|could|should|would|will)\\b(?!['’]t|-)(?!\\s+(?:new|null|not)\\b)",
+      "(?:when|where|who)\\s+(?:do|does|did|is|are|was|were|can|could|should|would|will)\\b(?!['’]t|-)(?:\\s+(?:i|we|you|they|he|she|it|this|that|these|those|the|a|an|any|anyone|someone|there|my|your|our)\\b(?!-)|(?=.*[?？؟]$))",
+      "why\\s+(?:\\w+n['’]t|(?:is|are|does|do|can|will)\\s+not)\\b",
+      "(?:how|why|what|where|who)['’]s\\s+(?!new\\b)",
+      "how\\s+(?:to\\s(?!.*\\b(?:page|guide|section|tutorial|docs?|link)\\s+(?:is|are|has|404s?|broken|missing|outdated)\\b)|(?:many|much|long|often|come)\\b)",
+      "(?:what|which)\\s+\\S+\\s+(?:do|does|can|should)\\s+(?:i|we|you)\\b",
+    ].join("|") +
+    ")",
+  "i",
+);
+
+/** Question mark in Latin, full-width (Chinese, Japanese) and Arabic form. */
+const QUESTION_MARK_END = /[?？؟]$/;
+
+/** Renovate's standing issue; nothing to contribute there. */
+const DEPENDENCY_DASHBOARD = /^\W*(?:dependency|renovate) dashboard$/i;
+
+/** Scripts written without spaces, where counting words says nothing. */
+const UNSPACED_SCRIPT =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
+/** Why {@link nonActionableReason} drops an issue, worded for the log. */
+export type NonActionableReason =
+  | "question or discussion labels"
+  | "dependency dashboards"
+  | "question titles"
+  | "short titles";
+
+/**
+ * Why an issue is not a change request (#332), or null when it may be one:
+ * labelled as a question/discussion/support thread, a dependency dashboard,
+ * titled as a question ("Does X work with Y?"), or given a one-word
+ * placeholder title ("logan").
  *
- * `labelsOnly` skips the two title checks. A maintainer writing "Should the
+ * With a label that invites contributors, a trailing question mark is not held
+ * against the issue. A one-word title still is: "logan" says nothing, whatever
+ * its labels.
+ *
+ * `labelsOnly` skips the title checks. A maintainer writing "Should the
  * exporter stream?" in a repo the user contributes to is scoping work, not
  * asking for support.
  */
+export function nonActionableReason(
+  item: GitHubSearchItem,
+  opts: { labelsOnly?: boolean } = {},
+): NonActionableReason | null {
+  const labelNames = (item.labels ?? []).map((l) =>
+    (typeof l === "string" ? l : l.name || "").toLowerCase(),
+  );
+  if (labelNames.some((n) => NON_ACTIONABLE_LABELS.has(n))) {
+    return "question or discussion labels";
+  }
+  if (opts.labelsOnly) return null;
+  const title = (item.title ?? "").trim();
+  if (DEPENDENCY_DASHBOARD.test(title)) return "dependency dashboards";
+  if (QUESTION_TITLE.test(title)) return "question titles";
+  if (!/\S\s+\S/.test(title) && !UNSPACED_SCRIPT.test(title)) {
+    return "short titles";
+  }
+  if (
+    QUESTION_MARK_END.test(title) &&
+    !labelNames.some((n) => CONTRIBUTOR_LABEL.test(n))
+  ) {
+    return "question titles";
+  }
+  return null;
+}
+
+/** Whether {@link nonActionableReason} finds a reason to drop the issue. */
 export function isNonActionableIssue(
   item: GitHubSearchItem,
   opts: { labelsOnly?: boolean } = {},
 ): boolean {
-  const labelNames = (item.labels ?? []).map((l) =>
-    (typeof l === "string" ? l : l.name || "").toLowerCase(),
-  );
-  if (labelNames.some((n) => NON_ACTIONABLE_LABELS.has(n))) return true;
-  if (opts.labelsOnly) return false;
-  const title = (item.title ?? "").trim();
-  if (title.endsWith("?")) return true;
-  if (QUESTION_TITLE.test(title)) return true;
-  return title.split(/\s+/).filter(Boolean).length < 3;
+  return nonActionableReason(item, opts) !== null;
 }
 
 /** Known beginner-type label names used to detect label-farming repos. */
@@ -168,6 +236,24 @@ export function detectLabelFarmingRepos(
   }
 
   return spamRepos;
+}
+
+/** True for a candidate worth showing: anything the vetter did not mark `skip`. */
+export function isViable(candidate: { recommendation: string }): boolean {
+  return candidate.recommendation !== "skip";
+}
+
+/** Issues that may be vetted per result asked for. */
+export const VET_ATTEMPTS_PER_RESULT = 2;
+
+/** Stable partition: viable candidates first, `skip` ones after them. */
+export function viableFirst<T extends { recommendation: string }>(
+  candidates: T[],
+): T[] {
+  return [
+    ...candidates.filter(isViable),
+    ...candidates.filter((c) => !isViable(c)),
+  ];
 }
 
 /**

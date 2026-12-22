@@ -308,6 +308,22 @@ describe("applyDiversityRatio", () => {
     expect(picks.map((p) => p.issue.repo)).not.toContain("spam/x");
   });
 
+  it("does not fill a diversity slot with a skipped candidate (#437)", () => {
+    const skipped = (repo: string): IssueCandidate => ({
+      ...makeCandidate(repo, "Rust"),
+      recommendation: "skip",
+    });
+    const viable = Array.from({ length: 10 }, (_, i) => boosted(`good/r${i}`));
+    const picks = applyDiversityRatio(
+      [...viable, skipped("dead/a"), skipped("dead/b")],
+      10,
+      0.2,
+    );
+    expect(picks.map((p) => p.issue.repo)).toEqual(
+      viable.map((c) => c.issue.repo),
+    );
+  });
+
   it("reserves diversity slots for unboosted candidates", () => {
     const candidates = [
       boosted("a/b"),

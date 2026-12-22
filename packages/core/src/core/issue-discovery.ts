@@ -41,24 +41,37 @@ import { debug, info, warn } from "./logger.js";
 import {
   type GitHubSearchItem,
   isDocOnlyIssue,
-  isNonActionableIssue,
+  nonActionableReason,
   applyPerRepoCap,
+  isViable,
+  viableFirst,
 } from "./issue-filtering.js";
 import { IssueVetter, type ScoutStateReader } from "./issue-vetting.js";
 import { getTopicsForCategories } from "./category-mapping.js";
 import {
   buildEffectiveLabels,
   interleaveArrays,
-  searchIssuesGraphQLFirst,
-  fetchIssuesFromMaintainedRepos,
+  KNOWN_REPO_PER_REPO_CAP,
+  languageQualifier,
+  searchMaintainedRepos,
   filterVetAndScore,
   fetchIssuesFromKnownRepos,
   searchAcrossLanguagesAndLabels,
   getGraphQLSearchQueryCount,
   resetGraphQLSearchQueryCount,
 } from "./search-phases.js";
-import { fetchWarmRepoCandidates } from "./warm-repos.js";
-import { sweepStarredRepos } from "./starred-sweep.js";
+import { rotatingWindow } from "./rotating-window.js";
+import {
+  fetchWarmRepoCandidates,
+  listMaintainedRepoIssues,
+  type RepoSource,
+} from "./warm-repos.js";
+import {
+  holdCursors,
+  interleaveByRepo,
+  sweepStarredRepos,
+  trimBacklog,
+} from "./starred-sweep.js";
 import {
   fetchActivitySeedRepos,
   fetchDependencySeedRepos,
@@ -113,23 +126,12 @@ const STARRED_REPOS_PER_RUN = 10;
 const MAINTAINED_REPOS_PER_RUN = 15;
 
 /**
- * The `size`-long slice of `items` for rotation cursor `offset` (#324, #333):
- * run N starts at `N * size` and wraps, so consecutive runs walk the whole
- * list instead of re-reading the first `size` entries forever. Returns the
- * whole list when it already fits.
+ * Repos the maintained phase reads from repository search. Above the number of
+ * topics in category-mapping.ts, so every chosen topic is represented.
  */
-export function rotatingWindow<T>(
-  items: readonly T[],
-  size: number,
-  offset: number,
-): T[] {
-  if (items.length <= size) return [...items];
-  const start = (offset * size) % items.length;
-  return Array.from(
-    { length: size },
-    (_, i) => items[(start + i) % items.length] as T,
-  );
-}
+const MAINTAINED_SEARCH_REPOS = 40;
+
+export { rotatingWindow };
 
 // ── Extracted types and standalone functions ──────────────────────────
 
@@ -157,42 +159,53 @@ interface IssueFilterConfig {
   complexRepos: Set<string>;
 }
 
-/** Build a reusable filter function from config. */
+/** URLs dropped before vetting, by filter. Sets, since phases can overlap. */
+type DropCounts = Map<string, Set<string>>;
+
+/** Which filter drops `item`, worded for the log, or null to keep it. */
+function dropReason(
+  item: GitHubSearchItem,
+  config: IssueFilterConfig,
+): string | null {
+  const repoFullName = extractRepoFromUrl(item.repository_url);
+  if (!repoFullName) return "unknown repo";
+  // Repo-name sets are lowercased at construction; compare lowercased so
+  // user-typed casing (Microsoft/TypeScript) still matches API casing.
+  const repoLower = repoFullName.toLowerCase();
+  if (config.excludedRepos.has(repoLower)) return "excluded repos";
+  const orgName = repoLower.split("/")[0];
+  if (orgName && config.excludeOrgs.has(orgName)) return "excluded orgs";
+  if (config.aiBlocklisted.has(repoLower)) return "AI-policy repos";
+  if (config.lowScoringRepos.has(repoLower)) return "low-scoring repos";
+  if (config.skippedUrls.has(item.html_url)) return "skipped or recently shown";
+  // An unparseable updated_at (the adapters map a missing timestamp to
+  // "") makes daysBetween return NaN, and NaN > maxAgeDays is false — so
+  // undated issues sailed through the staleness filter (#289). Treat an
+  // unknown age as failing it.
+  const updatedAt = new Date(item.updated_at);
+  if (Number.isNaN(updatedAt.getTime())) return "undated";
+  if (daysBetween(updatedAt, config.now) > config.maxAgeDays) return "too old";
+  if (!config.includeDocIssues && isDocOnlyIssue(item)) return "docs only";
+  // Only the warm-repo listing sets maintainerFiled, so phases that
+  // search instead keep the title checks even in an unlocked repo.
+  const labelsOnly =
+    item.maintainerFiled === true && config.complexRepos.has(repoLower);
+  return nonActionableReason(item, { labelsOnly });
+}
+
+/** Build a reusable filter function from config; drops are added to `dropped`. */
 function buildIssueFilter(
   config: IssueFilterConfig,
+  dropped: DropCounts,
 ): (items: GitHubSearchItem[]) => GitHubSearchItem[] {
-  return (items: GitHubSearchItem[]) => {
-    return items.filter((item) => {
-      const repoFullName = extractRepoFromUrl(item.repository_url);
-      if (!repoFullName) return false;
-      // Repo-name sets are lowercased at construction; compare lowercased so
-      // user-typed casing (Microsoft/TypeScript) still matches API casing.
-      const repoLower = repoFullName.toLowerCase();
-      if (config.excludedRepos.has(repoLower)) return false;
-      if (config.excludeOrgs.size > 0) {
-        const orgName = repoLower.split("/")[0];
-        if (orgName && config.excludeOrgs.has(orgName)) return false;
-      }
-      if (config.aiBlocklisted.has(repoLower)) return false;
-      if (config.lowScoringRepos.has(repoLower)) return false;
-      if (config.skippedUrls.has(item.html_url)) return false;
-      // An unparseable updated_at (the adapters map a missing timestamp to
-      // "") makes daysBetween return NaN, and NaN > maxAgeDays is false — so
-      // undated issues sailed through the staleness filter (#289). Treat an
-      // unknown age as failing it.
-      const updatedAt = new Date(item.updated_at);
-      if (Number.isNaN(updatedAt.getTime())) return false;
-      const ageDays = daysBetween(updatedAt, config.now);
-      if (ageDays > config.maxAgeDays) return false;
-      if (!config.includeDocIssues && isDocOnlyIssue(item)) return false;
-      // Only the warm-repo watcher sets maintainerFiled, so other phases
-      // keep the title checks even in an unlocked repo.
-      const labelsOnly =
-        item.maintainerFiled === true && config.complexRepos.has(repoLower);
-      if (isNonActionableIssue(item, { labelsOnly })) return false;
-      return true;
+  return (items: GitHubSearchItem[]) =>
+    items.filter((item) => {
+      const reason = dropReason(item, config);
+      if (reason === null) return true;
+      const urls = dropped.get(reason) ?? new Set<string>();
+      dropped.set(reason, urls.add(item.html_url));
+      return false;
     });
-  };
 }
 
 /**
@@ -252,7 +265,7 @@ async function runPhaseOrgs(
   maxResults: number,
   minStars: number,
   phase0RepoSet: Set<string>,
-  starredRepoSet: Set<string>,
+  excludedStarredSet: Set<string>,
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
   tracker: SearchBudgetTracker,
 ): Promise<PhaseResult> {
@@ -290,7 +303,7 @@ async function runPhaseOrgs(
       vetter,
       allItems,
       filterIssues,
-      [phase0RepoSet, starredRepoSet],
+      [phase0RepoSet, excludedStarredSet],
       maxResults,
       minStars,
       "Orgs phase",
@@ -361,7 +374,7 @@ async function runPhase2(
   maxResults: number,
   minStars: number,
   phase0RepoSet: Set<string>,
-  starredRepoSet: Set<string>,
+  excludedStarredSet: Set<string>,
   existingCandidates: IssueCandidate[],
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
   tracker: SearchBudgetTracker,
@@ -421,7 +434,7 @@ async function runPhase2(
         vetter,
         allItems,
         filterIssues,
-        [phase0RepoSet, starredRepoSet, seenRepos],
+        [phase0RepoSet, excludedStarredSet, seenRepos],
         budgetPerTier,
         minStars,
         `Phase 2 [${tier}]`,
@@ -460,13 +473,18 @@ async function runPhase2(
   }
 
   return {
-    candidates: interleaved.slice(0, maxResults),
+    candidates: viableFirst(interleaved).slice(0, maxResults),
     error,
     rateLimitHit,
   };
 }
 
-/** Phase 3: Actively maintained repos (REST-first, Search API fallback). */
+/**
+ * Phase 3: Actively maintained repos. Reads the seed and starred repos first
+ * and looks for further repos (by topic, language, stars and recent push) only
+ * when those yield nothing viable. `windowsRead` is false when some of the seed
+ * and starred repos were not read, or a rate limit cut their vetting short.
+ */
 async function runPhase3(
   octokit: Octokit,
   vetter: IssueVetter,
@@ -476,152 +494,130 @@ async function runPhase3(
   maxResults: number,
   phase0RepoSet: Set<string>,
   starredRepoSet: Set<string>,
+  excludedStarredSet: Set<string>,
   starredRepos: string[],
   existingCandidates: IssueCandidate[],
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
-  tracker: SearchBudgetTracker,
-  rotationOffset = 0,
-  seedRepos: string[] = [],
-): Promise<PhaseResult> {
+  rotationOffset: number,
+  seedSources: RepoSource[],
+): Promise<PhaseResult & { windowsRead: boolean }> {
   info(MODULE, "Phase 3: Searching actively maintained repos...");
 
   const seenRepos = new Set(existingCandidates.map((c) => c.issue.repo));
+  const candidates: IssueCandidate[] = [];
+  let windowsRead = true;
+  let vetFailed = false;
+  let rateLimitHit = false;
 
-  // Step 1: Try REST API with health-gated seed repos (orgs the user has
-  // merged into, #379) ahead of the starred window (no Search API quota used).
-  // Window the stable starred list, then filter: windowing the filtered list
-  // (whose length shifts with the candidates each run has found so far) can
-  // skip a repo for many runs (#324).
-  const eligibleSeeds = seedRepos.filter(
-    (r) => !phase0RepoSet.has(r) && !starredRepoSet.has(r) && !seenRepos.has(r),
-  );
+  /** List, filter and vet the issues of `sources`; false when cut short. */
+  const listAndVet = async (
+    sources: RepoSource[],
+    label: string,
+  ): Promise<boolean> => {
+    const listed = await listMaintainedRepoIssues(
+      octokit,
+      sources,
+      minStars,
+      filterIssues,
+    );
+    // Vetting right after a rate limit would only hit it again.
+    if (listed.rateLimitHit) {
+      rateLimitHit = true;
+      return listed.complete;
+    }
+    const vetted = await filterVetAndScore(
+      vetter,
+      listed.items,
+      (items) => items, // filtered by the listing
+      [phase0RepoSet, seenRepos],
+      maxResults,
+      minStars,
+      label,
+    );
+    info(MODULE, `${label}: found ${vetted.candidates.length} candidates`);
+    candidates.push(...vetted.candidates);
+    vetFailed ||= vetted.allVetFailed;
+    rateLimitHit ||= vetted.rateLimitHit;
+    return listed.complete;
+  };
+
+  // Step 1: the health-gated seed repos (#379) and the starred window. Window
+  // the stable starred list, then filter: windowing the filtered list (whose
+  // length shifts with the candidates each run has found so far) can skip a
+  // repo for many runs (#324).
   const eligibleStarred = rotatingWindow(
     starredRepos,
     MAINTAINED_REPOS_PER_RUN,
     rotationOffset,
   ).filter((r) => !phase0RepoSet.has(r) && !seenRepos.has(r));
-  const restRepos = [...eligibleSeeds, ...eligibleStarred];
+  const sources = [
+    ...seedSources.map(({ name, repos }) => ({
+      name,
+      repos: repos.filter(
+        (r) =>
+          !phase0RepoSet.has(r) && !starredRepoSet.has(r) && !seenRepos.has(r),
+      ),
+    })),
+    { name: "starred window", repos: eligibleStarred },
+  ];
+  const known = new Set(sources.flatMap((s) => s.repos));
+  let error: string | null = null;
 
-  if (restRepos.length > 0) {
-    info(
-      MODULE,
-      `Phase 3: Checking ${eligibleSeeds.length} seed + ${eligibleStarred.length} starred repos via REST API...`,
-    );
-    const restItems = await fetchIssuesFromMaintainedRepos(
-      octokit,
-      restRepos,
-      minStars,
-      maxResults,
-    );
+  if (known.size > 0) {
+    try {
+      windowsRead = await listAndVet(sources, "Phase 3 (known repos)");
+    } catch (err) {
+      if (getHttpStatusCode(err) === 401) throw err;
+      error = errorMessage(err);
+      rateLimitHit ||= isRateLimitError(err);
+      warn(MODULE, `Phase 3 vetting failed: ${error}`);
+    }
+    // Issues that were listed but not vetted for lack of quota were not
+    // offered to the user, so their repos keep their turn (#414).
+    if (rateLimitHit) windowsRead = false;
+  }
 
-    if (restItems.length > 0) {
-      try {
-        const {
-          candidates,
-          allVetFailed,
-          rateLimitHit: vetRateLimitHit,
-        } = await filterVetAndScore(
-          vetter,
-          restItems,
-          filterIssues,
-          [phase0RepoSet, seenRepos],
-          maxResults,
-          minStars,
-          "Phase 3 (REST)",
-        );
-
-        if (candidates.length > 0) {
-          info(
-            MODULE,
-            `Found ${candidates.length} candidates from maintained-repo REST search`,
-          );
-          return {
-            candidates,
-            error: allVetFailed ? "all vetting failed" : null,
-            rateLimitHit: vetRateLimitHit,
-          };
-        }
-      } catch (error) {
-        if (getHttpStatusCode(error) === 401) throw error;
-        warn(
-          MODULE,
-          `Phase 3 REST vetting failed, falling back to Search API:`,
-          errorMessage(error),
+  // Step 2: look for other repos. Skips from step 1 don't count (#437). After a
+  // rate limit this would fail the same way, so report that instead (#439).
+  if (!rateLimitHit && !candidates.some(isViable)) {
+    info(MODULE, "Phase 3: Looking for more repos with repository search...");
+    try {
+      const found = await searchMaintainedRepos(
+        octokit,
+        getTopicsForCategories(projectCategories),
+        langQuery,
+        minStars,
+        MAINTAINED_SEARCH_REPOS,
+      );
+      const repos = found
+        .filter(
+          (r) =>
+            !known.has(r) &&
+            !phase0RepoSet.has(r) &&
+            !excludedStarredSet.has(r) &&
+            !seenRepos.has(r),
+        )
+        .slice(0, MAINTAINED_SEARCH_REPOS);
+      if (repos.length > 0) {
+        await listAndVet(
+          [{ name: "repository search", repos }],
+          "Phase 3 (repository search)",
         );
       }
+    } catch (err) {
+      if (getHttpStatusCode(err) === 401) throw err;
+      error = errorMessage(err);
+      rateLimitHit ||= isRateLimitError(err);
+      warn(MODULE, `Error in maintained-repo search: ${error}`);
     }
   }
 
-  // Step 2: Fall back to Search API if REST didn't yield results
-  info(MODULE, "Phase 3: Falling back to Search API...");
-
-  const thirtyDaysAgo = new Date();
-  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-  const pushedSince = thirtyDaysAgo.toISOString().split("T")[0];
-  const categoryTopics = getTopicsForCategories(projectCategories);
-  const topicQuery =
-    categoryTopics.length > 0 ? `topic:${categoryTopics[0]}` : "";
-  // Drop `stars:>=` from the Search API query: combining it with `pushed:`
-  // causes GitHub's search backend to silently return 0 results even though
-  // each qualifier alone matches hundreds of issues (#331). The star threshold
-  // is already enforced by filterVetAndScore's STAR_FILTER after vetting, so
-  // removing it here is safe and restores the expected result set.
-  const phase3Query =
-    `is:issue is:open no:assignee ${langQuery} ${topicQuery} pushed:>=${pushedSince} archived:false`
-      .replace(/  +/g, " ")
-      .trim();
-
-  try {
-    const data = await searchIssuesGraphQLFirst(
-      octokit,
-      {
-        q: phase3Query,
-        sort: "updated",
-        order: "desc",
-        per_page: maxResults * 3,
-      },
-      tracker,
-    );
-
-    info(
-      MODULE,
-      `Found ${data.total_count} issues in maintained-repo search, processing top ${data.items.length}...`,
-    );
-
-    const {
-      candidates,
-      allVetFailed,
-      rateLimitHit: vetRateLimitHit,
-    } = await filterVetAndScore(
-      vetter,
-      data.items,
-      filterIssues,
-      [phase0RepoSet, starredRepoSet, seenRepos],
-      maxResults,
-      minStars,
-      "Phase 3",
-    );
-
-    info(
-      MODULE,
-      `Found ${candidates.length} candidates from maintained-repo search`,
-    );
-
-    return {
-      candidates,
-      error: allVetFailed ? "all vetting failed" : null,
-      rateLimitHit: vetRateLimitHit,
-    };
-  } catch (error) {
-    if (getHttpStatusCode(error) === 401) throw error;
-    const errMsg = errorMessage(error);
-    warn(MODULE, `Error in maintained-repo search: ${errMsg}`);
-    return {
-      candidates: [],
-      error: errMsg,
-      rateLimitHit: isRateLimitError(error),
-    };
-  }
+  return {
+    candidates,
+    error: error ?? (vetFailed ? "all vetting failed" : null),
+    rateLimitHit,
+    windowsRead,
+  };
 }
 
 // ── IssueDiscovery class ─────────────────────────────────────────────
@@ -688,51 +684,109 @@ export class IssueDiscovery {
    */
   starredSweepCursors: Record<string, string> | null = null;
 
-  /** The unlabeled starred sweep (#378): list, prefilter, vet. */
+  /** Issues behind the viable candidates the last starred sweep returned. */
+  private sweptViable: GitHubSearchItem[] = [];
+
+  /**
+   * Which rotating windows the maintained phase of the last searchIssues()
+   * read to the end; null when that phase did not run. A window cut short by a
+   * rate limit must be offered again, not skipped until the next cycle (#414).
+   */
+  maintainedWindowsRead: { starred: boolean; seedOrgs: boolean } | null = null;
+
+  /**
+   * The unlabeled starred sweep (#378): list, prefilter, vet. `found` holds
+   * the candidates of earlier phases: their issues are not vetted again and
+   * count towards the per-repo cap.
+   */
   private async runStarredSweep(
     repos: string[],
     cursors: Record<string, string>,
     wanted: number,
     filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
+    found: IssueCandidate[],
   ): Promise<PhaseResult> {
     info(
       MODULE,
       `Starred sweep: ${repos.length} starred repos, no label filter`,
     );
+    const now = new Date();
     const sweep = await sweepStarredRepos(
       this.octokit,
       repos,
       cursors,
-      new Date(),
+      now,
       this.budgetTracker,
     );
-    // shortcut: cursors advance for every swept issue, but only the first
-    // wanted * 2 survivors are vetted; the rest are not revisited. Persist the
-    // unvetted overflow if sweeps routinely exceed the vet budget.
-    this.starredSweepCursors = sweep.cursors;
-    const toVet = filterIssues(sweep.items).slice(0, wanted * 2);
+    const foundUrls = new Set(found.map((c) => c.issue.url));
+    const queue = interleaveByRepo(
+      trimBacklog(
+        filterIssues(sweep.items).filter((i) => !foundUrls.has(i.html_url)),
+      ),
+    );
+    // A cursor only moves past issues that were vetted, filtered out or passed
+    // over (#413); whatever is left in the queue is read again next run.
+    const saveCursors = (settledUrls: string[]): void => {
+      const settled = new Set(settledUrls);
+      this.starredSweepCursors = holdCursors(
+        sweep.cursors,
+        queue.filter((i) => !settled.has(i.html_url)),
+        now,
+      );
+    };
     info(
       MODULE,
-      `Starred sweep: ${sweep.items.length} raw, ${toVet.length} to vet`,
+      `Starred sweep: ${sweep.items.length} raw, ${queue.length} to vet`,
     );
-    if (toVet.length === 0) {
+    // Vetting right after a rate limit would only hit it again.
+    if (queue.length === 0 || sweep.rateLimitHit) {
+      saveCursors([]);
       return {
         candidates: [],
         error: sweep.allFailed ? "All starred sweep batches failed" : null,
         rateLimitHit: sweep.rateLimitHit,
       };
     }
-    const { candidates, allFailed, rateLimitHit } =
-      await this.vetter.vetIssuesParallel(
-        toVet.map((i) => i.html_url),
-        wanted,
-        "starred",
+    // Results past the per-repo cap would be dropped at the end of the search,
+    // so leave those issues for the next run instead of vetting them now.
+    const toVet = applyPerRepoCap(
+      [
+        ...found.filter(isViable).map((c) => ({ issue: c.issue })),
+        ...queue.map((i) => ({
+          issue: {
+            url: i.html_url,
+            repo: extractRepoFromUrl(i.repository_url) ?? "",
+          },
+        })),
+      ],
+      KNOWN_REPO_PER_REPO_CAP,
+    )
+      .map((c) => c.issue.url)
+      .filter((url) => !foundUrls.has(url));
+    try {
+      const { candidates, allFailed, rateLimitHit, settledUrls } =
+        await this.vetter.vetIssuesParallel(toVet, wanted, "starred");
+      saveCursors(settledUrls);
+      const viable = new Set(
+        candidates.filter(isViable).map((c) => c.issue.url),
       );
-    return {
-      candidates,
-      error: allFailed ? "all vetting failed" : null,
-      rateLimitHit: rateLimitHit || sweep.rateLimitHit,
-    };
+      this.sweptViable = queue.filter((i) => viable.has(i.html_url));
+      return {
+        candidates,
+        error: allFailed ? "all vetting failed" : null,
+        rateLimitHit,
+      };
+    } catch (error) {
+      saveCursors([]);
+      if (getHttpStatusCode(error) === 401) throw error;
+      const errMsg = errorMessage(error);
+      warn(MODULE, `Error vetting starred sweep issues: ${errMsg}`);
+      return {
+        candidates: [],
+        error: errMsg,
+        rateLimitHit: isRateLimitError(error),
+      };
+    }
   }
 
   /**
@@ -789,6 +843,8 @@ export class IssueDiscovery {
         merged?: number;
         starred?: number;
         maintained?: number;
+        /** Orgs the maintained phase seeds from (#414). */
+        seedOrgs?: number;
       };
       /**
        * Round-robin cursor (#336). When set, the search runs one strategy per
@@ -868,22 +924,30 @@ export class IssueDiscovery {
     // candidates, records its error under a stable key, and flips the
     // rate-limit flag the same way; only the key and the result differ.
     const recordPhaseResult = (key: string, result: PhaseResult): void => {
-      allCandidates.push(...result.candidates);
+      // Two phases can cover the same repo, and an issue listed twice would
+      // take both of that repo's slots (#413).
+      const seen = new Set(allCandidates.map((c) => c.issue.url));
+      allCandidates.push(
+        ...result.candidates.filter((c) => !seen.has(c.issue.url)),
+      );
       phaseErrors[key] = result.error;
       if (result.rateLimitHit) rateLimitHitDuringSearch = true;
     };
 
     // Skip-recommended candidates (already claimed, linked PR merged, etc.)
-    // are not actionable results, so the gates deciding whether phases 2/3
-    // still need to run count only viable (non-skip) candidates (#265).
+    // are not actionable results, so the gates deciding whether later phases
+    // still need to run, and how many results they are asked for, count only
+    // viable (non-skip) candidates (#265, #437).
     // Gating on allCandidates.length let a run hit the cap with zero
     // actionable candidates and never reach the phases that surface new repos.
     const viableCandidateCount = (): number =>
-      allCandidates.filter((c) => c.recommendation !== "skip").length;
+      allCandidates.filter(isViable).length;
 
     // Pre-flight rate limit check
     this.rateLimitWarning = null;
     this.starredSweepCursors = null;
+    this.sweptViable = [];
+    this.maintainedWindowsRead = null;
     // Fresh GraphQL broad-search counter for this run so the summary reports
     // only this search's GraphQL query spend.
     resetGraphQLSearchQueryCount();
@@ -959,7 +1023,7 @@ export class IssueDiscovery {
     const isAnyLanguage = languages.some((l) => l.toLowerCase() === "any");
     const langQuery = isAnyLanguage
       ? ""
-      : languages.map((l) => `language:${l}`).join(" ");
+      : languages.map(languageQualifier).join(" ");
 
     // Build reusable filter (repo-name sets lowercased; see buildIssueFilter)
     const aiBlocklisted = new Set(
@@ -987,16 +1051,17 @@ export class IssueDiscovery {
           : [],
       ),
     };
-    const filterIssues = buildIssueFilter({
-      ...baseFilterConfig,
-      maxAgeDays: config.maxIssueAgeDays || 90,
-    });
+    const dropped: DropCounts = new Map();
+    const filterIssues = buildIssueFilter(
+      { ...baseFilterConfig, maxAgeDays: config.maxIssueAgeDays || 90 },
+      dropped,
+    );
     // Phase 0 (contributed repos) gets a relaxed age window so the existing
     // backlog surfaces, not just issues active in the last 90 days.
-    const filterIssuesPhase0 = buildIssueFilter({
-      ...baseFilterConfig,
-      maxAgeDays: CONTRIBUTED_REPO_MAX_AGE_DAYS,
-    });
+    const filterIssuesPhase0 = buildIssueFilter(
+      { ...baseFilterConfig, maxAgeDays: CONTRIBUTED_REPO_MAX_AGE_DAYS },
+      dropped,
+    );
 
     // Phase 0: Repos the user has engaged with — merged PRs first (strongest
     // signal), then open PRs (active engagement even without a merge yet).
@@ -1035,6 +1100,14 @@ export class IssueDiscovery {
       maintained: true,
     };
 
+    // Keep starred repos out of the other phases only when the starred phase
+    // will search them. Otherwise nothing would, and their issues could never
+    // be found (#437).
+    const excludedStarredSet =
+      enabledStrategies.has("starred") && canRun.starred
+        ? starredRepoSet
+        : new Set<string>();
+
     // One runner per strategy: query the phase for up to `wanted` candidates,
     // fold the result in, and record the strategy as used. Both execution
     // modes below call these; they differ only in which phases run and when.
@@ -1072,7 +1145,7 @@ export class IssueDiscovery {
             wanted,
             minStars,
             phase0RepoSet,
-            starredRepoSet,
+            excludedStarredSet,
             filterIssues,
             tracker,
           ),
@@ -1080,7 +1153,7 @@ export class IssueDiscovery {
         strategiesUsed.push("orgs");
       },
       starred: async (wanted) => {
-        const before = allCandidates.length;
+        const before = viableCandidateCount();
         recordPhaseResult(
           "1",
           await runPhase1(
@@ -1094,14 +1167,16 @@ export class IssueDiscovery {
         );
         // The labeled pass is the cheap fast path; the sweep is the coverage
         // mechanism over every starred repo (#378).
-        if (options.starredSweep && allCandidates.length - before < wanted) {
+        const found = viableCandidateCount() - before;
+        if (options.starredSweep && found < wanted) {
           recordPhaseResult(
             "1sweep",
             await this.runStarredSweep(
               starredRepos.filter((r) => !phase0RepoSet.has(r)),
               options.starredSweep.cursors,
-              wanted - (allCandidates.length - before),
+              wanted - found,
               filterIssues,
+              allCandidates,
             ),
           );
         }
@@ -1122,7 +1197,7 @@ export class IssueDiscovery {
             wanted,
             minStars,
             phase0RepoSet,
-            starredRepoSet,
+            excludedStarredSet,
             allCandidates,
             filterIssues,
             tracker,
@@ -1140,14 +1215,15 @@ export class IssueDiscovery {
           mergedPRRepos,
           seedExclude,
           minStars,
+          repoRotation.seedOrgs,
         );
-        for (const r of orgSeeds) seedExclude.add(r.toLowerCase());
+        for (const r of orgSeeds.repos) seedExclude.add(r.toLowerCase());
         const depSeeds = await fetchDependencySeedRepos(
           this.octokit,
           seedExclude,
           minStars,
         );
-        for (const r of depSeeds) seedExclude.add(r.toLowerCase());
+        for (const r of depSeeds.repos) seedExclude.add(r.toLowerCase());
         const activitySeeds = await fetchActivitySeedRepos(
           this.octokit,
           languages,
@@ -1155,25 +1231,38 @@ export class IssueDiscovery {
           minStars,
           tracker,
         );
-        recordPhaseResult(
-          "3",
-          await runPhase3(
-            this.octokit,
-            this.vetter,
-            langQuery,
-            minStars,
-            config.projectCategories ?? [],
-            wanted,
-            phase0RepoSet,
-            starredRepoSet,
-            starredRepos,
-            allCandidates,
-            filterIssues,
-            tracker,
-            repoRotation.maintained ?? 0,
-            [...orgSeeds, ...depSeeds, ...activitySeeds],
-          ),
+        const result = await runPhase3(
+          this.octokit,
+          this.vetter,
+          langQuery,
+          minStars,
+          config.projectCategories ?? [],
+          wanted,
+          phase0RepoSet,
+          starredRepoSet,
+          excludedStarredSet,
+          starredRepos,
+          allCandidates,
+          filterIssues,
+          repoRotation.maintained ?? 0,
+          [
+            { name: "org seeds", repos: orgSeeds.repos },
+            { name: "dependency seeds", repos: depSeeds.repos },
+            { name: "activity seeds", repos: activitySeeds.repos },
+          ],
         );
+        recordPhaseResult("3", {
+          ...result,
+          rateLimitHit:
+            result.rateLimitHit ||
+            orgSeeds.rateLimitHit ||
+            depSeeds.rateLimitHit ||
+            activitySeeds.rateLimitHit,
+        });
+        this.maintainedWindowsRead = {
+          starred: result.windowsRead,
+          seedOrgs: result.windowsRead && !orgSeeds.rateLimitHit,
+        };
         strategiesUsed.push("maintained");
       },
     };
@@ -1256,7 +1345,7 @@ export class IssueDiscovery {
           1,
           Math.ceil(
             (maxResults * fullPhasesStarted) / Math.max(1, runnablePhaseCount),
-          ) - allCandidates.length,
+          ) - viableCandidateCount(),
         );
         const before = allCandidates.length;
         await runStrategy[strategy](budget);
@@ -1293,7 +1382,7 @@ export class IssueDiscovery {
           await runFullPhase("merged");
         } else {
           await runStrategy.merged(
-            Math.min(maxResults - allCandidates.length, phase0Cap),
+            Math.min(maxResults - viableCandidateCount(), phase0Cap),
           );
         }
       }
@@ -1302,20 +1391,20 @@ export class IssueDiscovery {
       // qualifiers). Runs before starred so org results get first claim on the
       // remaining budget — the user asked for these orgs explicitly.
       if (
-        (isFullMode || allCandidates.length < maxResults) &&
+        (isFullMode || viableCandidateCount() < maxResults) &&
         orgsPhaseEnabled
       ) {
         await applyInterPhaseDelay();
         if (isFullMode) {
           await runFullPhase("orgs");
         } else {
-          await runStrategy.orgs(maxResults - allCandidates.length);
+          await runStrategy.orgs(maxResults - viableCandidateCount());
         }
       }
 
       // Phase 1: Starred repos
       if (
-        (isFullMode || allCandidates.length < maxResults) &&
+        (isFullMode || viableCandidateCount() < maxResults) &&
         starredRepos.length > 0 &&
         searchBudget >= CRITICAL_BUDGET_THRESHOLD &&
         enabledStrategies.has("starred")
@@ -1325,7 +1414,7 @@ export class IssueDiscovery {
           if (isFullMode) {
             await runFullPhase("starred");
           } else {
-            await runStrategy.starred(maxResults - allCandidates.length);
+            await runStrategy.starred(maxResults - viableCandidateCount());
           }
         }
       }
@@ -1374,7 +1463,7 @@ export class IssueDiscovery {
           ? 0
           : allCandidates.filter(
               (c) =>
-                c.recommendation !== "skip" &&
+                isViable(c) &&
                 !phase0RepoSet.has(c.issue.repo) &&
                 !starredRepoSet.has(c.issue.repo) &&
                 !preferredOrgSet.has(
@@ -1439,6 +1528,17 @@ export class IssueDiscovery {
           await runStrategy.maintained(maxResults - viableBeforeMaintained);
         }
       }
+    }
+
+    // Without this line a filter that drops good issues goes unnoticed (#427).
+    if (dropped.size > 0) {
+      info(
+        MODULE,
+        `dropped before vetting: ${[...dropped]
+          .sort(([, a], [, b]) => b.size - a.size)
+          .map(([reason, urls]) => `${urls.size} ${reason}`)
+          .join(", ")}`,
+      );
     }
 
     // Build result / error summary. With broad/maintained now on GraphQL (which
@@ -1539,14 +1639,11 @@ export class IssueDiscovery {
     // ranks searchPriority before recommendation, so a skip-recommended
     // phase-0/1 candidate would otherwise displace a viable broad-phase one
     // from the maxResults slice — exactly the candidates the viable-count
-    // gate ran phases 2/3 to find. Stable partition: order within each group
-    // is preserved; skips only occupy leftover slots.
-    const viableFirst = [
-      ...ranked.filter((c) => c.recommendation !== "skip"),
-      ...ranked.filter((c) => c.recommendation === "skip"),
-    ];
-
-    const capped = applyPerRepoCap(viableFirst, 2);
+    // gate ran phases 2/3 to find. Skips only occupy leftover slots.
+    const capped = applyPerRepoCap(
+      viableFirst(ranked),
+      KNOWN_REPO_PER_REPO_CAP,
+    );
 
     // Diversity counterweight (#1244): when `diversityRatio > 0`, reserve
     // a fraction of the final slots for candidates that matched neither
@@ -1557,6 +1654,17 @@ export class IssueDiscovery {
       maxResults,
       options.diversityRatio ?? 0,
     );
+
+    // A good sweep issue that lost its place to other results was never shown,
+    // so the next sweep has to read it again.
+    if (this.starredSweepCursors) {
+      const shown = new Set(finalPicks.map((c) => c.issue.url));
+      this.starredSweepCursors = holdCursors(
+        this.starredSweepCursors,
+        this.sweptViable.filter((i) => !shown.has(i.html_url)),
+        new Date(),
+      );
+    }
 
     info(
       MODULE,

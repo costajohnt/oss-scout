@@ -58,7 +58,9 @@ function writeRunLog(): void {
       exitCode: process.exitCode ?? 0,
       ...getUsage(),
     });
-    fs.appendFileSync(path.join(getDataDir(), "runs.jsonl"), line + "\n");
+    fs.appendFileSync(path.join(getDataDir(), "runs.jsonl"), line + "\n", {
+      mode: 0o600,
+    });
   } catch {
     // Telemetry must never break the CLI.
   }

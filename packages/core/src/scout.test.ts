@@ -1757,6 +1757,30 @@ describe("OssScout.search language rotation cursor (#249 follow-up)", () => {
     expect(rotation.lastRotatedAt).toBeDefined();
   });
 
+  it("keeps the maintained cursors when that phase could not read its windows (#414)", async () => {
+    const scout = makeRotationScout({ languageOffset: 0 });
+    let read = { starred: false, seedOrgs: false };
+    vi.spyOn(IssueDiscovery.prototype, "searchIssues").mockImplementation(
+      async function (this: IssueDiscovery) {
+        this.maintainedWindowsRead = read;
+        return { candidates: [], strategiesUsed: ["maintained"] };
+      },
+    );
+
+    await scout.search();
+    expect(scout.getState().searchRotation).toMatchObject({
+      maintainedOffset: 0,
+      seedOrgOffset: 0,
+    });
+
+    read = { starred: true, seedOrgs: true };
+    await scout.search();
+    expect(scout.getState().searchRotation).toMatchObject({
+      maintainedOffset: 1,
+      seedOrgOffset: 1,
+    });
+  });
+
   it("passes the round-robin strategy cursor to searchIssues (#336)", async () => {
     const scout = new OssScout(
       "test-token",

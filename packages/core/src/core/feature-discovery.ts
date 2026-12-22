@@ -26,7 +26,11 @@ import {
 import { info, warn } from "./logger.js";
 import { extractRepoFromUrl } from "./utils.js";
 import { fetchRoadmapIssueRefs } from "./roadmap.js";
-import { cachedSearchIssues, interleaveArrays } from "./search-phases.js";
+import {
+  cachedSearchIssues,
+  interleaveArrays,
+  languageQualifier,
+} from "./search-phases.js";
 import { queryRepos } from "./warm-repos.js";
 
 const MODULE = "feature-discovery";
@@ -884,7 +888,7 @@ export function buildBroadFeatureSearchQuery(opts: {
   }
 
   if (opts.language) {
-    parts.push(`language:${opts.language}`);
+    parts.push(languageQualifier(opts.language));
   }
 
   // User exclusions.
@@ -955,8 +959,7 @@ export async function discoverFeaturesBroad(
   // cache; this was previously the only Search API call in the pipeline
   // outside that infrastructure (#121). Runtime items keep the rich
   // fields (milestone, reactions, ...) the narrow cache type omits.
-  const merged: RawIssueItem[] = [];
-  const seenUrls = new Set<string>();
+  const perQuery: RawIssueItem[][] = [];
   const failures: unknown[] = [];
   const run = newVetRun();
   for (const query of queries) {
@@ -975,12 +978,14 @@ export async function discoverFeaturesBroad(
       failures.push(err);
       continue;
     }
-    for (const raw of data.items as unknown as RawIssueItem[]) {
-      if (seenUrls.has(raw.html_url)) continue;
-      seenUrls.add(raw.html_url);
-      merged.push(raw);
-    }
+    perQuery.push(data.items as unknown as RawIssueItem[]);
   }
+  // The languages take turns, so the cut to maxToVet covers all of them (#418).
+  const merged = [
+    ...new Map(
+      interleaveArrays(perQuery).map((raw) => [raw.html_url, raw]),
+    ).values(),
+  ];
   const note = incompleteNote("run", "searches", failures, queries.length);
   // The queries already carry -repo:/-org: exclusions; the blocklist is
   // filtered here instead so it can't blow GitHub's query-length/operator

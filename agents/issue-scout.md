@@ -79,7 +79,7 @@ GITHUB_TOKEN=$(gh auth token) node "${CLAUDE_PLUGIN_ROOT}/packages/core/dist/cli
 GITHUB_TOKEN=$(gh auth token) node "${CLAUDE_PLUGIN_ROOT}/packages/core/dist/cli.bundle.cjs" search 15 --json
 ```
 Returns structured data including:
-- Issue details (title, body, labels, assignees)
+- Issue details (title, URL, labels); not the body or assignees
 - Repository context and health metrics
 - Viability scores (0-100) with scoring breakdown
 - Recommendations (approve, needs_review, skip)
@@ -176,18 +176,18 @@ Before investing time, verify the issue is actually available:
 
 **A) Assignment Status:**
 ```bash
-gh issue view OWNER/REPO#NUMBER --json assignees --jq '.assignees[].login'
+gh issue view NUMBER --repo OWNER/REPO --json assignees --jq '.assignees[].login'
 ```
 - If assigned to someone, **skip this issue** (unless stale assignment, 60+ days)
 
 **B) Linked PR Check:**
 ```bash
-gh pr list --repo OWNER/REPO --search "issue:NUMBER" --state all --json number,title,state,author,createdAt
+gh issue view NUMBER --repo OWNER/REPO --json closedByPullRequestsReferences --jq '.closedByPullRequestsReferences[].url'
 ```
 
 Also check the issue body and comments for PR links:
 ```bash
-gh issue view OWNER/REPO#NUMBER --json body,comments --jq '[.body, .comments[].body] | join("\n")' | grep -oE '#[0-9]+|pull/[0-9]+'
+gh issue view NUMBER --repo OWNER/REPO --json body,comments --jq '[.body, .comments[].body] | join("\n")' | grep -oE '#[0-9]+|pull/[0-9]+'
 ```
 
 - If open PR exists: **skip** (someone is actively working)
@@ -208,7 +208,7 @@ Look for:
 ### 3. Repository Health Check
 
 ```bash
-gh repo view OWNER/REPO --json description,stargazerCount,updatedAt,openIssues
+gh repo view OWNER/REPO --json description,stargazerCount,updatedAt,issues
 ```
 
 Consider:

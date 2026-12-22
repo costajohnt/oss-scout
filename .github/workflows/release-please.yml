@@ -13,6 +13,10 @@ jobs:
   release-please:
     name: Release Please
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write # start CI on the release branch, below
     outputs:
       core-released: ${{ steps.release.outputs['packages/core--release_created'] }}
       core-tag: ${{ steps.release.outputs['packages/core--tag_name'] }}
@@ -24,6 +28,22 @@ jobs:
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+      # A push made with GITHUB_TOKEN starts no workflows, so the release PR
+      # would never get its required checks (#423). workflow_dispatch is the
+      # documented exception, and needs no long-lived token.
+      - name: Run CI on the release PR
+        if: steps.release.outputs.prs_created == 'true'
+        # The publish jobs need this job, and a release is not repeated.
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PRS: ${{ steps.release.outputs.prs }}
+        run: |
+          jq -r '.[].headBranchName' <<<"$RELEASE_PRS" | while IFS= read -r branch; do
+            gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          done
 
   publish-core:
     name: Publish @oss-scout/core to npm
@@ -56,9 +76,10 @@ jobs:
       # `404 Not Found - PUT` on an expired granular token; the trusted
       # publisher for both packages is registered on npmjs.com (owner
       # costajohnt, repo oss-scout, this workflow file). Needs npm >= 11.5.1,
-      # newer than Node 22's bundled npm.
+      # newer than Node 22's bundled npm. Pinned: this job can mint the publish
+      # credential, so a bad npm release must not run here (#434).
       - name: Upgrade npm for trusted publishing
-        run: npm install -g npm@latest && npm --version
+        run: npm install -g npm@12.2.3 && npm --version
 
       - name: Build and pack @oss-scout/core
         run: |
@@ -102,7 +123,7 @@ jobs:
         run: pnpm --filter @oss-scout/core run build
 
       - name: Upgrade npm for trusted publishing
-        run: npm install -g npm@latest && npm --version
+        run: npm install -g npm@12.2.3 && npm --version
 
       # `pnpm pack` rewrites the `workspace:^` dependency on core to the
       # released version; `npm publish <tarball>` then needs no pnpm at all.

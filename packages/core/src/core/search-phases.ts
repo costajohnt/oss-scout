@@ -18,6 +18,8 @@ import { getHttpCache, versionedCacheKey } from "./http-cache.js";
 import {
   type GitHubSearchItem,
   detectLabelFarmingRepos,
+  isViable,
+  VET_ATTEMPTS_PER_RESULT,
 } from "./issue-filtering.js";
 import { IssueVetter } from "./issue-vetting.js";
 import { extractRepoFromUrl, sleep } from "./utils.js";
@@ -25,7 +27,7 @@ import {
   getSearchBudgetTracker,
   type SearchBudgetTracker,
 } from "./search-budget.js";
-import { graphqlSearchIssues } from "./issue-graphql.js";
+import { graphqlSearchIssues, graphqlSearchRepos } from "./issue-graphql.js";
 
 const MODULE = "search-phases";
 
@@ -84,6 +86,15 @@ export function resetGraphQLSearchQueryCount(): void {
 function buildLabelQuery(labels: string[]): string {
   if (labels.length === 0) return "";
   return `label:${labels.map((l) => JSON.stringify(l)).join(",")}`;
+}
+
+/**
+ * `language:` search qualifier. Always quoted: without quotes
+ * `language:Jupyter Notebook` means language "Jupyter" plus the word
+ * "Notebook" (#418).
+ */
+export function languageQualifier(language: string): string {
+  return `language:${JSON.stringify(language)}`;
 }
 
 /** Resolve scope tiers into a flat label list, merged with custom labels. */
@@ -234,85 +245,58 @@ export async function searchIssuesGraphQLFirst(
   return cachedSearchIssues(octokit, params, tracker);
 }
 
-// ── REST-based search functions ──
+/** A repo pushed longer ago than this is not actively maintained. */
+export const MAINTAINED_PUSHED_DAYS = 30;
+
+/** Repository searches sent in one GraphQL query. */
+const REPO_SEARCHES_PER_QUERY = 10;
 
 /**
- * Fetch issues from maintained repos using REST API (no Search API quota).
+ * Public repos pushed recently with at least `minStars`, most recently updated
+ * first: one repository search per topic, the topics taking turns (GitHub ANDs
+ * repeated `topic:` qualifiers and rejects OR between qualifiers). Without
+ * topics, one search over everything `langQuery` matches. Returns at least
+ * `wanted` names when GitHub has that many.
  *
- * Checks each repo for recent push activity and star threshold,
- * then fetches open issues via `GET /repos/{owner}/{repo}/issues`.
- * Falls back to the caller to use Search API if this doesn't yield enough.
+ * `topic:`, `pushed:` and `stars:` only work in repository search. In an issue
+ * search GitHub matches them as plain text (#435, #331).
+ *
+ * Costs GraphQL points, not REST Search quota. There is no REST fallback: the
+ * issues of the repos are listed over GraphQL as well.
  */
-export async function fetchIssuesFromMaintainedRepos(
+export async function searchMaintainedRepos(
   octokit: Octokit,
-  repos: string[],
+  topics: string[],
+  langQuery: string,
   minStars: number,
-  maxResults: number,
-): Promise<GitHubSearchItem[]> {
-  const items: GitHubSearchItem[] = [];
-
-  for (const repoFullName of repos) {
-    if (items.length >= maxResults * 3) break;
-
-    const [owner, repo] = repoFullName.split("/");
-    if (!owner || !repo) continue;
-
-    try {
-      const { data: repoData } = await octokit.repos.get({ owner, repo });
-
-      if (!repoData.pushed_at) continue;
-      const pushedAt = new Date(repoData.pushed_at);
-      const thirtyDaysAgo = new Date();
-      thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-      if (pushedAt < thirtyDaysAgo) continue;
-      if ((repoData.stargazers_count ?? 0) < minStars) continue;
-      if (repoData.archived) continue;
-
-      const { data: issues } = await octokit.issues.listForRepo({
-        owner,
-        repo,
-        state: "open",
-        sort: "created",
-        direction: "desc",
-        per_page: 5,
-      });
-
-      // Filter out pull requests and assigned issues (REST endpoint returns both)
-      const realIssues = issues.filter(
-        (i: { pull_request?: unknown; assignee?: unknown }) =>
-          !i.pull_request && !i.assignee,
-      );
-
-      for (const issue of realIssues) {
-        items.push({
-          html_url: issue.html_url,
-          repository_url: `https://api.github.com/repos/${repoFullName}`,
-          updated_at: issue.updated_at ?? "",
-          title: issue.title,
-          labels: issue.labels as Array<{ name?: string } | string>,
-        });
-      }
-
-      await sleep(INTER_QUERY_DELAY_MS);
-    } catch (error) {
-      if (getHttpStatusCode(error) === 401) throw error;
-      if (isRateLimitError(error)) {
-        warn(
-          MODULE,
-          `Rate limit hit fetching issues from ${repoFullName}:`,
-          errorMessage(error),
-        );
-        break;
-      }
-      warn(
-        MODULE,
-        `Error fetching issues from ${repoFullName}:`,
-        errorMessage(error),
-      );
-    }
+  wanted: number,
+): Promise<string[]> {
+  const pushedSince = new Date(Date.now() - MAINTAINED_PUSHED_DAYS * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  const queries = (topics.length > 0 ? topics : [""]).map((topic) =>
+    [
+      topic && `topic:${topic}`,
+      langQuery,
+      `stars:>=${minStars} pushed:>=${pushedSince} archived:false is:public sort:updated-desc`,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+  const first = Math.max(10, Math.ceil(wanted / queries.length));
+  const perTopic: string[][] = [];
+  for (let i = 0; i < queries.length; i += REPO_SEARCHES_PER_QUERY) {
+    if (i > 0) await sleep(GRAPHQL_INTER_QUERY_DELAY_MS);
+    graphqlSearchQueryCount++;
+    perTopic.push(
+      ...(await graphqlSearchRepos(
+        octokit,
+        queries.slice(i, i + REPO_SEARCHES_PER_QUERY),
+        first,
+      )),
+    );
   }
-
-  return items;
+  return [...new Set(interleaveArrays(perTopic))];
 }
 
 // ── Search infrastructure ──
@@ -344,8 +328,13 @@ export async function fetchIssuesFromKnownRepos(
   let failedRepos = 0;
   let rateLimitFailures = 0;
 
+  // Skips do not count (#437), so the vets are bounded on their own: a list
+  // full of claimed issues must not cost several vets for every repo in it.
+  let viableCount = 0;
+  let attemptsLeft = maxResults * VET_ATTEMPTS_PER_RESULT;
+
   for (let i = 0; i < repos.length; i++) {
-    if (candidates.length >= maxResults) break;
+    if (viableCount >= maxResults || attemptsLeft <= 0) break;
 
     // Delay between repos to avoid REST secondary rate limits
     if (i > 0) await sleep(INTER_QUERY_DELAY_MS);
@@ -399,20 +388,24 @@ export async function fetchIssuesFromKnownRepos(
         if (filtered.length > 0) {
           // Per-repo cap so one productive repo cannot fill the phase and
           // starve the rest of the list (audit finding: Phase 0 queried 1 of
-          // 10 merged-PR repos). Over-fetch 2x for the vetter's rejects.
+          // 10 merged-PR repos). The vetter bounds its own attempts.
           const remainingNeeded = Math.min(
             KNOWN_REPO_PER_REPO_CAP,
-            maxResults - candidates.length,
+            maxResults - viableCount,
           );
-          const { candidates: vetted, rateLimitHit: vetRateLimitHit } =
-            await vetter.vetIssuesParallel(
-              filtered
-                .slice(0, remainingNeeded * 2)
-                .map((item) => item.html_url),
-              remainingNeeded,
-              priority,
-            );
-          candidates.push(...vetted.slice(0, remainingNeeded));
+          const {
+            candidates: vetted,
+            rateLimitHit: vetRateLimitHit,
+            attempted,
+          } = await vetter.vetIssuesParallel(
+            filtered.slice(0, attemptsLeft).map((item) => item.html_url),
+            remainingNeeded,
+            priority,
+          );
+          attemptsLeft -= attempted;
+          const kept = vetted.slice(0, remainingNeeded);
+          candidates.push(...kept);
+          viableCount += kept.filter(isViable).length;
           if (vetRateLimitHit) rateLimitFailures++;
         }
       }
@@ -490,13 +483,15 @@ export function buildLanguageVariants(
   hasLabels: boolean,
 ): string[] {
   if (isAnyLanguage || languages.length === 0) return [""];
-  if (languages.length === 1) return [`language:${languages[0]}`];
-  if (!hasLabels) return [languages.map((l) => `language:${l}`).join(" ")];
-  return languages.map((l) => `language:${l}`);
+  if (languages.length === 1) return [languageQualifier(languages[0])];
+  if (!hasLabels) return [languages.map(languageQualifier).join(" ")];
+  return languages.map(languageQualifier);
 }
 
 /**
- * Search across languages, deduplicating results.
+ * Search across languages, deduplicating results. The languages take turns in
+ * the returned list, so a caller that only uses the front of it still covers
+ * all of them (#418).
  *
  * Fans out one query per language when 2+ languages are paired with labels
  * (works around a GitHub Search backend edge case where the multi-language
@@ -536,31 +531,31 @@ export async function searchAcrossLanguagesAndLabels(
   );
   const k = variants.length > 0 ? startOffset % variants.length : 0;
   const langVariants = [...variants.slice(k), ...variants.slice(0, k)];
-  const seenUrls = new Set<string>();
-  const allItems: GitHubSearchItem[] = [];
+  const perLanguage: GitHubSearchItem[][] = [];
 
   for (let i = 0; i < langVariants.length; i++) {
     if (i > 0) await sleep(GRAPHQL_INTER_QUERY_DELAY_MS);
-    const items = await searchWithChunkedLabels(
-      octokit,
-      labels,
-      reservedOps,
-      (labelQ) =>
-        `${buildBaseQuery(langVariants[i])} ${labelQ}`
-          .replace(/  +/g, " ")
-          .trim(),
-      perPage,
-      tracker,
+    perLanguage.push(
+      await searchWithChunkedLabels(
+        octokit,
+        labels,
+        reservedOps,
+        (labelQ) =>
+          `${buildBaseQuery(langVariants[i])} ${labelQ}`
+            .replace(/  +/g, " ")
+            .trim(),
+        perPage,
+        tracker,
+      ),
     );
-    for (const item of items) {
-      if (!seenUrls.has(item.html_url)) {
-        seenUrls.add(item.html_url);
-        allItems.push(item);
-      }
-    }
   }
 
-  return allItems;
+  const seenUrls = new Set<string>();
+  return interleaveArrays(perLanguage).filter((item) => {
+    if (seenUrls.has(item.html_url)) return false;
+    seenUrls.add(item.html_url);
+    return true;
+  });
 }
 
 /**
@@ -591,26 +586,24 @@ export async function filterVetAndScore(
     );
   }
 
-  // Drop repos already known to be below minStars before vetting: the vet
-  // budget (remainingNeeded * 2) was otherwise spent mostly on tiny repos and
+  // Drop repos already known to be below minStars before vetting: the vetter's
+  // attempt budget was otherwise spent mostly on tiny repos and
   // the post-vet STAR_FILTER below discarded nearly all of them. Items from
   // REST search carry no star count and still rely on the post-vet filter.
   let preVetStarDropped = 0;
-  const itemsToVet = filterIssues(items)
-    .filter((item) => {
-      const repoFullName = extractRepoFromUrl(item.repository_url);
-      if (!repoFullName) return false;
-      if (spamRepos.has(repoFullName)) return false;
-      if (
-        typeof item.repositoryStars === "number" &&
-        item.repositoryStars < minStars
-      ) {
-        preVetStarDropped++;
-        return false;
-      }
-      return excludedRepoSets.every((s) => !s.has(repoFullName));
-    })
-    .slice(0, remainingNeeded * 2);
+  const itemsToVet = filterIssues(items).filter((item) => {
+    const repoFullName = extractRepoFromUrl(item.repository_url);
+    if (!repoFullName) return false;
+    if (spamRepos.has(repoFullName)) return false;
+    if (
+      typeof item.repositoryStars === "number" &&
+      item.repositoryStars < minStars
+    ) {
+      preVetStarDropped++;
+      return false;
+    }
+    return excludedRepoSets.every((s) => !s.has(repoFullName));
+  });
   if (preVetStarDropped > 0) {
     debug(
       MODULE,
