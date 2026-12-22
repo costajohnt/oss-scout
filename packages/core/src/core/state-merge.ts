@@ -19,7 +19,11 @@ const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 type Tombstone = ScoutState["tombstones"][number];
 
 /** The lists a deletion can be for. See `tombstones` in ScoutStateSchema. */
-export type TombstoneList = "saved" | "skipped" | "expired-skips";
+export type TombstoneList =
+  | "saved"
+  | "skipped"
+  | "expired-skips"
+  | "vetter-skips";
 
 /** One deletion is kept per list and URL. */
 export function tombstoneKey(list: string | undefined, url: string): string {
@@ -385,9 +389,19 @@ function isTemporarySkip(skip: SkippedIssue): boolean {
   return skip.permanent === false;
 }
 
+/** True for the user's own skip; the vetter always records a reason (#343). */
+export function isManualSkip(skip: SkippedIssue): boolean {
+  return !isTemporarySkip(skip) && !skip.reason;
+}
+
+function skipRank(skip: SkippedIssue): number {
+  if (isTemporarySkip(skip)) return 0;
+  return isManualSkip(skip) ? 2 : 1;
+}
+
 /**
- * Union by URL. A permanent skip is never replaced by a temporary one, however
- * recent (#445); otherwise the newer entry wins. Deletions are applied to each
+ * Union by URL. A permanent skip is never replaced by a temporary one (#445),
+ * nor a manual one by the vetter's; otherwise the newer entry wins. Deletions are applied to each
  * copy first, so removing a permanent skip still removes it, and a newer
  * temporary copy is judged on its own.
  */
@@ -408,13 +422,20 @@ function mergeSkippedIssues(
     ) {
       continue;
     }
+    if (
+      !isManualSkip(item) &&
+      isDeleted("vetter-skips", item.url, item.skippedAt)
+    ) {
+      continue;
+    }
     const existing = merged.get(item.url);
-    const wins =
-      !existing ||
-      (isTemporarySkip(item) === isTemporarySkip(existing)
-        ? item.skippedAt > existing.skippedAt
-        : isTemporarySkip(existing));
-    if (wins) merged.set(item.url, item);
+    const rankGain = existing ? skipRank(item) - skipRank(existing) : 1;
+    if (
+      rankGain > 0 ||
+      (rankGain === 0 && item.skippedAt > existing!.skippedAt)
+    ) {
+      merged.set(item.url, item);
+    }
   }
   return [...merged.values()];
 }

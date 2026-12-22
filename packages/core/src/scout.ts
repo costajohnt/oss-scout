@@ -46,6 +46,7 @@ import { CONCRETE_STRATEGIES } from "./core/schemas.js";
 import { GistStateStore } from "./core/gist-state-store.js";
 import {
   applyPreferences,
+  isManualSkip,
   mergeGistState,
   mergeStates,
   tombstoneKey,
@@ -915,7 +916,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   /**
    * Save search candidates to state, deduplicating by URL.
    * If a candidate already exists, updates score/recommendation/lastSeenAt
-   * but preserves firstSeenAt.
+   * but preserves firstSeenAt. A manually skipped issue is not saved; an
+   * earlier skip by the vetter is dropped, because it has now changed its mind
+   * (#407).
    */
   saveResults(
     candidates: Array<
@@ -926,6 +929,11 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     const existing = new Map(
       (this.state.savedResults ?? []).map((r) => [r.issueUrl, r]),
     );
+
+    const skips = new Map(
+      (this.state.skippedIssues ?? []).map((s) => [s.url, s]),
+    );
+    const overturned = new Set<string>();
 
     for (const c of candidates) {
       // A vetter "skip" is a decision, not a result: route it to the skip list
@@ -948,6 +956,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         });
         continue;
       }
+      const skip = skips.get(c.issue.url);
+      if (skip && isManualSkip(skip)) continue;
+      if (skip) overturned.add(c.issue.url);
       const prev = existing.get(c.issue.url);
       existing.set(c.issue.url, {
         issueUrl: c.issue.url,
@@ -966,6 +977,12 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     }
 
     this.state.savedResults = [...existing.values()];
+    if (overturned.size > 0) {
+      this.state.skippedIssues = this.getSkippedIssues().filter(
+        (s) => !overturned.has(s.url),
+      );
+      this.addTombstones("vetter-skips", [...overturned]);
+    }
     this.dirty = true;
   }
 
@@ -1012,6 +1029,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   /**
    * Skip an issue. Pass `permanent: false` for vetter-derived transient skips
    * so they expire via cullExpiredSkips (#348); manual skips default to permanent.
+   * @returns false when the issue was already skipped and nothing changed.
    */
   skipIssue(
     url: string,
@@ -1022,35 +1040,42 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       reason?: string;
       permanent?: boolean;
     },
-  ): void {
+  ): boolean {
     const existing = this.state.skippedIssues ?? [];
+    const permanent = metadata?.permanent ?? true;
+    const reason = metadata?.reason;
+    const skippedAt = new Date().toISOString();
     const hit = existing.find((s) => s.url === url);
     if (hit) {
-      // Upgrade a transient entry to permanent if a terminal reason is seen later
-      // (e.g., issue gets closed after a closed-competing-PR skip was recorded).
-      if (metadata?.permanent === true && hit.permanent !== true) {
-        hit.permanent = true;
-        // Bump skippedAt so the upgraded entry wins the gist merge over the
-        // stale transient copy, and outlives a cull tombstone another
-        // machine recorded for that copy.
-        hit.skippedAt = new Date().toISOString();
-        this.dirty = true;
-      }
-      return;
+      // Upgrade a transient entry to permanent if a terminal reason is seen
+      // later (e.g., issue gets closed after a closed-competing-PR skip was
+      // recorded), and any vetter entry to a manual one: search() lets some
+      // vetter skips through by their reason, so a manual skip must not keep
+      // it (#407).
+      const upgrade =
+        permanent && (hit.permanent === false || (!reason && !!hit.reason));
+      if (!upgrade) return false;
+      hit.permanent = true;
+      if (reason) hit.reason = reason;
+      else delete hit.reason;
+      // Bump skippedAt so the upgraded entry wins the gist merge over the
+      // stale transient copy, and outlives a cull tombstone another
+      // machine recorded for that copy.
+      hit.skippedAt = skippedAt;
+    } else {
+      this.state.skippedIssues = [
+        ...existing,
+        {
+          url,
+          repo: metadata?.repo ?? "",
+          number: metadata?.number ?? 0,
+          title: metadata?.title ?? "",
+          skippedAt,
+          permanent,
+          ...(reason ? { reason } : {}),
+        },
+      ];
     }
-    const permanent = metadata?.permanent ?? true;
-    this.state.skippedIssues = [
-      ...existing,
-      {
-        url,
-        repo: metadata?.repo ?? "",
-        number: metadata?.number ?? 0,
-        title: metadata?.title ?? "",
-        skippedAt: new Date().toISOString(),
-        permanent,
-        ...(metadata?.reason ? { reason: metadata.reason } : {}),
-      },
-    ];
     // Also remove from saved results if present. No tombstone needed: the
     // skip entry itself is the durable record, and mergeStates reconciles
     // saved results against the skip list so a merge can't resurrect a
@@ -1061,6 +1086,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       );
     }
     this.dirty = true;
+    return true;
   }
 
   /**

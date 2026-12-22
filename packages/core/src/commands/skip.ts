@@ -34,13 +34,6 @@ export async function runSkip(options: {
   return withScout(
     options.state,
     async (scout) => {
-      const alreadySkipped = scout
-        .getSkippedIssues()
-        .some((s) => s.url === options.issueUrl);
-      if (alreadySkipped) {
-        return { skipped: false, alreadySkipped: true };
-      }
-
       // Try to enrich metadata from saved results
       const saved = scout
         .getSavedResults()
@@ -49,7 +42,11 @@ export async function runSkip(options: {
         ? { repo: saved.repo, number: saved.number, title: saved.title }
         : parseIssueUrl(options.issueUrl);
 
-      scout.skipIssue(options.issueUrl, metadata);
+      // False only for an existing manual skip: one the vetter recorded is
+      // made permanent (#407).
+      if (!scout.skipIssue(options.issueUrl, metadata)) {
+        return { skipped: false, alreadySkipped: true };
+      }
       // Persist only on an actual change so an already-skipped no-op doesn't
       // trigger a needless gist push.
       await persistScout(scout);

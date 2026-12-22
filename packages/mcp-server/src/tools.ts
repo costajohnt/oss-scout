@@ -381,16 +381,6 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         // The throw is caught below and surfaced as isError.
         validateUrl(issueUrl!);
         validateGitHubUrl(issueUrl!, ISSUE_URL_PATTERN, "issue");
-        const alreadySkipped = scout
-          .getSkippedIssues()
-          .some((s) => s.url === issueUrl);
-        if (alreadySkipped) {
-          return {
-            content: [
-              { type: "text", text: `Already in skip list: ${issueUrl}` },
-            ],
-          };
-        }
         const saved = scout
           .getSavedResults()
           .find((r) => r.issueUrl === issueUrl);
@@ -401,7 +391,15 @@ export function registerTools(server: McpServer, scout: OssScout): void {
               title: saved.title,
             }
           : undefined;
-        scout.skipIssue(issueUrl!, metadata);
+        // False only for an existing manual skip: one the vetter recorded is
+        // made permanent (#407).
+        if (!scout.skipIssue(issueUrl!, metadata)) {
+          return {
+            content: [
+              { type: "text", text: `Already in skip list: ${issueUrl}` },
+            ],
+          };
+        }
         const synced = await scout.checkpoint();
         const syncNote = synced ? "" : " (warning: failed to persist to disk)";
         return {

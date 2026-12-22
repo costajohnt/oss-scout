@@ -190,7 +190,7 @@ oss-scout vet-list --prune    # re-vet and remove stale issues
 
 ### Skip list
 
-Skip issues you don't want to see again. Skipped issues are excluded from future search results permanently; issues the vetter rejects land here too, with the reason.
+Skip issues you don't want to see again. Skipped issues are excluded from future search results permanently; issues the vetter rejects land here too, with the reason. Those can come back: some expire after 90 days, and one that is vetted again and passes moves to your saved results. `skip add` makes such a skip permanent.
 
 ```bash
 oss-scout skip add https://github.com/owner/repo/issues/123    # skip an issue

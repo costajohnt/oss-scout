@@ -710,6 +710,113 @@ describe("OssScout", () => {
     });
   });
 
+  describe("a vetter skip meets a later decision (#407)", () => {
+    const url = "https://github.com/o/r/issues/1";
+
+    function candidate(recommendation: "approve" | "skip"): IssueCandidate {
+      return {
+        issue: { url, repo: "o/r", number: 1, title: "t", labels: [] },
+        recommendation,
+        reasonsToSkip: [],
+        reasonsToApprove: [],
+        viabilityScore: 70,
+        searchPriority: "normal",
+      } as unknown as IssueCandidate;
+    }
+
+    function vetterSkip(overrides: Record<string, unknown> = {}) {
+      return {
+        url,
+        repo: "o/r",
+        number: 1,
+        title: "t",
+        skippedAt: "2026-06-01T00:00:00.000Z",
+        permanent: false,
+        reason: "Has existing PR",
+        ...overrides,
+      };
+    }
+
+    it.each([
+      ["temporary", {}],
+      [
+        "permanent, let through again under complexIssues warm",
+        { permanent: true, reason: "Linked PR already merged" },
+      ],
+    ])(
+      "a result vetted as good replaces its %s skip, also after a merge",
+      (_label, overrides) => {
+        const before = makeState({ skippedIssues: [vetterSkip(overrides)] });
+        const scout = new OssScout("t", structuredClone(before));
+
+        scout.saveResults([candidate("approve")]);
+
+        for (const state of [
+          scout.getState(),
+          mergeStates(scout.getState(), before),
+          mergeStates(before, scout.getState()),
+        ]) {
+          expect(state.skippedIssues).toEqual([]);
+          expect(state.savedResults.map((r) => r.issueUrl)).toEqual([url]);
+        }
+      },
+    );
+
+    it("does not save a manually skipped issue", () => {
+      const scout = new OssScout("t", makeState());
+      scout.skipIssue(url);
+      scout.saveResults([candidate("approve")]);
+      expect(scout.getSavedResults()).toEqual([]);
+      expect(scout.getSkippedIssues()).toHaveLength(1);
+    });
+
+    it("a manual skip made while the search ran survives its result", () => {
+      vi.useFakeTimers();
+      try {
+        const before = makeState({ skippedIssues: [vetterSkip()] });
+        const user = new OssScout("t", structuredClone(before));
+        const search = new OssScout("t", structuredClone(before));
+        vi.setSystemTime(new Date("2026-06-02T00:00:00Z"));
+        user.skipIssue(url);
+        vi.setSystemTime(new Date("2026-06-03T00:00:00Z"));
+        search.saveResults([candidate("approve")]);
+
+        for (const merged of [
+          mergeStates(search.getState(), user.getState()),
+          mergeStates(user.getState(), search.getState()),
+        ]) {
+          expect(merged.skippedIssues).toMatchObject([
+            { url, permanent: true },
+          ]);
+          expect(merged.savedResults).toEqual([]);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["temporary", {}],
+      ["permanent", { permanent: true, reason: "Linked PR already merged" }],
+    ])("skipping by hand takes over a %s vetter skip", (_label, overrides) => {
+      const before = makeState({ skippedIssues: [vetterSkip(overrides)] });
+      const scout = new OssScout("t", structuredClone(before));
+
+      expect(scout.skipIssue(url, { title: "t" })).toBe(true);
+      expect(scout.skipIssue(url)).toBe(false);
+
+      // A reason would let complexIssues "warm" search it again.
+      for (const state of [
+        scout.getState(),
+        mergeStates(before, scout.getState()),
+      ]) {
+        expect(state.skippedIssues).toHaveLength(1);
+        expect(state.skippedIssues[0].permanent).toBe(true);
+        expect(state.skippedIssues[0].reason).toBeUndefined();
+      }
+    });
+  });
+
   describe("setStarredRepos", () => {
     it("updates starred repos with timestamp", () => {
       const scout = makeScout();

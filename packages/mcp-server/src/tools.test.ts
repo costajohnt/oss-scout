@@ -29,7 +29,7 @@ function createMockScout(overrides: Partial<OssScout> = {}): OssScout {
     saveResults: vi.fn(),
     getSavedResults: vi.fn().mockReturnValue([]),
     getSkippedIssues: vi.fn().mockReturnValue([]),
-    skipIssue: vi.fn(),
+    skipIssue: vi.fn().mockReturnValue(true),
     unskipIssue: vi.fn(),
     clearSkippedIssues: vi.fn(),
     checkpoint: vi.fn().mockResolvedValue(true),
@@ -193,6 +193,25 @@ describe("registerTools", () => {
         "https://github.com/owner/repo/issues/12",
         undefined,
       );
+    });
+
+    it("reports an issue as already skipped only when nothing changed (#407)", async () => {
+      const handler = getToolHandler(server, "skip");
+      const args = {
+        action: "add",
+        issueUrl: "https://github.com/o/r/issues/1",
+      };
+      vi.mocked(scout.getSkippedIssues).mockReturnValue([
+        { url: args.issueUrl, permanent: false },
+      ] as ReturnType<OssScout["getSkippedIssues"]>);
+
+      expect(await handler(args, {})).toMatchObject({
+        content: [{ text: `Skipped: ${args.issueUrl}` }],
+      });
+      vi.mocked(scout.skipIssue).mockReturnValue(false);
+      expect(await handler(args, {})).toMatchObject({
+        content: [{ text: `Already in skip list: ${args.issueUrl}` }],
+      });
     });
 
     it("remove stays unvalidated so legacy junk entries can be cleaned", async () => {

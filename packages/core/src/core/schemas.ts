@@ -348,10 +348,11 @@ export const ScoutStateSchema = z.looseObject({
         url: z.string(),
         removedAt: z.string(),
         /**
-         * Which list the deletion is for (#445): "saved", "skipped", or
-         * "expired-skips", which only covers temporary skips. Absent in older
-         * state and read as "saved". A plain string, so a value from a newer
-         * binary still loads.
+         * Which list the deletion is for (#445): "saved", "skipped",
+         * "expired-skips" (only temporary skips) or "vetter-skips" (any skip
+         * the vetter recorded, never a manual one). Absent in older state and
+         * read as "saved". A plain string, so a value from a newer binary
+         * still loads.
          */
         list: z.string().optional(),
       }),
