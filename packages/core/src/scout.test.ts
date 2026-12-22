@@ -39,12 +39,15 @@ vi.mock("./core/local-state.js", async (importOriginal) => {
 // (search/features/vetList) never touch the real ~/.oss-scout/cache in tests.
 vi.mock("./core/http-cache.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./core/http-cache.js")>();
+  const entries = new Map<string, string>();
   return {
     ...actual,
     getHttpCache: () =>
-      ({ evictStale: () => 0 }) as unknown as ReturnType<
-        typeof actual.getHttpCache
-      >,
+      ({
+        evictStale: () => 0,
+        set: (key: string, etag: string) => entries.set(key, etag),
+        getEntryIfFresh: (key: string) => entries.get(key) ?? null,
+      }) as unknown as ReturnType<typeof actual.getHttpCache>,
   };
 });
 
@@ -967,6 +970,55 @@ describe("OssScout.features", () => {
       { url: "https://github.com/foo/bar/issues/3", permanent: true },
     ]);
     expect(scout.getSavedResults()).toEqual([]);
+  });
+
+  it("complexIssues warm: retries only transient skips, and not again within a day", async () => {
+    const TRANSIENT = "https://github.com/foo/bar/issues/41";
+    const PERMANENT = "https://github.com/foo/bar/issues/42";
+    const skip = (url: string, reason: string, permanent: boolean) => ({
+      url,
+      repo: "foo/bar",
+      number: 1,
+      title: "t",
+      skippedAt: new Date().toISOString(),
+      reason,
+      permanent,
+    });
+    const seen: ReadonlySet<string>[] = [];
+    vi.mocked(discoverFeatures).mockImplementation(async (opts) => {
+      seen.push(opts.skippedUrls!);
+      if (!opts.skippedUrls!.has(TRANSIENT)) {
+        opts.onSkipped?.({
+          issue: { url: TRANSIENT, repo: "foo/bar", number: 1, title: "t" },
+          recommendation: "skip",
+          reasonsToSkip: ["Has existing PR"],
+        } as never);
+      }
+      return { quickWins: [], biggerBets: [], anchorRepos: [], message: null };
+    });
+    const scout = new OssScout(
+      "test-token",
+      makeState({
+        preferences: { complexIssues: "warm" } as never,
+        mergedPRs: [
+          {
+            url: "https://github.com/foo/bar/pull/9",
+            title: "merged",
+            mergedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        skippedIssues: [
+          skip(TRANSIENT, "Has existing PR", false),
+          skip(PERMANENT, "Linked PR already merged", true),
+        ],
+      }),
+    );
+    await scout.features();
+    await scout.features();
+    expect(seen.map((s) => [...s].sort())).toEqual([
+      [PERMANENT],
+      [TRANSIENT, PERMANENT],
+    ]);
   });
 
   it("does not write CONTRIBUTING.md text to state (#412)", () => {

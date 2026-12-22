@@ -61,6 +61,7 @@ import {
   ValidationError,
 } from "./core/errors.js";
 import { getHttpCache } from "./core/http-cache.js";
+import { isSkipRemembered, rememberSkip } from "./core/warm-repos.js";
 
 /** Vetter skip reasons that come from the existing-PR check. */
 const LINKED_PR_SKIP_REASON =
@@ -482,11 +483,21 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     this.cullExpiredSkips();
     const count = options?.count ?? 10;
     const skippedUrls = this.getSkippedUrls();
+    // The vets are capped, so of the skips that complexIssues "warm" lets
+    // through, only a transient one is tried again, and once a day at most.
+    for (const s of this.getSkippedIssues()) {
+      if (s.permanent !== false || isSkipRemembered(s.url)) {
+        skippedUrls.add(s.url);
+      }
+    }
     const octokit = getOctokit(this.githubToken);
     const vetter = new IssueVetter(octokit, this);
     // Not returned, but saveResults moves a skip to the skip list, so the next
     // run spends its vets on other issues.
-    const onSkipped = (c: IssueCandidate): void => this.saveResults([c]);
+    const onSkipped = (c: IssueCandidate): void => {
+      rememberSkip(c.issue.url);
+      this.saveResults([c]);
+    };
     const result = options?.broad
       ? await discoverFeaturesBroad({
           octokit,

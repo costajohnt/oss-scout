@@ -370,6 +370,18 @@ export function rankWarmIssues(
 const skipMemoryKey = (url: string): string =>
   versionedCacheKey(`warm-skip:${url}`);
 
+/** Keep a vetter skip out of the vets for SKIP_MEMORY_MS. */
+export function rememberSkip(url: string): void {
+  getHttpCache().set(skipMemoryKey(url), "", true);
+}
+
+/** True when rememberSkip was called for the issue within SKIP_MEMORY_MS. */
+export function isSkipRemembered(url: string): boolean {
+  return (
+    getHttpCache().getEntryIfFresh(skipMemoryKey(url), SKIP_MEMORY_MS) !== null
+  );
+}
+
 /**
  * List the untaken open issues of every warm repo, rank them on the listing
  * payload, and vet only the top of that ranking. Returns up to `maxResults`
@@ -396,7 +408,6 @@ export async function fetchWarmRepoCandidates(
   rateLimitHit: boolean;
   vetError: string | null;
 }> {
-  const cache = getHttpCache();
   const listed = await listWarmRepoIssues(octokit, repos, minStars);
   // The caller's filter and scores are keyed on repo names from config and
   // state, which after a rename may be the old name or the new one. An issue
@@ -415,8 +426,7 @@ export async function fetchWarmRepoCandidates(
       (i) =>
         kept.has(i.html_url) &&
         keptAsListed.has(i.html_url) &&
-        cache.getEntryIfFresh(skipMemoryKey(i.html_url), SKIP_MEMORY_MS) ===
-          null,
+        !isSkipRemembered(i.html_url),
     ),
     repoScore,
   );
@@ -446,9 +456,7 @@ export async function fetchWarmRepoCandidates(
       );
       rateLimitHit ||= vetted.rateLimitHit;
       for (const c of vetted.candidates) {
-        if (c.recommendation === "skip") {
-          cache.set(skipMemoryKey(c.issue.url), "", true);
-        }
+        if (c.recommendation === "skip") rememberSkip(c.issue.url);
       }
       // Vets finish in any order; restore the ranking, viable candidates
       // first, then keep the best two of each repo.
