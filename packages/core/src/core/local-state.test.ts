@@ -6,6 +6,7 @@ import {
   loadLocalState,
   saveLocalState,
   hasLocalState,
+  withStateLock,
 } from "./local-state.js";
 import { ScoutStateSchema } from "./schemas.js";
 import type { ScoutState } from "./schemas.js";
@@ -132,6 +133,69 @@ describe("local-state", () => {
       expect(fs.readFileSync(path.join(tmpDir, backups[0]), "utf-8")).toBe(
         "{invalid json",
       );
+    });
+  });
+
+  describe("withStateLock (#409)", () => {
+    const lockPath = () => path.join(tmpDir, "state.json.lock");
+    const holdLock = (owner: string, ageMs = 0) => {
+      fs.writeFileSync(lockPath(), owner);
+      const at = new Date(Date.now() - ageMs);
+      fs.utimesSync(lockPath(), at, at);
+    };
+    const live = () => `${process.pid} ${os.hostname()} other`;
+
+    beforeEach(() => {
+      vi.spyOn(Atomics, "wait").mockReturnValue("timed-out");
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("holds the lock through nested calls and releases it after an error", () => {
+      withStateLock(() => {
+        expect(withStateLock(() => "inner")).toBe("inner");
+        expect(fs.existsSync(lockPath())).toBe(true);
+      });
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
+
+      expect(() =>
+        withStateLock(() => {
+          throw new Error("boom");
+        }),
+      ).toThrow("boom");
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
+    });
+
+    it("fails without running the change while another process holds it", () => {
+      holdLock(live());
+      const change = vi.fn();
+      expect(() => withStateLock(change)).toThrow(/still saving.*\.lock/);
+      expect(change).not.toHaveBeenCalled();
+      expect(fs.readFileSync(lockPath(), "utf-8")).toBe(live());
+    });
+
+    it("does not judge another host's lock by its process id", () => {
+      holdLock("999999999 another-host x");
+      expect(() => withStateLock(() => {})).toThrow("still saving");
+    });
+
+    it.each([
+      ["an old lock whose process id is in use again", live],
+      ["an old empty lock", () => ""],
+    ])("takes over %s, but only after waiting", (_label, owner) => {
+      holdLock(owner(), 3_600_000);
+      expect(withStateLock(() => "done")).toBe("done");
+      expect(vi.mocked(Atomics.wait).mock.calls.length).toBeGreaterThan(50);
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
+    });
+
+    it("recovers when a process crashed while taking over a lock", () => {
+      const dead = `999999999 ${os.hostname()} x`;
+      holdLock(dead);
+      fs.writeFileSync(`${lockPath()}.takeover`, dead);
+      expect(withStateLock(() => "done")).toBe("done");
+      expect(fs.readdirSync(tmpDir)).toEqual([]);
     });
   });
 

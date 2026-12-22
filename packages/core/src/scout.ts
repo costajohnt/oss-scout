@@ -62,6 +62,7 @@ import {
   loadLocalState,
   readLocalState,
   saveLocalState,
+  withStateLock,
 } from "./core/local-state.js";
 import { warn, setLogLevel } from "./core/logger.js";
 import { extractRepoFromUrl, parseGitHubUrl } from "./core/utils.js";
@@ -1215,11 +1216,10 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * its scouts also save locally in the other modes.
    */
   saveLocal(): void {
-    // ponytail: no lock. Load, merge and save run without yielding, so only a
-    // write by another process within those milliseconds is lost. Add a lock
-    // file if that ever shows up.
-    this.state = mergeStates(this.state, loadLocalState());
-    saveLocalState(this.state);
+    withStateLock(() => {
+      this.state = mergeStates(this.state, loadLocalState());
+      saveLocalState(this.state);
+    });
   }
 
   /**

@@ -20,6 +20,7 @@ import {
   hasLocalState,
   loadLocalState,
   saveLocalState,
+  withStateLock,
 } from "../core/local-state.js";
 import { applyPreferences } from "../core/state-merge.js";
 
@@ -143,19 +144,21 @@ export async function runSetupAndSave(
   // Load again: another command may have saved while the prompts were open.
   // Only changed keys count as set by the user, so pressing Enter through
   // setup on a new machine does not override synced preferences (#405).
-  const firstRun = !hasLocalState();
-  const state = loadLocalState();
-  if (firstRun) state.preferences = current;
-  applyPreferences(
-    state,
-    Object.fromEntries(
-      Object.entries(answers).filter(
-        ([key, value]) => !isDeepStrictEqual(value, current[key]),
+  return withStateLock(() => {
+    const firstRun = !hasLocalState();
+    const state = loadLocalState();
+    if (firstRun) state.preferences = current;
+    applyPreferences(
+      state,
+      Object.fromEntries(
+        Object.entries(answers).filter(
+          ([key, value]) => !isDeepStrictEqual(value, current[key]),
+        ),
       ),
-    ),
-  );
-  saveLocalState(state);
-  return state.preferences;
+    );
+    saveLocalState(state);
+    return state.preferences;
+  });
 }
 
 /**

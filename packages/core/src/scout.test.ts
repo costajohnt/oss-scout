@@ -33,6 +33,7 @@ vi.mock("./core/local-state.js", async (importOriginal) => {
     saveLocalState: vi.fn((s: unknown) => {
       localStateStore.current = s;
     }),
+    withStateLock: (fn: () => unknown) => fn(),
   };
 });
 

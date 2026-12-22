@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import * as fs from "fs";
 import * as path from "path";
@@ -97,4 +97,60 @@ describe("oss-scout CLI", () => {
     expect(status).not.toBe(0);
     expect(stderr.toLowerCase()).toContain("unknown command");
   }, 30000);
+});
+
+describe("commands running at the same time (#409)", () => {
+  /** Exit code of `skip add` run as a separate process. */
+  const addSkip = (home: string, n: number) =>
+    new Promise<number | null>((resolve, reject) => {
+      const args = ["skip", "add", `https://github.com/o/r/issues/${n}`];
+      spawn(tsxBin, [cliPath, ...args], {
+        stdio: "ignore",
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          GITHUB_TOKEN: "",
+        },
+      })
+        .on("error", reject)
+        .on("close", resolve);
+    });
+
+  it.each([
+    ["with no lock file", false],
+    ["with a lock left by a crashed process", true],
+  ])(
+    "stores every change, starting %s",
+    async (_label, crashed) => {
+      const home = fs.mkdtempSync(
+        path.join(os.tmpdir(), "oss-scout-parallel-"),
+      );
+      const dir = path.join(home, ".oss-scout");
+      fs.mkdirSync(dir, { mode: 0o700 });
+      if (crashed) {
+        const { pid } = spawnSync(process.execPath, ["-e", ""]);
+        fs.writeFileSync(
+          path.join(dir, "state.json.lock"),
+          `${pid} ${os.hostname()} x`,
+        );
+      }
+
+      const numbers = Array.from({ length: 16 }, (_, i) => i + 1);
+      const codes = await Promise.all(numbers.map((n) => addSkip(home, n)));
+
+      expect(codes).toEqual(numbers.map(() => 0));
+      const saved = JSON.parse(
+        fs.readFileSync(path.join(dir, "state.json"), "utf-8"),
+      ) as { skippedIssues: { number: number }[] };
+      expect(
+        saved.skippedIssues.map((s) => s.number).sort((a, b) => a - b),
+      ).toEqual(numbers);
+      expect(
+        fs.readdirSync(dir).filter((f) => f.startsWith("state.json")),
+      ).toEqual(["state.json"]);
+      fs.rmSync(home, { recursive: true, force: true });
+    },
+    120000,
+  );
 });
