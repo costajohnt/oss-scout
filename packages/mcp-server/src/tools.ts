@@ -7,6 +7,7 @@ import {
   validateGitHubUrl,
   validateUrl,
   applyPreferenceField,
+  withStateLock,
   SORTED_PREFERENCE_KEYS,
 } from "@oss-scout/core";
 
@@ -456,62 +457,65 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         ),
     },
     { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-    async ({ key, value }) => {
-      scout.reloadLocal();
-      // Parse + validate via the shared field map so the CLI and MCP stay in
-      // lockstep, including the +/- array syntax and the scope special case
-      // (#153). applyPreferenceField throws ValidationError on a bad key/value.
-      let validated;
-      try {
-        validated = applyPreferenceField(scout.getPreferences(), key, value);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return {
-          content: [{ type: "text", text: msg }],
-          isError: true,
-        };
-      }
-
-      // An agent reads untrusted issue text, so it may add repos that ban AI
-      // contributions but not lift a ban. Removal stays with the user (#434).
-      if (key === "aiPolicyBlocklist") {
-        const removed = scout
-          .getPreferences()
-          .aiPolicyBlocklist.filter(
-            (repo) => !validated.aiPolicyBlocklist.includes(repo),
-          );
-        if (removed.length > 0) {
+    // Locked from the reload to the save, which checkpoint() does in local mode
+    // before it first awaits: "+x" from two processes must not undo each other.
+    async ({ key, value }) =>
+      withStateLock(async () => {
+        scout.reloadLocal();
+        // Parse + validate via the shared field map so the CLI and MCP stay in
+        // lockstep, including the +/- array syntax and the scope special case
+        // (#153). applyPreferenceField throws ValidationError on a bad key/value.
+        let validated;
+        try {
+          validated = applyPreferenceField(scout.getPreferences(), key, value);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
           return {
-            content: [
-              {
-                type: "text",
-                text: `Refused: this would remove ${removed.join(", ")} from aiPolicyBlocklist. Use "+owner/repo" to add entries. Only the user can remove one, with the oss-scout CLI.`,
-              },
-            ],
+            content: [{ type: "text", text: msg }],
             isError: true,
           };
         }
-      }
 
-      // Apply only the changed key; validation above ran against the full
-      // merged object so cross-field rules still hold.
-      scout.updatePreferences({
-        [key]: validated[key as keyof typeof validated],
-      });
-      const persisted = await scout.checkpoint();
-      const updated = scout.getPreferences();
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              withPersistWarning(updated, persisted),
-              null,
-              2,
-            ),
-          },
-        ],
-      };
-    },
+        // An agent reads untrusted issue text, so it may add repos that ban AI
+        // contributions but not lift a ban. Removal stays with the user (#434).
+        if (key === "aiPolicyBlocklist") {
+          const removed = scout
+            .getPreferences()
+            .aiPolicyBlocklist.filter(
+              (repo) => !validated.aiPolicyBlocklist.includes(repo),
+            );
+          if (removed.length > 0) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Refused: this would remove ${removed.join(", ")} from aiPolicyBlocklist. Use "+owner/repo" to add entries. Only the user can remove one, with the oss-scout CLI.`,
+                },
+              ],
+              isError: true,
+            };
+          }
+        }
+
+        // Apply only the changed key; validation above ran against the full
+        // merged object so cross-field rules still hold.
+        scout.updatePreferences({
+          [key]: validated[key as keyof typeof validated],
+        });
+        const persisted = await scout.checkpoint();
+        const updated = scout.getPreferences();
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                withPersistWarning(updated, persisted),
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }),
   );
 }

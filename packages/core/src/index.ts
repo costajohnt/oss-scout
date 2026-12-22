@@ -85,6 +85,9 @@ export {
   type FieldConfig,
 } from "./core/preference-fields.js";
 
+// Lock around a load-change-save of the local state file
+export { withStateLock } from "./core/local-state.js";
+
 // Utilities
 export { requireGitHubToken, getGitHubToken } from "./core/utils.js";
 

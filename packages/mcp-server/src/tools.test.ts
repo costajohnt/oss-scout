@@ -1,4 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ScoutPreferencesSchema } from "@oss-scout/core";
 import type { OssScout } from "@oss-scout/core";
@@ -66,8 +69,18 @@ function getToolHandler(
 describe("registerTools", () => {
   let server: McpServer;
   let scout: OssScout;
+  let homeDir: string;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  });
 
   beforeEach(() => {
+    // config-set takes the lock in the data folder.
+    homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "oss-scout-mcp-tools-"));
+    vi.stubEnv("HOME", homeDir);
+    vi.stubEnv("USERPROFILE", homeDir);
     server = new McpServer({ name: "test", version: "0.0.1" });
     scout = createMockScout();
     vi.spyOn(server, "tool");
@@ -225,6 +238,37 @@ describe("registerTools", () => {
         expect(parsed.persistWarning).toBeUndefined();
       },
     );
+  });
+
+  it("config-set holds the state lock from the reload to the save (#409)", async () => {
+    const lockPath = path.join(homeDir, ".oss-scout", "state.json.lock");
+    const locked: boolean[] = [];
+    vi.mocked(scout.reloadLocal).mockImplementation(() => {
+      locked.push(fs.existsSync(lockPath));
+    });
+    vi.mocked(scout.checkpoint).mockImplementation(async () => {
+      locked.push(fs.existsSync(lockPath));
+      return true;
+    });
+    const handler = getToolHandler(server, "config-set");
+    await handler({ key: "minStars", value: "5" }, {});
+    expect(locked).toEqual([true, true]);
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("config-set protects a blocklist entry another process just added (#434)", async () => {
+    let stored: string[] = [];
+    vi.mocked(scout.reloadLocal).mockImplementation(() => {
+      stored = ["o/banned"];
+    });
+    vi.mocked(scout.getPreferences).mockImplementation(() =>
+      ScoutPreferencesSchema.parse({ aiPolicyBlocklist: stored }),
+    );
+    const handler = getToolHandler(server, "config-set");
+    expect(
+      await handler({ key: "aiPolicyBlocklist", value: "o/other" }, {}),
+    ).toMatchObject({ isError: true });
+    expect(scout.updatePreferences).not.toHaveBeenCalled();
   });
 
   describe("config-set on aiPolicyBlocklist (#434)", () => {
