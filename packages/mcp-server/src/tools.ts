@@ -110,6 +110,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           "Diversity counterweight (#1244): fraction of result slots reserved for candidates that matched NEITHER preference list. Counters echo-chamber bias when boosts accumulate over time. 0 disables, 1 reserves every slot for diversity. Default 0.",
         ),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async ({
       maxResults,
       strategies,
@@ -208,6 +209,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         .optional()
         .describe("Quick-wins/bigger-bets split ratio (default 0.6)"),
     },
+    { readOnlyHint: false, destructiveHint: false },
     async ({ maxResults, anchorThreshold, splitRatio }) => {
       try {
         const result = await withTimeout(
@@ -251,6 +253,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           "Full GitHub issue URL (e.g. https://github.com/owner/repo/issues/123)",
         ),
     },
+    { readOnlyHint: true },
     async ({ issueUrl }) => {
       try {
         const candidate = await withTimeout(scout.vetIssue(issueUrl));
@@ -270,6 +273,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
   server.tool(
     "config",
     "Show current oss-scout configuration preferences",
+    { readOnlyHint: true, openWorldHint: false },
     async () => {
       const preferences = scout.getPreferences();
       return {
@@ -281,6 +285,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
   server.tool(
     "sync",
     "Reconcile tracked open PRs against GitHub — mark merged/closed and recompute repo scores. Cheap; good for a daily startup call.",
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     async () => {
       try {
         const result = await withTimeout(scout.syncOpenPRs());
@@ -310,6 +315,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
         .optional()
         .describe("GitHub issue URL (required for add/remove actions)"),
     },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     async ({ action, issueUrl }) => {
       try {
         if ((action === "add" || action === "remove") && !issueUrl) {
@@ -432,6 +438,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
           'New value. Comma-separated for arrays; prefix with + to append or - to remove items (e.g. "+spam/repo"). Plain string/number/boolean for scalars.',
         ),
     },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     async ({ key, value }) => {
       // Parse + validate via the shared field map so the CLI and MCP stay in
       // lockstep, including the +/- array syntax and the scope special case

@@ -86,6 +86,34 @@ describe("registerTools", () => {
     expect(names).toContain("sync");
   });
 
+  it("marks which tools only read and which can remove data (#453)", () => {
+    const hints = Object.fromEntries(
+      vi.mocked(server.tool).mock.calls.map((call) => {
+        const annotations = (call as unknown[])[call.length - 2] as {
+          readOnlyHint: boolean;
+          destructiveHint?: boolean;
+        };
+        return [
+          call[0],
+          annotations.readOnlyHint
+            ? "read"
+            : annotations.destructiveHint
+              ? "destructive"
+              : "write",
+        ];
+      }),
+    );
+    expect(hints).toEqual({
+      search: "write",
+      "scout-features": "write",
+      vet: "read",
+      config: "read",
+      sync: "write",
+      skip: "destructive",
+      "config-set": "destructive",
+    });
+  });
+
   describe("persistence reporting (#113)", () => {
     it("persists a skip add via checkpoint and reports no warning on success", async () => {
       const checkpoint = vi.fn().mockResolvedValue(true);

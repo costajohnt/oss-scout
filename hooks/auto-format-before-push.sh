@@ -60,8 +60,11 @@ if [ -z "$tracking_branch" ]; then
   exit 0
 fi
 
-changed_files=$(git diff --diff-filter=d --name-only "$tracking_branch"..HEAD 2>/dev/null || echo "")
-if [ -z "$changed_files" ]; then
+# NUL-separated: git quotes names such as café.js in its line output.
+changed_files() {
+  git diff -z --diff-filter=d --name-only "$tracking_branch"..HEAD -- "$@" 2>/dev/null
+}
+if [ "$(changed_files | wc -c)" -eq 0 ]; then
   exit 0
 fi
 
@@ -73,7 +76,9 @@ repo_root=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
 if [ -z "$repo_root" ]; then
   exit 0
 fi
-TRUST_FILE="${HOME}/.oss-scout/format-trusted-repos"
+# git prints paths relative to the root, and the formatter config is there.
+cd "$repo_root" || exit 0
+TRUST_FILE="${HOME:-}/.oss-scout/format-trusted-repos"
 if [ ! -f "$TRUST_FILE" ] || ! grep -Fxq "$repo_root" "$TRUST_FILE" 2>/dev/null; then
   # Only nudge about opting in when a formatter could plausibly run here.
   # Pure file-existence checks: no repo-controlled code executes pre-trust.
@@ -114,16 +119,15 @@ fi
 # Fallback: check for standalone formatter config files
 if [ -z "$format_result" ] && [ -z "$format_error" ]; then
   if [ -f ".prettierrc" ] || [ -f ".prettierrc.json" ] || [ -f "prettier.config.js" ] || [ -f "prettier.config.mjs" ] || [ -f ".prettierrc.yaml" ]; then
-    format_error=$(printf '%s\n' "$changed_files" | tr '\n' '\0' | xargs -0 npx prettier --write 2>&1 >/dev/null) && format_result="prettier" || true
+    format_error=$(changed_files | xargs -0 npx prettier --write 2>&1 >/dev/null) && format_result="prettier" || true
   elif [ -f "biome.json" ] || [ -f "biome.jsonc" ]; then
-    format_error=$(printf '%s\n' "$changed_files" | tr '\n' '\0' | xargs -0 npx @biomejs/biome format --write 2>&1 >/dev/null) && format_result="biome" || true
+    format_error=$(changed_files | xargs -0 npx @biomejs/biome format --write 2>&1 >/dev/null) && format_result="biome" || true
   elif [ -f "pyproject.toml" ] && grep -qE '\[tool\.(black|ruff)\]' pyproject.toml 2>/dev/null; then
-    py_files=$(printf '%s\n' "$changed_files" | grep '\.py$' || true)
-    if [ -n "$py_files" ]; then
+    if [ "$(changed_files '*.py' | wc -c)" -gt 0 ]; then
       if command -v ruff &>/dev/null; then
-        format_error=$(printf '%s\n' "$py_files" | tr '\n' '\0' | xargs -0 ruff format 2>&1 >/dev/null) && format_result="ruff format" || true
+        format_error=$(changed_files '*.py' | xargs -0 ruff format 2>&1 >/dev/null) && format_result="ruff format" || true
       elif command -v black &>/dev/null; then
-        format_error=$(printf '%s\n' "$py_files" | tr '\n' '\0' | xargs -0 black 2>&1 >/dev/null) && format_result="black" || true
+        format_error=$(changed_files '*.py' | xargs -0 black 2>&1 >/dev/null) && format_result="black" || true
       fi
     fi
   fi
@@ -145,25 +149,17 @@ fi
 
 # Stage only files that are BOTH formatter-modified AND part of the branch
 # diff. A repo-wide format script can sweep unrelated pre-existing drift
-# into the commit (#145); restore those files instead. Filenames containing
-# newlines remain unsupported (NUL-safe add/restore below covers spaces,
-# quotes, and backslashes).
-formatted_files=$(git diff --name-only 2>/dev/null || echo "")
-if [ -z "$formatted_files" ]; then
-  exit 0
-fi
-to_stage=$(comm -12 <(printf '%s\n' "$changed_files" | sort) <(printf '%s\n' "$formatted_files" | sort))
-to_restore=$(comm -13 <(printf '%s\n' "$changed_files" | sort) <(printf '%s\n' "$formatted_files" | sort))
-
-if [ -n "$to_restore" ]; then
-  printf '%s\n' "$to_restore" | tr '\n' '\0' | xargs -0 git checkout -- >/dev/null 2>&1 || true
-fi
-if [ -z "$to_stage" ]; then
-  exit 0
-fi
-
-if ! printf '%s\n' "$to_stage" | tr '\n' '\0' | xargs -0 git add -- >/dev/null 2>&1; then
+# into the commit (#145); restore those files instead. The tree was clean
+# before the formatter ran, so every unstaged change left is the formatter's.
+if ! changed_files | GIT_LITERAL_PATHSPECS=1 xargs -0 git add -- >/dev/null 2>&1; then
+  git reset -q >/dev/null 2>&1
   warn_and_exit "Failed to stage formatting changes (git add failed). Push continuing without formatting commit."
+fi
+if ! git diff --quiet 2>/dev/null; then
+  git diff -z --name-only | GIT_LITERAL_PATHSPECS=1 xargs -0 git checkout -- >/dev/null 2>&1 || true
+fi
+if git diff --cached --quiet 2>/dev/null; then
+  exit 0
 fi
 
 if ! git commit -m "style: auto-format before push" >/dev/null 2>&1; then
