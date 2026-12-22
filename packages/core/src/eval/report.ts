@@ -34,7 +34,7 @@ export function buildReport(summary: VetEvalSummary, meta: ReportMeta): string {
   lines.push(`# oss-scout vet eval — ${meta.date}`);
   lines.push("");
   lines.push(
-    `Model: oss-scout deterministic vet/scoring algorithm (\`deriveRecommendation\` + ` +
+    `Model: oss-scout deterministic vet/scoring algorithm (\`buildRecommendationInput\` + \`deriveRecommendation\` + ` +
       `\`calculateViabilityScore\`, current \`main\`). No LLM in the default vet path — ` +
       `see "Honest limits" below for what this does and doesn't mean.`,
   );

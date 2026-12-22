@@ -11,7 +11,10 @@
     "labels": ["Good First Issue"],
     "state": "open",
     "createdAt": "2026-04-06T10:42:10Z",
-    "updatedAtObserved": "2026-04-11T16:47:20Z"
+    "updatedAtObserved": "2026-04-11T16:47:20Z",
+    "updatedAtVetTime": "2026-04-12T13:49:54Z",
+    "authorLogin": "Keavon",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 26467,

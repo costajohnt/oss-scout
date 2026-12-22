@@ -18,6 +18,9 @@
    live via the `gh` CLI (read-only, no writes, no posting). These reflect
    state as of the fixture-build date (2026-07-05), which can differ
    slightly from vet-time state if an issue was edited or a repo grew.
+   `issue.updatedAtVetTime` is the exception: it is the newest entry in the
+   issue's timeline up to the end of the vet date, and freshness is scored
+   on it (`updatedAtObserved` is almost always later than the vet).
 3. **Outcome verification**: every merge/close status cited in `outcome`
    was independently re-verified against the live GitHub API on 2026-07-05
    (`gh api repos/<owner>/<repo>/pulls/<n>` for `merged`/`merged_at`,
@@ -31,6 +34,13 @@ see `docs/plans/fleet-evals-design.md` and the PR description for why
 (their outcomes hinge on race timing / maintainer behavior / feasibility
 judgment that oss-scout's current deterministic checks don't attempt to
 predict).
+
+## In CI
+
+`pnpm run eval:vet` reads only these files, so CI runs it. It exits 1 when a
+graded verdict is wrong. Do not relabel a fixture to make it pass; change
+`measurable` or `expectedVerdict` only with evidence, recorded in the
+`fidelityNote`.
 
 ## Regenerating
 

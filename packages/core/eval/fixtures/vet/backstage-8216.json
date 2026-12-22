@@ -11,7 +11,10 @@
     "labels": ["bug", "workspace/entity-validation"],
     "state": "closed",
     "createdAt": "2026-03-24T11:38:41Z",
-    "updatedAtObserved": "2026-07-03T17:43:55Z"
+    "updatedAtObserved": "2026-07-03T17:43:55Z",
+    "updatedAtVetTime": "2026-04-09T18:04:09Z",
+    "authorLogin": "0xts",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 396,
@@ -33,8 +36,8 @@
     "detail": "PR #8547 merged 2026-07-03 — an unusually long ~3 month review cycle (verified live: merged=true)",
     "prUrl": "https://github.com/backstage/community-plugins/pull/8547"
   },
-  "measurable": true,
+  "measurable": false,
   "expectedVerdict": "pursue",
-  "fidelityNote": "Longest merge latency in this fixture set; included deliberately so the report's calibration section isn't only fast-merge success stories.",
+  "fidelityNote": "Not graded: the outcome was a won race. By the vet date the reporter had answered 'Yes I am willing to submit a PR!', a maintainer had invited that PR (2026-04-07) and someone else's closing PR #8500 had been opened and withdrawn (2026-04-09). The reporter's own PR #8584 followed on 2026-04-16. Skipping an issue its reporter offered to fix is the intended rule, and nothing at vet time showed that our PR would win. Checked against the live timeline on 2026-12-21.",
   "vaultSource": "open-source/potential-issue-list.md, open-source/skipped-issues.md"
 }

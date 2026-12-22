@@ -11,7 +11,10 @@
     "labels": ["bug"],
     "state": "open",
     "createdAt": "2026-07-02T16:01:49Z",
-    "updatedAtObserved": "2026-07-06T00:12:07Z"
+    "updatedAtObserved": "2026-07-06T00:12:07Z",
+    "updatedAtVetTime": "2026-07-02T23:54:19Z",
+    "authorLogin": "gmarchand",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 75275,

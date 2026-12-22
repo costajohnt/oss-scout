@@ -11,7 +11,10 @@
     "labels": ["Type: Bug", "ruby"],
     "state": "closed",
     "createdAt": "2026-05-03T05:59:24Z",
-    "updatedAtObserved": "2026-06-10T06:04:23Z"
+    "updatedAtObserved": "2026-06-10T06:04:23Z",
+    "updatedAtVetTime": "2026-06-09T16:34:40Z",
+    "authorLogin": "compwron",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 373,

@@ -362,10 +362,10 @@ export const GROUND_TRUTH: ManifestEntry[] = [
         "cycle (verified live: merged=true)",
       prUrl: "https://github.com/backstage/community-plugins/pull/8547",
     },
-    measurable: true,
+    measurable: false,
     expectedVerdict: "pursue",
     fidelityNote:
-      "Longest merge latency in this fixture set; included deliberately so the report's calibration section isn't only fast-merge success stories.",
+      "Not graded: the outcome was a won race. By the vet date the reporter had answered 'Yes I am willing to submit a PR!', a maintainer had invited that PR (2026-04-07) and someone else's closing PR #8500 had been opened and withdrawn (2026-04-09). The reporter's own PR #8584 followed on 2026-04-16. Skipping an issue its reporter offered to fix is the intended rule, and nothing at vet time showed that our PR would win. Checked against the live timeline on 2026-12-21.",
   },
 
   // ---------------------------------------------------------------------
@@ -659,7 +659,7 @@ export const GROUND_TRUTH: ManifestEntry[] = [
     },
     measurable: true,
     expectedVerdict: "skip",
-    fidelityNote: "isClaimed=true matches checkNotClaimed's assignee check.",
+    fidelityNote: "isClaimed=true matches vetIssue's assignee check (#424).",
   },
   {
     id: "activist-2084",
@@ -684,7 +684,7 @@ export const GROUND_TRUTH: ManifestEntry[] = [
     },
     measurable: true,
     expectedVerdict: "skip",
-    fidelityNote: "isClaimed=true matches checkNotClaimed's assignee check.",
+    fidelityNote: "isClaimed=true matches vetIssue's assignee check (#424).",
   },
   {
     id: "directus-27091",
@@ -815,7 +815,7 @@ export const GROUND_TRUTH: ManifestEntry[] = [
     },
     measurable: true,
     expectedVerdict: "skip",
-    fidelityNote: "isClaimed=true matches checkNotClaimed's assignee check.",
+    fidelityNote: "isClaimed=true matches vetIssue's assignee check (#424).",
   },
   {
     id: "homebrew-21892",

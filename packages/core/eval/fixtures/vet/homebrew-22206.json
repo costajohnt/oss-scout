@@ -11,7 +11,10 @@
     "labels": [],
     "state": "closed",
     "createdAt": "2026-05-09T21:32:23Z",
-    "updatedAtObserved": "2026-05-10T08:54:56Z"
+    "updatedAtObserved": "2026-05-10T08:54:56Z",
+    "updatedAtVetTime": "2026-05-10T16:34:57Z",
+    "authorLogin": "Grublady",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 48733,

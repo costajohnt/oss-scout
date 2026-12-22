@@ -11,7 +11,10 @@
     "labels": ["accessibility"],
     "state": "closed",
     "createdAt": "2026-04-12T13:30:33Z",
-    "updatedAtObserved": "2026-06-25T23:20:58Z"
+    "updatedAtObserved": "2026-06-25T23:20:58Z",
+    "updatedAtVetTime": "2026-04-12T13:30:33Z",
+    "authorLogin": "nami8824",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 15629,

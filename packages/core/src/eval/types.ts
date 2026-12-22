@@ -5,8 +5,8 @@
  * historical issue, plus the realized outcome recorded later in John's
  * OSS-pipeline notes. The runner (vet-eval.ts) feeds `vetTimeFacts` and
  * `issue`/`repo` fields into the CURRENT production scoring/recommendation
- * functions (issue-scoring.ts, issue-vetting.ts's `deriveRecommendation`,
- * issue-eligibility.ts's `analyzeRequirements`) and compares the result
+ * functions (issue-scoring.ts, and `buildRecommendationInput` and
+ * `deriveRecommendation` in issue-vetting.ts) and compares the result
  * against `outcome`.
  *
  * See build-fixtures.ts for how these are constructed and
@@ -50,49 +50,59 @@ export const FixtureOutcomeSchema = z.object({
 });
 export type FixtureOutcome = z.infer<typeof FixtureOutcomeSchema>;
 
-export const VetFixtureSchema = z.object({
-  id: z.string(),
-  url: z.string(),
-  owner: z.string(),
-  repo: z.string(),
-  issueNumber: z.number().int().positive(),
-  /** Date John's notes record this issue as having been vetted. */
-  vetDate: z.string(),
-  issue: z.object({
-    title: z.string(),
-    body: z.string(),
-    labels: z.array(z.string()),
-    state: z.enum(["open", "closed"]),
-    createdAt: z.string(),
-    /** Issue's updatedAt as observed at fixture-build time (reconstruction
-     * time), NOT necessarily vet time — see fidelity notes. */
-    updatedAtObserved: z.string(),
-  }),
-  repoMeta: z.object({
-    stars: z.number().int().min(0),
-    forks: z.number().int().min(0),
-  }),
-  vetTimeFacts: VetTimeFactsSchema,
-  outcome: FixtureOutcomeSchema,
-  /**
-   * Whether oss-scout's CURRENT deterministic checks (existing-PR, claimed,
-   * project-active, clear-requirements) could plausibly have produced the
-   * right call for this fixture. False for outcomes that hinge on signals
-   * oss-scout doesn't model at all (maintainer self-fix sentiment, race
-   * timing, subjective business judgment) — those are still run and
-   * reported, but excluded from the headline accuracy score so the report
-   * doesn't overclaim. See docs/plans/fleet-evals-design.md.
-   */
-  measurable: z.boolean(),
-  /** What the ground truth says the right call was, independent of
-   * whether oss-scout's current features could detect it. */
-  expectedVerdict: z.enum(["pursue", "skip"]),
-  /** Free-text: why measurable is what it is, provenance of vetTimeFacts,
-   * and any known drift between reconstruction and actual vet-time state. */
-  fidelityNote: z.string(),
-  /** Vault file this fixture's ground truth was extracted from. */
-  vaultSource: z.string(),
-});
+export const VetFixtureSchema = z
+  .object({
+    id: z.string(),
+    url: z.string(),
+    owner: z.string(),
+    repo: z.string(),
+    issueNumber: z.number().int().positive(),
+    /** Date John's notes record this issue as having been vetted. */
+    vetDate: z.string(),
+    issue: z.object({
+      title: z.string(),
+      body: z.string(),
+      labels: z.array(z.string()),
+      state: z.enum(["open", "closed"]),
+      createdAt: z.string(),
+      /** Issue's updatedAt as observed at fixture-build time (reconstruction
+       * time), NOT necessarily vet time — see fidelity notes. */
+      updatedAtObserved: z.string(),
+      /** Newest activity up to the end of the vet date, from the issue's
+       * timeline. This is what freshness is scored on. */
+      updatedAtVetTime: z.string(),
+      authorLogin: z.string().optional(),
+      /** GitHub types the author as a bot account. */
+      authorIsBot: z.boolean(),
+    }),
+    repoMeta: z.object({
+      stars: z.number().int().min(0),
+      forks: z.number().int().min(0),
+    }),
+    vetTimeFacts: VetTimeFactsSchema,
+    outcome: FixtureOutcomeSchema,
+    /**
+     * Whether oss-scout's CURRENT deterministic checks (existing-PR, claimed,
+     * project-active, clear-requirements) could plausibly have produced the
+     * right call for this fixture. False for outcomes that hinge on signals
+     * oss-scout doesn't model at all (maintainer self-fix sentiment, race
+     * timing, subjective business judgment) — those are still run and
+     * reported, but excluded from the headline accuracy score so the report
+     * doesn't overclaim. See docs/plans/fleet-evals-design.md.
+     */
+    measurable: z.boolean(),
+    /** What the ground truth says the right call was, independent of
+     * whether oss-scout's current features could detect it. */
+    expectedVerdict: z.enum(["pursue", "skip"]),
+    /** Free-text: why measurable is what it is, provenance of vetTimeFacts,
+     * and any known drift between reconstruction and actual vet-time state. */
+    fidelityNote: z.string(),
+    /** Vault file this fixture's ground truth was extracted from. */
+    vaultSource: z.string(),
+  })
+  .refine((f) => f.issue.updatedAtVetTime.slice(0, 10) <= f.vetDate, {
+    message: "issue.updatedAtVetTime must not be after vetDate",
+  });
 export type VetFixture = z.infer<typeof VetFixtureSchema>;
 
 /**
@@ -112,6 +122,7 @@ export interface VetEvalResult {
   fixture: VetFixture;
   clearRequirements: boolean;
   recommendation: "approve" | "skip" | "needs_review";
+  reasonsToSkip: string[];
   viabilityScore: number;
   /** recommendation !== "skip" */
   pursued: boolean;

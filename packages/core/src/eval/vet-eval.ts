@@ -1,38 +1,31 @@
 /**
  * Vet eval — runner.
  *
- * Feeds each fixture's frozen vet-time facts into oss-scout's CURRENT
- * production decision functions:
- *   - analyzeRequirements (issue-eligibility.ts) on the real issue body
+ * Feeds each fixture's frozen vet-time facts through oss-scout's CURRENT
+ * production decision path:
+ *   - buildRecommendationInput + deriveRecommendation (issue-vetting.ts), the
+ *     same two calls vetIssue makes, on the real issue title/body/labels
  *   - calculateRepoQualityBonus + calculateViabilityScore (issue-scoring.ts)
- *   - deriveRecommendation (issue-vetting.ts)
  *
- * This deliberately does NOT replay the full vetIssue() I/O pipeline
- * (Octokit calls, GraphQL prefetch, etc.) — see the PR description for
- * why: there is no existing full-Octokit fixture harness in this repo,
- * and GitHub's search/timeline APIs cannot be reliably time-traveled to
- * reconstruct historical existing-PR/claim state. Targeting the pure
- * decision-layer functions directly is higher-fidelity and lower-risk:
- * these functions ARE the actual judgment; the rest of vetIssue is I/O
- * plumbing to gather their inputs.
+ * This deliberately does NOT replay the I/O in vetIssue (Octokit calls,
+ * GraphQL prefetch, etc.): GitHub's search and timeline APIs cannot be
+ * reliably time-traveled to reconstruct historical existing-PR/claim state.
  *
- * One important wrinkle: calculateViabilityScore's freshness bonus calls
- * `daysBetween(issueUpdatedAt)`, which compares against the REAL current
- * date. Replaying a historical fixture naively would make every fixture
- * look maximally stale (freshness bonus ~0) regardless of how fresh the
- * issue actually was at vet time, corrupting scores uniformly. We correct
- * for this with a time-shifted synthetic timestamp that preserves the
- * vet-time freshness gap: `now - (vetDate - issueUpdatedAt)`.
+ * One important wrinkle: calculateViabilityScore's freshness bonus compares
+ * against the REAL current date, which would make every historical fixture
+ * look maximally stale. So the runner shifts the issue's last activity as of
+ * the vet date (`updatedAtVetTime`) to keep the vet-time freshness gap:
+ * `now - (vetDate - updatedAtVetTime)`.
  */
-import { analyzeRequirements } from "../core/issue-eligibility.js";
 import {
   calculateRepoQualityBonus,
   calculateViabilityScore,
 } from "../core/issue-scoring.js";
 import {
+  buildRecommendationInput,
   deriveRecommendation,
-  type RecommendationInput,
 } from "../core/issue-vetting.js";
+import { looksLikeBotLogin } from "../core/issue-graphql.js";
 import type { VerdictGrade, VetEvalResult, VetFixture } from "./types.js";
 
 /**
@@ -69,6 +62,8 @@ export function syntheticUpdatedAt(
 ): string {
   const updatedMs = new Date(issueUpdatedAt).getTime();
   const vetMs = new Date(vetDate).getTime();
+  // vetDate has day resolution: activity later the same day is a zero gap.
+  // Anything after that day is rejected by the fixture schema.
   const gapMs = Math.max(0, vetMs - updatedMs);
   return new Date(now.getTime() - gapMs).toISOString();
 }
@@ -77,60 +72,59 @@ export function runFixture(
   fixture: VetFixture,
   now: Date = new Date(),
 ): VetEvalResult {
-  const clearRequirements = analyzeRequirements(fixture.issue.body);
-  const repoQualityBonus = calculateRepoQualityBonus(
-    fixture.repoMeta.stars,
-    fixture.repoMeta.forks,
-  );
+  const { issue, vetTimeFacts, repoMeta } = fixture;
+  const input = buildRecommendationInput({
+    issue: {
+      ...issue,
+      state: "open", // fixtures freeze the OPEN, at-vet-time state
+      authorLooksLikeBot: looksLikeBotLogin(issue.authorLogin),
+    },
+    username: "",
+    existingPRCheck: { passed: !vetTimeFacts.hasExistingPR, linkedPR: null },
+    claimCheck: { passed: !vetTimeFacts.isClaimed },
+    projectHealth: {
+      repo: `${fixture.owner}/${fixture.repo}`,
+      lastCommitAt: fixture.vetDate,
+      daysSinceLastCommit: 0,
+      openIssuesCount: 0,
+      avgIssueResponseDays: 0,
+      ciStatus: "unknown",
+      isActive: vetTimeFacts.projectActive,
+      stargazersCount: repoMeta.stars,
+      forksCount: repoMeta.forks,
+      // Historical fixtures predate the repo-wide merge signal
+      // (#248/#249/#1575); assume acceptance so that gate stays inert.
+      recentMergedPRCount: 1,
+      recentMergeRate: 1,
+    },
+    contributionGuidelinesFound: vetTimeFacts.contributionGuidelinesFound,
+    // Not recorded at vet time.
+    antiLLMPolicy: { matched: false, matchedKeywords: [], sourceFile: null },
+    mergedPRCount: vetTimeFacts.mergedPRCount,
+    orgName: fixture.owner,
+    orgHasMergedPRs: vetTimeFacts.orgHasMergedPRs,
+    matchesCategory: vetTimeFacts.matchesPreferredCategory,
+    complexityUnlocked: false,
+  });
+  const { recommendation, reasonsToSkip } = deriveRecommendation(input);
 
   const viabilityScore = calculateViabilityScore({
     repoScore: null,
-    hasExistingPR: fixture.vetTimeFacts.hasExistingPR,
-    isClaimed: fixture.vetTimeFacts.isClaimed,
-    clearRequirements,
-    hasContributionGuidelines: fixture.vetTimeFacts.contributionGuidelinesFound,
+    hasExistingPR: !input.noExistingPR,
+    isClaimed: !input.notClaimed,
+    clearRequirements: input.clearRequirements,
+    hasContributionGuidelines: input.contributionGuidelinesFound,
     issueUpdatedAt: syntheticUpdatedAt(
-      fixture.issue.updatedAtObserved,
+      issue.updatedAtVetTime,
       fixture.vetDate,
       now,
     ),
-    closedWithoutMergeCount: fixture.vetTimeFacts.closedWithoutMergeCount,
-    mergedPRCount: fixture.vetTimeFacts.mergedPRCount,
-    orgHasMergedPRs: fixture.vetTimeFacts.orgHasMergedPRs,
-    repoQualityBonus,
-    matchesPreferredCategory: fixture.vetTimeFacts.matchesPreferredCategory,
+    closedWithoutMergeCount: vetTimeFacts.closedWithoutMergeCount,
+    mergedPRCount: input.effectiveMergedCount,
+    orgHasMergedPRs: input.orgHasMergedPRs,
+    repoQualityBonus: calculateRepoQualityBonus(repoMeta.stars, repoMeta.forks),
+    matchesPreferredCategory: input.matchesCategory,
   });
-
-  const recInput: RecommendationInput = {
-    noExistingPR: !fixture.vetTimeFacts.hasExistingPR,
-    ownPR: false,
-    linkedPRMerged: false,
-    linkedPRClosed: false,
-    notClaimed: !fixture.vetTimeFacts.isClaimed,
-    clearRequirements,
-    contributionGuidelinesFound:
-      fixture.vetTimeFacts.contributionGuidelinesFound,
-    projectIsActive: fixture.vetTimeFacts.projectActive,
-    projectCheckFailed: false,
-    existingPRInconclusive: false,
-    claimInconclusive: false,
-    mergedCountInconclusive: false,
-    effectiveMergedCount: fixture.vetTimeFacts.mergedPRCount,
-    orgName: fixture.owner,
-    orgHasMergedPRs: fixture.vetTimeFacts.orgHasMergedPRs,
-    matchesCategory: fixture.vetTimeFacts.matchesPreferredCategory,
-    issueClosed: false, // fixtures freeze the OPEN, at-vet-time state
-    passedAllChecks:
-      !fixture.vetTimeFacts.hasExistingPR &&
-      !fixture.vetTimeFacts.isClaimed &&
-      fixture.vetTimeFacts.projectActive &&
-      clearRequirements,
-    // Historical fixtures predate the repo-wide merge signal (#248/#249/#1575);
-    // assume acceptance so the new gate stays inert and the benchmark keeps
-    // measuring the rest of the pipeline unchanged.
-    repoAcceptsContributions: true,
-  };
-  const { recommendation } = deriveRecommendation(recInput);
 
   const pursued = recommendation !== "skip";
   const verdictGrade: VerdictGrade = fixture.measurable
@@ -139,8 +133,9 @@ export function runFixture(
 
   return {
     fixture,
-    clearRequirements,
+    clearRequirements: input.clearRequirements,
     recommendation,
+    reasonsToSkip,
     viabilityScore,
     pursued,
     verdictGrade,
@@ -206,4 +201,15 @@ export function summarize(results: VetEvalResult[]): VetEvalSummary {
     },
     byOutcomeLabel,
   };
+}
+
+/** What the CLI prints and exits with 1 for: confidently wrong verdicts. */
+export function describeWrongVerdicts(summary: VetEvalSummary): string[] {
+  return summary.measurable
+    .filter((r) => r.verdictGrade === "wrong")
+    .map(
+      (r) =>
+        `${r.fixture.id}: ${r.recommendation}, expected ${r.fixture.expectedVerdict}` +
+        ` (${r.reasonsToSkip.join("; ") || "no reasons to skip"})`,
+    );
 }
