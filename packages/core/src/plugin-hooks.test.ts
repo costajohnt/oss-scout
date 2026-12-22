@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -7,6 +7,10 @@ import { fileURLToPath } from "node:url";
 
 // The plugin's PreToolUse hooks, run for real. They need bash, jq and awk.
 const hooksDir = fileURLToPath(new URL("../../../hooks", import.meta.url));
+
+// Each test spawns git and bash, some many times: 5 s is too short on a busy
+// machine.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 let tmp: string;
 let repo: string;
