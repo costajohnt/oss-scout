@@ -8,6 +8,7 @@ import {
   runConfigReset,
   getConfigData,
 } from "./config.js";
+import { PREFERENCE_KEYS } from "../core/preference-fields.js";
 import { ScoutPreferencesSchema } from "../core/schemas.js";
 import type { ScoutState } from "../core/schemas.js";
 
@@ -66,6 +67,22 @@ describe("config command", () => {
       expect(output).toContain("testuser");
       expect(output).toContain("100");
       consoleSpy.mockRestore();
+    });
+
+    it("lists every preference, including ones it has no label for (#422)", () => {
+      const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      writeState(
+        makeState({ avoidRepos: ["a/b", "c/d"], complexIssues: "warm" }),
+      );
+
+      runConfigShow();
+
+      const output = consoleSpy.mock.calls.map((c) => c[0]).join("\n");
+      consoleSpy.mockRestore();
+      for (const key of PREFERENCE_KEYS) expect(output).toContain(`${key}:`);
+      expect(output).toMatch(/avoidRepos: +a\/b, c\/d/);
+      expect(output).toMatch(/complexIssues: +warm/);
+      expect(output).toMatch(/scope: +\(all\)/);
     });
   });
 
