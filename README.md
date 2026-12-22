@@ -450,6 +450,7 @@ Global:
 
 Automatically filtered out:
 - **Label farming** — repos with 5+ beginner labels per issue
+- **Questions and placeholders** — question, discussion and support labels, question titles ("How do I ..."), one-word titles, dependency dashboards. A label that invites contributors (`good first issue`, `help wanted`, ...) keeps an issue with a short title or one ending in `?`. The search log shows how many issues each filter dropped
 - **Templated titles** — mass-created issues ("Add Question #42", "Add Question #43")
 - **Anti-AI policies** — repos in the `aiPolicyBlocklist` (configurable)
 

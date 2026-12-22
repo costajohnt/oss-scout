@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   isDocOnlyIssue,
   isNonActionableIssue,
+  nonActionableReason,
   isLabelFarming,
   hasTemplatedTitle,
   detectLabelFarmingRepos,
@@ -133,9 +134,76 @@ describe("isNonActionableIssue", () => {
     expect(isNonActionableIssue(item(title))).toBe(false);
   });
 
-  it("drops placeholder titles under three words", () => {
+  it("drops placeholder titles of one word", () => {
     expect(isNonActionableIssue(item("logan"))).toBe(true);
-    expect(isNonActionableIssue(item("Opencode free"))).toBe(true);
+    expect(isNonActionableIssue(item("  "))).toBe(true);
+  });
+
+  it.each([
+    "When saving a file, the editor crashes",
+    "Where clause with NULL throws in query builder",
+    "How-to guide has dead links",
+    "Support pagination",
+    "Memory leak",
+    "修复登录页面在移动端无法滚动的问题",
+    "When I resize the window the sidebar disappears",
+    "When-expression with two branches is not formatted",
+    "What's New dialog is empty after upgrade",
+    "What is new page shows the wrong version",
+    "Which-key popup flickers on resize",
+    "Who column missing from the audit log",
+    "Where is null generates invalid SQL",
+    "Why-did-you-render breaks with React 19",
+    "Have a setting for the default branch",
+    "Do the migration in one transaction",
+    "Crash when saving a large file",
+    "Tippfehler im README",
+    "ログイン画面が表示されない",
+    "ไม่สามารถบันทึกไฟล์ได้",
+    "로그인 오류",
+    "Dependency dashboard does not render on mobile",
+  ])("keeps ordinary title: %s (#427)", (title) => {
+    expect(nonActionableReason(item(title))).toBeNull();
+  });
+
+  it.each([
+    "How to use this with webpack 5",
+    "How many workers should I configure",
+    "How does the cache get invalidated",
+    "Why isn't the plugin loaded",
+    "Why is not my config picked up",
+    "What is the recommended way to test hooks",
+    "What’s the difference between build and bundle",
+    "Which version should I install",
+    "Where can I find the changelog",
+    "When will v3 be released",
+    "Who can review my change",
+    "Have you considered using Rust",
+    "Do you support Windows ARM",
+    "这个配置怎么用？",
+    "هل يدعم هذا ويندوز؟",
+  ])("drops question title: %s (#427)", (title) => {
+    expect(nonActionableReason(item(title))).toBe("question titles");
+  });
+
+  it.each([
+    "good first issue",
+    "Good-First-Issue",
+    "status: help wanted",
+    "contributions welcome",
+    "hacktoberfest",
+  ])("keeps a short or ?-ending title labelled %s (#427)", (label) => {
+    const titled = (title: string) => nonActionableReason(item(title, [label]));
+    expect(titled("Pagination")).toBeNull();
+    expect(titled("Support for Python 3.14?")).toBeNull();
+    expect(titled("How do I configure the output")).toBe("question titles");
+    expect(titled("Dependency Dashboard")).toBe("dependency dashboards");
+  });
+
+  it("drops dependency dashboards, which the word count used to catch (#427)", () => {
+    expect(nonActionableReason(item("Dependency Dashboard"))).toBe(
+      "dependency dashboards",
+    );
   });
 
   it("keeps ordinary change requests", () => {
@@ -163,11 +231,11 @@ describe("isNonActionableIssue", () => {
       ).toBe(false);
     });
 
-    it("keeps a title under three words", () => {
+    it("keeps a one-word title", () => {
       expect(
-        isNonActionableIssue(item("Stream exporter"), { labelsOnly: true }),
+        isNonActionableIssue(item("Streaming"), { labelsOnly: true }),
       ).toBe(false);
-      expect(isNonActionableIssue(item("Stream exporter"))).toBe(true);
+      expect(isNonActionableIssue(item("Streaming"))).toBe(true);
     });
 
     it("still drops question/discussion/support labels", () => {

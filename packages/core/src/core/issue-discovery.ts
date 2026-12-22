@@ -41,7 +41,7 @@ import { debug, info, warn } from "./logger.js";
 import {
   type GitHubSearchItem,
   isDocOnlyIssue,
-  isNonActionableIssue,
+  nonActionableReason,
   applyPerRepoCap,
   isViable,
   viableFirst,
@@ -158,42 +158,53 @@ interface IssueFilterConfig {
   complexRepos: Set<string>;
 }
 
-/** Build a reusable filter function from config. */
+/** URLs dropped before vetting, by filter. Sets, since phases can overlap. */
+type DropCounts = Map<string, Set<string>>;
+
+/** Which filter drops `item`, worded for the log, or null to keep it. */
+function dropReason(
+  item: GitHubSearchItem,
+  config: IssueFilterConfig,
+): string | null {
+  const repoFullName = extractRepoFromUrl(item.repository_url);
+  if (!repoFullName) return "unknown repo";
+  // Repo-name sets are lowercased at construction; compare lowercased so
+  // user-typed casing (Microsoft/TypeScript) still matches API casing.
+  const repoLower = repoFullName.toLowerCase();
+  if (config.excludedRepos.has(repoLower)) return "excluded repos";
+  const orgName = repoLower.split("/")[0];
+  if (orgName && config.excludeOrgs.has(orgName)) return "excluded orgs";
+  if (config.aiBlocklisted.has(repoLower)) return "AI-policy repos";
+  if (config.lowScoringRepos.has(repoLower)) return "low-scoring repos";
+  if (config.skippedUrls.has(item.html_url)) return "skipped or recently shown";
+  // An unparseable updated_at (the adapters map a missing timestamp to
+  // "") makes daysBetween return NaN, and NaN > maxAgeDays is false — so
+  // undated issues sailed through the staleness filter (#289). Treat an
+  // unknown age as failing it.
+  const updatedAt = new Date(item.updated_at);
+  if (Number.isNaN(updatedAt.getTime())) return "undated";
+  if (daysBetween(updatedAt, config.now) > config.maxAgeDays) return "too old";
+  if (!config.includeDocIssues && isDocOnlyIssue(item)) return "docs only";
+  // Only the warm-repo listing sets maintainerFiled, so phases that
+  // search instead keep the title checks even in an unlocked repo.
+  const labelsOnly =
+    item.maintainerFiled === true && config.complexRepos.has(repoLower);
+  return nonActionableReason(item, { labelsOnly });
+}
+
+/** Build a reusable filter function from config; drops are added to `dropped`. */
 function buildIssueFilter(
   config: IssueFilterConfig,
+  dropped: DropCounts,
 ): (items: GitHubSearchItem[]) => GitHubSearchItem[] {
-  return (items: GitHubSearchItem[]) => {
-    return items.filter((item) => {
-      const repoFullName = extractRepoFromUrl(item.repository_url);
-      if (!repoFullName) return false;
-      // Repo-name sets are lowercased at construction; compare lowercased so
-      // user-typed casing (Microsoft/TypeScript) still matches API casing.
-      const repoLower = repoFullName.toLowerCase();
-      if (config.excludedRepos.has(repoLower)) return false;
-      if (config.excludeOrgs.size > 0) {
-        const orgName = repoLower.split("/")[0];
-        if (orgName && config.excludeOrgs.has(orgName)) return false;
-      }
-      if (config.aiBlocklisted.has(repoLower)) return false;
-      if (config.lowScoringRepos.has(repoLower)) return false;
-      if (config.skippedUrls.has(item.html_url)) return false;
-      // An unparseable updated_at (the adapters map a missing timestamp to
-      // "") makes daysBetween return NaN, and NaN > maxAgeDays is false — so
-      // undated issues sailed through the staleness filter (#289). Treat an
-      // unknown age as failing it.
-      const updatedAt = new Date(item.updated_at);
-      if (Number.isNaN(updatedAt.getTime())) return false;
-      const ageDays = daysBetween(updatedAt, config.now);
-      if (ageDays > config.maxAgeDays) return false;
-      if (!config.includeDocIssues && isDocOnlyIssue(item)) return false;
-      // Only the warm-repo listing sets maintainerFiled, so phases that
-      // search instead keep the title checks even in an unlocked repo.
-      const labelsOnly =
-        item.maintainerFiled === true && config.complexRepos.has(repoLower);
-      if (isNonActionableIssue(item, { labelsOnly })) return false;
-      return true;
+  return (items: GitHubSearchItem[]) =>
+    items.filter((item) => {
+      const reason = dropReason(item, config);
+      if (reason === null) return true;
+      const urls = dropped.get(reason) ?? new Set<string>();
+      dropped.set(reason, urls.add(item.html_url));
+      return false;
     });
-  };
 }
 
 /**
@@ -1019,16 +1030,17 @@ export class IssueDiscovery {
           : [],
       ),
     };
-    const filterIssues = buildIssueFilter({
-      ...baseFilterConfig,
-      maxAgeDays: config.maxIssueAgeDays || 90,
-    });
+    const dropped: DropCounts = new Map();
+    const filterIssues = buildIssueFilter(
+      { ...baseFilterConfig, maxAgeDays: config.maxIssueAgeDays || 90 },
+      dropped,
+    );
     // Phase 0 (contributed repos) gets a relaxed age window so the existing
     // backlog surfaces, not just issues active in the last 90 days.
-    const filterIssuesPhase0 = buildIssueFilter({
-      ...baseFilterConfig,
-      maxAgeDays: CONTRIBUTED_REPO_MAX_AGE_DAYS,
-    });
+    const filterIssuesPhase0 = buildIssueFilter(
+      { ...baseFilterConfig, maxAgeDays: CONTRIBUTED_REPO_MAX_AGE_DAYS },
+      dropped,
+    );
 
     // Phase 0: Repos the user has engaged with — merged PRs first (strongest
     // signal), then open PRs (active engagement even without a merge yet).
@@ -1488,6 +1500,17 @@ export class IssueDiscovery {
           await runStrategy.maintained(maxResults - viableBeforeMaintained);
         }
       }
+    }
+
+    // Without this line a filter that drops good issues goes unnoticed (#427).
+    if (dropped.size > 0) {
+      info(
+        MODULE,
+        `dropped before vetting: ${[...dropped]
+          .sort(([, a], [, b]) => b.size - a.size)
+          .map(([reason, urls]) => `${urls.size} ${reason}`)
+          .join(", ")}`,
+      );
     }
 
     // Build result / error summary. With broad/maintained now on GraphQL (which

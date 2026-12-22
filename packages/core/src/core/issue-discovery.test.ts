@@ -56,7 +56,7 @@ vi.mock("./issue-vetting.js", () => ({
 vi.mock("./issue-filtering.js", async (importActual) => ({
   ...(await importActual<typeof import("./issue-filtering.js")>()),
   isDocOnlyIssue: vi.fn(() => false),
-  isNonActionableIssue: vi.fn(() => false),
+  nonActionableReason: vi.fn(() => null),
   applyPerRepoCap: vi.fn((candidates: IssueCandidate[]) => candidates),
 }));
 
@@ -192,7 +192,7 @@ import { IssueDiscovery, rotatingWindow } from "./issue-discovery.js";
 import { getTopicsForCategories } from "./category-mapping.js";
 import { checkRateLimit } from "./github.js";
 import { info } from "./logger.js";
-import { applyPerRepoCap, isNonActionableIssue } from "./issue-filtering.js";
+import { applyPerRepoCap, nonActionableReason } from "./issue-filtering.js";
 import { sleep, daysBetween } from "./utils.js";
 import type { ScoutStateReader } from "./issue-vetting.js";
 import type { ScoutPreferences, SearchStrategy } from "./schemas.js";
@@ -1679,12 +1679,12 @@ describe("IssueDiscovery", () => {
       const actual = await vi.importActual<
         typeof import("./issue-filtering.js")
       >("./issue-filtering.js");
-      vi.mocked(isNonActionableIssue).mockImplementation(
-        actual.isNonActionableIssue,
+      vi.mocked(nonActionableReason).mockImplementation(
+        actual.nonActionableReason,
       );
     });
     afterEach(() => {
-      vi.mocked(isNonActionableIssue).mockImplementation(() => false);
+      vi.mocked(nonActionableReason).mockImplementation(() => null);
     });
 
     /** Run a search that yields nothing and return the Phase 0 filter. */
@@ -1752,6 +1752,40 @@ describe("IssueDiscovery", () => {
       expect(filter([warmItem()])).toEqual([]);
     });
 
+    it("logs how many issues each filter dropped, counting an issue once (#427)", async () => {
+      const discovery = makeDiscovery({}, { excludeRepos: ["bad/repo"] });
+      const item = (n: number, title: string, repo = "org/r") => ({
+        ...warmItem({ title, maintainerFiled: false }),
+        html_url: `https://github.com/${repo}/issues/${n}`,
+        repository_url: `https://api.github.com/repos/${repo}`,
+      });
+      const items = [
+        item(1, "How do I configure this"),
+        item(2, "Is there a way to skip it"),
+        item(3, "logan"),
+        item(4, "Memory leak"),
+        item(5, "Fix the parser", "bad/repo"),
+      ];
+      mockSearchAcrossLanguagesAndLabels.mockResolvedValue(items);
+      mockFilterVetAndScore.mockImplementation(
+        async (
+          _v: unknown,
+          raw: GitHubSearchItem[],
+          filter: (i: GitHubSearchItem[]) => GitHubSearchItem[],
+        ) => {
+          filter(raw);
+          expect(filter(raw).map((i) => i.title)).toEqual(["Memory leak"]);
+          return { candidates: [], allVetFailed: false, rateLimitHit: false };
+        },
+      );
+      await expect(
+        discovery.searchIssues({ strategies: ["broad"] }),
+      ).rejects.toThrow("No issue candidates found");
+      expect(vi.mocked(info).mock.calls.map((c) => c[1])).toContain(
+        "dropped before vetting: 2 question titles, 1 short titles, 1 excluded repos",
+      );
+    });
+
     it("drops a 'question' label even when maintainer-filed and unlocked", async () => {
       const filter = await capturePhase0Filter(
         makeDiscovery(warmState, { complexIssues: "warm" }),
@@ -1766,16 +1800,14 @@ describe("IssueDiscovery", () => {
       ).toEqual([]);
     });
 
-    it("keeps a two-word maintainer title in an unlocked repo", async () => {
+    it("keeps a one-word maintainer title in an unlocked repo", async () => {
       const filter = await capturePhase0Filter(
         makeDiscovery(warmState, { complexIssues: "warm" }),
       );
-      const item = warmItem({ title: "Stream exporter" });
+      const item = warmItem({ title: "Streaming" });
       expect(filter([item])).toEqual([item]);
       expect(
-        filter([
-          warmItem({ title: "Stream exporter", maintainerFiled: false }),
-        ]),
+        filter([warmItem({ title: "Streaming", maintainerFiled: false })]),
       ).toEqual([]);
     });
 
