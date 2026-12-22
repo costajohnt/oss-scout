@@ -110,7 +110,7 @@ export function renderFeatures(
         ? " (stalled PR, revive opportunity)"
         : "";
       lines.push(
-        `  ${c.issue.repo}#${c.issue.number} [${c.viabilityScore}/100] ${safeTitle(c.issue.title)}${stalledTag}`,
+        `  ${recommendationIcon(c.recommendation)} ${c.issue.repo}#${c.issue.number} [${c.viabilityScore}/100] ${safeTitle(c.issue.title)}${stalledTag}`,
       );
       lines.push(`     ${c.issue.url}`);
     }
@@ -123,7 +123,7 @@ export function renderFeatures(
         ? " (stalled PR, revive opportunity)"
         : "";
       lines.push(
-        `  ${c.issue.repo}#${c.issue.number} [${c.viabilityScore}/100] ${safeTitle(c.issue.title)}${stalledTag}`,
+        `  ${recommendationIcon(c.recommendation)} ${c.issue.repo}#${c.issue.number} [${c.viabilityScore}/100] ${safeTitle(c.issue.title)}${stalledTag}`,
       );
       lines.push(`     ${c.issue.url}`);
     }

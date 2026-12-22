@@ -467,6 +467,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     const count = options?.count ?? 10;
     const octokit = getOctokit(this.githubToken);
     const vetter = new IssueVetter(octokit, this);
+    // Not returned, but saveResults moves a skip to the skip list, so the next
+    // run spends its vets on other issues.
+    const onSkipped = (c: IssueCandidate): void => this.saveResults([c]);
     const result = options?.broad
       ? await discoverFeaturesBroad({
           octokit,
@@ -479,6 +482,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           minStars: this.state.preferences.minStars,
           splitRatio:
             options?.splitRatio ?? this.state.preferences.featuresSplitRatio,
+          onSkipped,
         })
       : await discoverFeatures({
           octokit,
@@ -494,6 +498,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
             this.state.preferences.featuresAnchorThreshold,
           splitRatio:
             options?.splitRatio ?? this.state.preferences.featuresSplitRatio,
+          onSkipped,
         });
 
     this.saveResults([...result.quickWins, ...result.biggerBets]);

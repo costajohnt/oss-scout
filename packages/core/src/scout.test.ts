@@ -898,6 +898,33 @@ describe("OssScout.features", () => {
     );
   });
 
+  it("puts issues the vetter ruled out on the skip list (#429)", async () => {
+    vi.mocked(discoverFeatures).mockImplementation(async (opts) => {
+      opts.onSkipped?.({
+        issue: {
+          url: "https://github.com/foo/bar/issues/3",
+          repo: "foo/bar",
+          number: 3,
+          title: "done",
+        },
+        recommendation: "skip",
+        reasonsToSkip: ["Linked PR already merged"],
+      } as never);
+      return {
+        quickWins: [],
+        biggerBets: [],
+        anchorRepos: [],
+        message: null,
+      };
+    });
+    const scout = new OssScout("test-token", makeState());
+    await scout.features();
+    expect(scout.getSkippedIssues()).toMatchObject([
+      { url: "https://github.com/foo/bar/issues/3", permanent: true },
+    ]);
+    expect(scout.getSavedResults()).toEqual([]);
+  });
+
   it("per-call overrides take precedence over preferences", async () => {
     vi.mocked(discoverFeatures).mockResolvedValue({
       quickWins: [],

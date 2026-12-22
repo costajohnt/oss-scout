@@ -229,7 +229,7 @@ describe("renderFeatures", () => {
       {},
     );
     expect(out).toContain("── Quick wins");
-    expect(out).toContain("owner/repo#2 [70/100] Add a feature");
+    expect(out).toContain("✅ owner/repo#2 [70/100] Add a feature");
     expect(out).toContain("     https://github.com/owner/repo/issues/2");
   });
 

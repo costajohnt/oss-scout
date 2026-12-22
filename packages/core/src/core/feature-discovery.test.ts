@@ -65,6 +65,37 @@ const mkScores = (
     entries.map(([repo, count]) => [repo, mkScore(repo, count)]),
   );
 
+interface ListedIssue {
+  html_url: string;
+  title: string;
+  labels: Array<{ name: string }>;
+  comments?: number;
+  reactions?: { total_count: number };
+  milestone?: { number: number } | null;
+  created_at?: string;
+  number?: number;
+}
+
+/** The GraphQL answer for one anchor repo's issue list. */
+const issueList = (issues: ListedIssue[]) => ({
+  repository: {
+    issues: {
+      nodes: issues.map((i) => ({
+        number: i.number ?? 1,
+        url: i.html_url,
+        title: i.title,
+        createdAt: i.created_at ?? "",
+        milestone: i.milestone ?? null,
+        comments: { totalCount: i.comments ?? 0 },
+        reactions: { totalCount: i.reactions?.total_count ?? 0 },
+        labels: { nodes: i.labels },
+      })),
+    },
+  },
+});
+const listing = (issues: ListedIssue[]) =>
+  vi.fn().mockResolvedValue(issueList(issues));
+
 describe("resolveAnchorRepos", () => {
   it("returns empty array when no scores meet threshold", () => {
     const out = resolveAnchorRepos(mkScores(["a/b", 1], ["c/d", 2]));
@@ -340,7 +371,7 @@ describe("discoverFeatures orchestrator", () => {
   });
 
   it("returns no-anchors message when repoScores has no qualifying repos", async () => {
-    const octokit = { issues: { listForRepo: vi.fn() } } as never;
+    const octokit = { graphql: vi.fn() } as never;
     const vetter = { vetIssue: vi.fn() } as never;
     const result = await discoverFeatures({
       octokit,
@@ -352,14 +383,12 @@ describe("discoverFeatures orchestrator", () => {
     expect(result.quickWins).toEqual([]);
     expect(result.biggerBets).toEqual([]);
     expect(result.message).toContain("No anchor repos yet");
-    expect(octokit.issues.listForRepo).not.toHaveBeenCalled();
+    expect(octokit.graphql).not.toHaveBeenCalled();
   });
 
   it("filters anchors against excludeRepos/excludeOrgs/aiPolicyBlocklist (#307)", async () => {
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({ data: [] }),
-      },
+      graphql: listing([]),
     } as never;
     const vetter = { vetIssue: vi.fn() } as never;
     const result = await discoverFeatures({
@@ -378,18 +407,16 @@ describe("discoverFeatures orchestrator", () => {
     });
     expect(result.anchorRepos).toEqual(["good/repo"]);
     // Only the surviving anchor was queried.
-    const calls = (
-      octokit.issues.listForRepo as ReturnType<typeof vi.fn>
-    ).mock.calls.map((c: [{ owner: string; repo: string }]) => c[0]);
+    const calls = (octokit.graphql as ReturnType<typeof vi.fn>).mock.calls.map(
+      (c: [string, { owner: string; name: string }]) => c[1],
+    );
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ owner: "good", repo: "repo" });
+    expect(calls[0]).toMatchObject({ owner: "good", name: "repo" });
   });
 
   it("returns no-results message when anchors exist but no feature issues found", async () => {
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({ data: [] }),
-      },
+      graphql: listing([]),
     } as never;
     const vetter = { vetIssue: vi.fn() } as never;
     const result = await discoverFeatures({
@@ -406,34 +433,30 @@ describe("discoverFeatures orchestrator", () => {
 
   it("classifies, vets, and splits issues into horizons", async () => {
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({
-          data: [
-            {
-              html_url: "https://github.com/a/b/issues/1",
-              title: "small enhancement",
-              labels: [{ name: "enhancement" }],
-              updated_at: "2026-05-01",
-              comments: 2,
-              reactions: { total_count: 4 },
-              milestone: null,
-              pull_request: undefined,
-              assignee: null,
-            },
-            {
-              html_url: "https://github.com/a/b/issues/2",
-              title: "big proposal",
-              labels: [{ name: "proposal" }],
-              updated_at: "2026-05-01",
-              comments: 30,
-              reactions: { total_count: 50 },
-              milestone: { number: 1 },
-              pull_request: undefined,
-              assignee: null,
-            },
-          ],
-        }),
-      },
+      graphql: listing([
+        {
+          html_url: "https://github.com/a/b/issues/1",
+          title: "small enhancement",
+          labels: [{ name: "enhancement" }],
+          updated_at: "2026-05-01",
+          comments: 2,
+          reactions: { total_count: 4 },
+          milestone: null,
+          pull_request: undefined,
+          assignee: null,
+        },
+        {
+          html_url: "https://github.com/a/b/issues/2",
+          title: "big proposal",
+          labels: [{ name: "proposal" }],
+          updated_at: "2026-05-01",
+          comments: 30,
+          reactions: { total_count: 50 },
+          milestone: { number: 1 },
+          pull_request: undefined,
+          assignee: null,
+        },
+      ]),
     } as never;
     const vetter = {
       vetIssue: vi.fn().mockImplementation(async (url: string) => ({
@@ -500,19 +523,16 @@ describe("discoverFeatures orchestrator", () => {
 
   it("drops anchor candidates below minStars and keeps unknown-star ones", async () => {
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockImplementation(async ({ owner, repo }) => ({
-          data: [
+      graphql: vi.fn(
+        async (_query: string, { owner, name }: Record<string, string>) =>
+          issueList([
             {
-              html_url: `https://github.com/${owner}/${repo}/issues/1`,
+              html_url: `https://github.com/${owner}/${name}/issues/1`,
               title: "enhancement",
               labels: [{ name: "enhancement" }],
-              milestone: null,
-              assignee: null,
             },
-          ],
-        })),
-      },
+          ]),
+      ),
     } as never;
     const health: Record<string, object> = {
       small: { stargazersCount: 80 },
@@ -547,32 +567,28 @@ describe("discoverFeatures orchestrator", () => {
   it("honors anchorThreshold and splitRatio overrides", async () => {
     // Build issues so quick-win and bigger-bet candidates both exist.
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({
-          data: [
-            {
-              html_url: "https://github.com/a/b/issues/1",
-              title: "qw",
-              labels: [{ name: "enhancement" }],
-              comments: 1,
-              reactions: { total_count: 1 },
-              milestone: null,
-              pull_request: undefined,
-              assignee: null,
-            },
-            {
-              html_url: "https://github.com/a/b/issues/2",
-              title: "bb",
-              labels: [{ name: "proposal" }],
-              comments: 1,
-              reactions: { total_count: 1 },
-              milestone: { number: 1 },
-              pull_request: undefined,
-              assignee: null,
-            },
-          ],
-        }),
-      },
+      graphql: listing([
+        {
+          html_url: "https://github.com/a/b/issues/1",
+          title: "qw",
+          labels: [{ name: "enhancement" }],
+          comments: 1,
+          reactions: { total_count: 1 },
+          milestone: null,
+          pull_request: undefined,
+          assignee: null,
+        },
+        {
+          html_url: "https://github.com/a/b/issues/2",
+          title: "bb",
+          labels: [{ name: "proposal" }],
+          comments: 1,
+          reactions: { total_count: 1 },
+          milestone: { number: 1 },
+          pull_request: undefined,
+          assignee: null,
+        },
+      ]),
     } as never;
     const vetter = {
       vetIssue: vi.fn().mockImplementation(async (url: string) => ({
@@ -613,7 +629,7 @@ describe("discoverFeatures orchestrator", () => {
 
     // anchorThreshold 1 enables the anchor; splitRatio 0.5 → 1 quick + 1 bigger
     // (rounding behavior with count=2 and one of each candidate).
-    vi.mocked(octokit.issues.listForRepo).mockClear();
+    vi.mocked(octokit.graphql).mockClear();
     vi.mocked(vetter.vetIssue).mockClear();
     const split = await discoverFeatures({
       octokit,
@@ -633,23 +649,19 @@ describe("discoverFeatures orchestrator", () => {
       Date.now() - (WONTFIX_MIN_AGE_DAYS + 30) * 86400000,
     ).toISOString();
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({
-          data: [
-            {
-              html_url: "https://github.com/a/b/issues/9",
-              title: "long-open feature ask",
-              labels: [{ name: "enhancement" }, { name: "help wanted" }],
-              comments: 1,
-              reactions: { total_count: 1 },
-              milestone: null,
-              pull_request: undefined,
-              assignee: null,
-              created_at: oldCreated,
-            },
-          ],
-        }),
-      },
+      graphql: listing([
+        {
+          html_url: "https://github.com/a/b/issues/9",
+          title: "long-open feature ask",
+          labels: [{ name: "enhancement" }, { name: "help wanted" }],
+          comments: 1,
+          reactions: { total_count: 1 },
+          milestone: null,
+          pull_request: undefined,
+          assignee: null,
+          created_at: oldCreated,
+        },
+      ]),
     } as never;
     const vetter = {
       vetIssue: vi.fn().mockImplementation(async (url: string) => ({
@@ -699,36 +711,32 @@ describe("discoverFeatures orchestrator", () => {
   it("forwards onRoadmap signal when an issue number appears in ROADMAP.md", async () => {
     const md = "Roadmap:\n- ship #7 soon\n";
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({
-          data: [
-            {
-              html_url: "https://github.com/a/b/issues/7",
-              title: "roadmap-listed feature",
-              labels: [{ name: "enhancement" }],
-              comments: 1,
-              reactions: { total_count: 1 },
-              milestone: null,
-              pull_request: undefined,
-              assignee: null,
-              created_at: "2026-04-01",
-              number: 7,
-            },
-            {
-              html_url: "https://github.com/a/b/issues/8",
-              title: "off-roadmap feature",
-              labels: [{ name: "enhancement" }],
-              comments: 1,
-              reactions: { total_count: 1 },
-              milestone: null,
-              pull_request: undefined,
-              assignee: null,
-              created_at: "2026-04-01",
-              number: 8,
-            },
-          ],
-        }),
-      },
+      graphql: listing([
+        {
+          html_url: "https://github.com/a/b/issues/7",
+          title: "roadmap-listed feature",
+          labels: [{ name: "enhancement" }],
+          comments: 1,
+          reactions: { total_count: 1 },
+          milestone: null,
+          pull_request: undefined,
+          assignee: null,
+          created_at: "2026-04-01",
+          number: 7,
+        },
+        {
+          html_url: "https://github.com/a/b/issues/8",
+          title: "off-roadmap feature",
+          labels: [{ name: "enhancement" }],
+          comments: 1,
+          reactions: { total_count: 1 },
+          milestone: null,
+          pull_request: undefined,
+          assignee: null,
+          created_at: "2026-04-01",
+          number: 8,
+        },
+      ]),
       repos: {
         getContent: vi.fn().mockImplementation(async ({ path }) => {
           if (path === "ROADMAP.md") {
@@ -795,24 +803,20 @@ describe("discoverFeatures orchestrator", () => {
 
   it("does not throw when roadmap fetch returns 404 — issue stays quick-win without other signals", async () => {
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({
-          data: [
-            {
-              html_url: "https://github.com/a/b/issues/100",
-              title: "feature with no roadmap",
-              labels: [{ name: "enhancement" }],
-              comments: 1,
-              reactions: { total_count: 1 },
-              milestone: null,
-              pull_request: undefined,
-              assignee: null,
-              created_at: "2026-04-01",
-              number: 100,
-            },
-          ],
-        }),
-      },
+      graphql: listing([
+        {
+          html_url: "https://github.com/a/b/issues/100",
+          title: "feature with no roadmap",
+          labels: [{ name: "enhancement" }],
+          comments: 1,
+          reactions: { total_count: 1 },
+          milestone: null,
+          pull_request: undefined,
+          assignee: null,
+          created_at: "2026-04-01",
+          number: 100,
+        },
+      ]),
       repos: {
         getContent: vi
           .fn()
@@ -858,9 +862,7 @@ describe("discoverFeatures orchestrator", () => {
   it("propagates 401 from roadmap fetch", async () => {
     const auth401 = Object.assign(new Error("unauth"), { status: 401 });
     const octokit = {
-      issues: {
-        listForRepo: vi.fn().mockResolvedValue({ data: [] }),
-      },
+      graphql: listing([]),
       repos: {
         getContent: vi.fn().mockRejectedValue(auth401),
       },
@@ -879,7 +881,7 @@ describe("discoverFeatures orchestrator", () => {
   it("propagates auth and rate-limit errors", async () => {
     const error = Object.assign(new Error("401"), { status: 401 });
     const octokit = {
-      issues: { listForRepo: vi.fn().mockRejectedValue(error) },
+      graphql: vi.fn().mockRejectedValue(error),
     } as never;
     const vetter = { vetIssue: vi.fn() } as never;
     await expect(
@@ -1130,7 +1132,7 @@ describe("discoverFeaturesBroad", () => {
     ).rejects.toThrow();
   });
 
-  it("returns no-results message on non-auth Search API failure", async () => {
+  it("throws when every search fails instead of reporting no results (#429)", async () => {
     const octokit = {
       search: {
         issuesAndPullRequests: vi
@@ -1138,13 +1140,172 @@ describe("discoverFeaturesBroad", () => {
           .mockRejectedValue(new Error("transient")),
       },
     } as never;
+    await expect(
+      discoverFeaturesBroad({ octokit, vetter: makeVetter(), count: 5 }),
+    ).rejects.toThrow("Could not run any of 1 searches: transient");
+  });
+
+  it("keeps the other languages when one search fails, and says so (#429)", async () => {
+    const octokit = {
+      search: {
+        issuesAndPullRequests: vi
+          .fn()
+          .mockRejectedValueOnce(new Error("transient"))
+          .mockResolvedValueOnce({
+            data: {
+              items: [
+                {
+                  html_url: "https://github.com/x/y/issues/1",
+                  labels: [{ name: "enhancement" }],
+                },
+              ],
+            },
+          }),
+      },
+    } as never;
     const result = await discoverFeaturesBroad({
       octokit,
       vetter: makeVetter(),
       count: 5,
+      languages: ["typescript", "python"],
     });
-    expect(result.quickWins).toEqual([]);
-    expect(result.biggerBets).toEqual([]);
+    expect(result.quickWins).toHaveLength(1);
+    expect(result.message).toContain("Could not run 1 of 2 searches");
+  });
+});
+
+describe("discoverFeatures on outages, rejects and busy repos (#429)", () => {
+  beforeEach(() => _clearRoadmapCacheForTests());
+
+  const issue = (n: number, ...labels: string[]): ListedIssue => ({
+    html_url: `https://github.com/a/b/issues/${n}`,
+    title: `t${n}`,
+    labels: labels.map((name) => ({ name })),
+    number: n,
+  });
+  const vetted = (url: string, recommendation = "approve") => ({
+    issue: { url, repo: "a/b", number: 1, title: "t", labels: [] },
+    projectHealth: {},
+    recommendation,
+    viabilityScore: 57,
+  });
+  const vetter = (
+    vetIssue: (url: string) => Promise<unknown> = async (url) => vetted(url),
+  ) => ({ vetIssue: vi.fn(vetIssue) }) as never;
+  const run = (
+    graphql: ReturnType<typeof vi.fn>,
+    v = vetter(),
+    extra: object = {},
+  ) =>
+    discoverFeatures({
+      octokit: { graphql } as never,
+      vetter: v,
+      repoScores: mkScores(["a/b", 5], ["c/d", 4]),
+      count: 10,
+      ...extra,
+    });
+
+  it("throws when no anchor repo could be listed", async () => {
+    await expect(
+      run(vi.fn().mockRejectedValue(new Error("fetch failed"))),
+    ).rejects.toThrow("Could not list issues in any of 2 anchor repos");
+  });
+
+  it("returns what the other repos hold when one fails, and says so", async () => {
+    const graphql = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("502"))
+      .mockResolvedValueOnce(issueList([issue(1, "enhancement")]));
+    const result = await run(graphql);
+    expect(result.quickWins).toHaveLength(1);
+    expect(result.message).toContain(
+      "Could not list issues in 1 of 2 anchor repos",
+    );
+  });
+
+  it("treats a deleted anchor repo as empty, not as an outage", async () => {
+    const gone = Object.assign(new Error("Could not resolve"), {
+      errors: [{ type: "NOT_FOUND" }],
+      data: { repository: null },
+    });
+    const result = await run(vi.fn().mockRejectedValue(gone));
     expect(result.message).toContain("No open feature opportunities");
+  });
+
+  it("throws when every vet fails", async () => {
+    await expect(
+      run(
+        listing([issue(1, "enhancement"), issue(2, "enhancement")]),
+        vetter(async () => {
+          throw Object.assign(new Error("bad gateway"), { status: 502 });
+        }),
+      ),
+    ).rejects.toThrow("bad gateway");
+  });
+
+  it("does not return an issue the vetter ruled out, and reports it", async () => {
+    const onSkipped = vi.fn();
+    const result = await run(
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          issueList([issue(1, "enhancement"), issue(2, "enhancement")]),
+        )
+        .mockResolvedValue(issueList([])),
+      vetter(async (url) =>
+        vetted(url, url.endsWith("/1") ? "skip" : "needs_review"),
+      ),
+      { onSkipped },
+    );
+    expect(result.quickWins.map((c) => c.issue.url)).toEqual([
+      "https://github.com/a/b/issues/2",
+    ]);
+    expect(onSkipped).toHaveBeenCalledOnce();
+  });
+
+  it("asks for unassigned issues only and matches labels by word", async () => {
+    const graphql = vi
+      .fn()
+      .mockResolvedValueOnce(
+        issueList([
+          issue(1, "type: new feature"),
+          issue(2, "kind/proposal"),
+          issue(3, "type: new feature", "type: bug"),
+          issue(4, "featured"),
+          issue(5),
+        ]),
+      )
+      .mockResolvedValue(issueList([]));
+    const result = await run(graphql);
+    expect(graphql.mock.calls[0]![0]).toContain("filterBy: { assignee: null }");
+    expect(result.quickWins.map((c) => c.issue.url)).toEqual([
+      "https://github.com/a/b/issues/1",
+    ]);
+    expect(result.biggerBets.map((c) => c.issue.url)).toEqual([
+      "https://github.com/a/b/issues/2",
+    ]);
+  });
+
+  it("bounds the vets and shares them between repos", async () => {
+    const many = Array.from({ length: 100 }, (_, i) =>
+      issue(i + 1, "enhancement"),
+    );
+    const other = {
+      ...issue(1, "enhancement"),
+      html_url: "https://github.com/c/d/issues/1",
+    };
+    const v = vetter();
+    await run(
+      vi
+        .fn()
+        .mockResolvedValueOnce(issueList(many))
+        .mockResolvedValueOnce(issueList([other])),
+      v,
+    );
+    const urls = vi
+      .mocked((v as { vetIssue: (url: string) => unknown }).vetIssue)
+      .mock.calls.map((c) => c[0]);
+    expect(urls).toHaveLength(30);
+    expect(urls).toContain(other.html_url);
   });
 });
