@@ -735,6 +735,19 @@ describe("OssScout", () => {
     });
   });
 
+  it("getReposWithClosedPRs lists each rejecting repo once (#431)", () => {
+    const closed = (n: number) => ({
+      url: `https://github.com/org/repo/pull/${n}`,
+      title: "t",
+      closedAt: "2026-01-01T00:00:00Z",
+    });
+    const scout = new OssScout(
+      "test-token",
+      makeState({ closedPRs: [closed(1), closed(2)] }),
+    );
+    expect(scout.getReposWithClosedPRs()).toEqual(["org/repo"]);
+  });
+
   describe("getReposWithMergedPRs", () => {
     it("sorts by merge count descending", () => {
       const scout = makeScout();

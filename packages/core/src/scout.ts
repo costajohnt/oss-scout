@@ -687,6 +687,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       .map(([repo]) => repo);
   }
 
+  getReposWithClosedPRs(): string[] {
+    const repos = (this.state.closedPRs ?? []).map((pr) =>
+      extractRepoFromUrl(pr.url),
+    );
+    return [...new Set(repos.filter((r) => r !== null))];
+  }
+
   getStarredRepos(): string[] {
     return this.state.starredRepos;
   }

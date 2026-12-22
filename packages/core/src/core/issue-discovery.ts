@@ -1577,17 +1577,23 @@ export class IssueDiscovery {
 
   /**
    * Derive low-scoring repos from the state reader.
-   * A repo is considered "low-scoring" if its score is at or below the threshold.
+   * A repo is considered "low-scoring" if its score is below the threshold.
+   * Repos that only ever rejected the user's PRs count too (#431), unless the
+   * user has a PR open there now.
    */
   private deriveLowScoringRepos(threshold: number): string[] {
     const lowScoring: string[] = [];
+    const openPRRepos = new Set(this.stateReader.getReposWithOpenPRs());
     const knownRepos = new Set([
+      ...(this.stateReader.getReposWithClosedPRs?.() ?? []).filter(
+        (r) => !openPRRepos.has(r),
+      ),
       ...this.stateReader.getReposWithMergedPRs(),
       ...this.stateReader.getStarredRepos(),
     ]);
     for (const repo of knownRepos) {
       const score = this.stateReader.getRepoScore(repo);
-      if (score !== null && score <= threshold) {
+      if (score !== null && score < threshold) {
         lowScoring.push(repo);
       }
     }

@@ -1629,15 +1629,16 @@ describe("IssueDiscovery", () => {
       expect(candidates.length).toBeGreaterThanOrEqual(1);
     });
 
-    it("filterIssues does not treat a repo known only through an open PR as low-scoring, even at or below the threshold", async () => {
-      // One PR closed without merge plus a new open PR can score a repo at
+    it("filterIssues does not treat a repo known only through an open PR as low-scoring, even below the threshold", async () => {
+      // PRs closed without merge plus a new open PR can score a repo below
       // the threshold; adding open-PR repos to the low-scoring set removed
       // the repo the user is contributing to from every phase.
       const discovery = makeDiscovery(
         {
           getReposWithOpenPRs: vi.fn(() => ["org/open"]),
+          getReposWithClosedPRs: vi.fn(() => ["org/open"]),
           getRepoScore: vi.fn((repo: string) =>
-            repo === "org/open" ? 2 : null,
+            repo === "org/open" ? 1 : null,
           ),
         },
         { minRepoScoreThreshold: 2 },
@@ -1647,8 +1648,8 @@ describe("IssueDiscovery", () => {
         "No issue candidates found",
       );
 
-      // Low-scoring repos are derived from the merged and starred lists only;
-      // the Phase 0 filter lets the open-PR repo's issue through.
+      // A repo with an open PR is not derived as low-scoring from its closed
+      // ones; the Phase 0 filter lets the open-PR repo's issue through.
       const filterIssuesPhase0 = mockFetchWarmRepoCandidates.mock
         .calls[0]![4] as (items: GitHubSearchItem[]) => GitHubSearchItem[];
       const item: GitHubSearchItem = {
@@ -1659,33 +1660,46 @@ describe("IssueDiscovery", () => {
       expect(filterIssuesPhase0([item])).toEqual([item]);
     });
 
-    it("filterIssues still excludes a low-scoring repo known through a merged PR", async () => {
-      const discovery = makeDiscovery(
-        {
-          getReposWithMergedPRs: vi.fn(() => ["org/low"]),
-          getRepoScore: vi.fn((repo: string) =>
-            repo === "org/low" ? 2 : null,
-          ),
-        },
-        { minRepoScoreThreshold: 2 },
-      );
-
-      await expect(discovery.searchIssues({ maxResults: 5 })).rejects.toThrow(
-        "No issue candidates found",
-      );
-
-      const filterIssuesPhase0 = mockFetchWarmRepoCandidates.mock
-        .calls[0]![4] as (items: GitHubSearchItem[]) => GitHubSearchItem[];
-      expect(
-        filterIssuesPhase0([
+    it.each([
+      ["a merged PR", 1, "getReposWithMergedPRs", 0],
+      ["PRs closed without merge (#431)", 1, "getReposWithClosedPRs", 0],
+      [
+        "a merged PR, when it scores the threshold itself",
+        2,
+        "getReposWithMergedPRs",
+        1,
+      ],
+    ] as const)(
+      "filterIssues on a repo known through %s, score %i",
+      async (_, score, list, kept) => {
+        const discovery = makeDiscovery(
           {
-            html_url: "https://github.com/org/low/issues/1",
-            repository_url: "https://api.github.com/repos/org/low",
-            updated_at: "2026-03-01T00:00:00Z",
+            [list]: vi.fn(() => ["org/low"]),
+            getReposWithOpenPRs: vi.fn(() => ["org/other"]),
+            getRepoScore: vi.fn((repo: string) =>
+              repo === "org/low" ? score : null,
+            ),
           },
-        ]),
-      ).toEqual([]);
-    });
+          { minRepoScoreThreshold: 2 },
+        );
+
+        await expect(discovery.searchIssues({ maxResults: 5 })).rejects.toThrow(
+          "No issue candidates found",
+        );
+
+        const filterIssuesPhase0 = mockFetchWarmRepoCandidates.mock
+          .calls[0]![4] as (items: GitHubSearchItem[]) => GitHubSearchItem[];
+        expect(
+          filterIssuesPhase0([
+            {
+              html_url: "https://github.com/org/low/issues/1",
+              repository_url: "https://api.github.com/repos/org/low",
+              updated_at: "2026-03-01T00:00:00Z",
+            },
+          ]),
+        ).toHaveLength(kept);
+      },
+    );
   });
 
   describe("searchIssues — complexIssues filter", () => {

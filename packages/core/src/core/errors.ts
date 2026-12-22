@@ -134,14 +134,11 @@ export function resolveErrorCode(err: unknown): ErrorCode {
   if (err instanceof ConfigurationError) return "CONFIGURATION";
   if (err instanceof ValidationError) return "VALIDATION";
 
-  const status = getHttpStatusCode(err);
-  if (status === 401) return "AUTH_REQUIRED";
-  if (status === 403) {
-    // Single source of truth for the 403 rate-limit/abuse classification
-    return isRateLimitError(err) ? "RATE_LIMITED" : "AUTH_REQUIRED";
-  }
-  if (status === 404) return "NOT_FOUND";
-  if (status === 429) return "RATE_LIMITED";
+  // isRateLimitError and isAuthError are the only classifiers; checking the
+  // status here as well missed GraphQL limits, which arrive as HTTP 200 (#431).
+  if (isRateLimitError(err)) return "RATE_LIMITED";
+  if (isAuthError(err)) return "AUTH_REQUIRED";
+  if (getHttpStatusCode(err) === 404) return "NOT_FOUND";
 
   const msg = errorMessage(err).toLowerCase();
   if (
