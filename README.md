@@ -135,7 +135,7 @@ Every issue candidate goes through 6 parallel checks:
 | Check | What it detects | Method |
 |-------|----------------|--------|
 | Existing PRs | A PR closes the issue, or an open PR in the repo mentions it | Closing references and issue timeline |
-| Claimed | Assigned to someone else, or "I'm working on this" in comments | Assignees, comment text scanning |
+| Claimed | Assigned to someone else, or "I'm working on this" in comments. A claim over 90 days old with no assignee and no open PR passes with a note | Assignees, comment text scanning |
 | Project health | Is the repo active and maintained? | Commit history, stars, forks |
 | Clear requirements | Can you actually implement this? | Body analysis (steps, code blocks) |
 | Contribution guidelines | Branch naming, test framework, CLA | GitHub's contribution guide lookup (any extension, organisation default) |

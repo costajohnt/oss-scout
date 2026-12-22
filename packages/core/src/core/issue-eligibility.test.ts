@@ -966,6 +966,32 @@ describe("checkNotClaimed", () => {
     },
   );
 
+  it("lets an old claim lapse, judged by the newest one (#448)", async () => {
+    const check = (...ages: number[]) =>
+      checkNotClaimed(
+        makeCommentsOctokit(
+          vi.fn().mockResolvedValue({
+            data: ages.map((days) => ({
+              body: "I'll take this",
+              created_at: new Date(
+                Date.now() - days * 86_400_000,
+              ).toISOString(),
+            })),
+          }),
+        ),
+        "owner",
+        "repo",
+        1,
+        ages.length,
+      );
+    expect(await check(400, 200)).toEqual({
+      passed: true,
+      staleClaimDays: 200,
+    });
+    expect(await check(400, 10)).toEqual({ passed: false });
+    expect(await check(90)).toEqual({ passed: false });
+  });
+
   it("returns passed:true when comments are normal discussion", async () => {
     const octokit = makeCommentsOctokit(
       vi.fn().mockResolvedValue({

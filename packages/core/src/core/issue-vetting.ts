@@ -16,7 +16,6 @@ import {
   type IssueCandidate,
   type ProjectCategory,
   type ProjectHealth,
-  type CheckResult,
   type ScoutPreferences,
   type ScoutState,
   type MergedPRRecord,
@@ -42,6 +41,7 @@ import {
   checkUserMergedPRsInRepo,
   analyzeRequirements,
   bodyClaimsIssue,
+  type ClaimCheckResult,
 } from "./issue-eligibility.js";
 import {
   checkProjectHealth,
@@ -260,6 +260,8 @@ export interface RecommendationInput {
   existingPRReason?: string;
   claimInconclusive: boolean;
   claimReason?: string;
+  /** Age in days of a lapsed claim: passes, with a note to ask first (#448). */
+  staleClaimDays?: number;
   mergedCountInconclusive: boolean;
   /** An AI-policy probe failed, so "no policy found" proves nothing (#416). */
   aiPolicyInconclusive?: boolean;
@@ -342,6 +344,10 @@ export function deriveRecommendation(
             : "Existing PR found for this issue",
     );
   if (!input.notClaimed) notes.push("Issue appears to be claimed by someone");
+  else if (input.staleClaimDays !== undefined)
+    notes.push(
+      `Claimed ${Math.round(input.staleClaimDays / 30)} months ago, no open PR; ask first`,
+    );
   if (input.existingPRInconclusive) {
     notes.push(
       `Could not verify absence of existing PRs: ${input.existingPRReason || "API error"}`,
@@ -569,7 +575,7 @@ export class IssueVetter {
         username,
       }),
       assignedToOther
-        ? ({ passed: false } as CheckResult)
+        ? ({ passed: false } as ClaimCheckResult)
         : checkNotClaimed(
             this.octokit,
             owner,
@@ -604,7 +610,15 @@ export class IssueVetter {
     );
 
     const noExistingPR = existingPRCheck.passed;
-    const notClaimed = claimCheck.passed;
+    // An old claim lapses only when nothing came of it: with an open PR it
+    // still stands (#448). Assigned issues never get here as unclaimed.
+    const staleClaimDays = claimCheck.staleClaimDays;
+    const notClaimed =
+      claimCheck.passed &&
+      !(
+        staleClaimDays !== undefined &&
+        existingPRCheck.linkedPR?.state === "open"
+      );
 
     // Is the linked PR the user's own open PR (#166)? If so the issue is
     // "you're already on it", not competition. (`username` is read above.)
@@ -756,6 +770,7 @@ export class IssueVetter {
       existingPRReason: existingPRCheck.inconclusive
         ? existingPRCheck.reason
         : undefined,
+      staleClaimDays,
       claimInconclusive: !!claimCheck.inconclusive,
       claimReason: claimCheck.inconclusive ? claimCheck.reason : undefined,
       mergedCountInconclusive,

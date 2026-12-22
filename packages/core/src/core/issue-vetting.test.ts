@@ -565,6 +565,31 @@ describe("IssueVetter", () => {
       );
     });
 
+    it("approves past a lapsed claim with a note, unless a PR is open (#448)", async () => {
+      vi.mocked(checkNotClaimed).mockResolvedValue({
+        passed: true,
+        staleClaimDays: 210,
+      });
+      const lapsed = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(lapsed.recommendation).toBe("approve");
+      expect(lapsed.vettingResult.notes).toContain(
+        "Claimed 7 months ago, no open PR; ask first",
+      );
+
+      vi.mocked(checkNoExistingPR).mockResolvedValue({
+        passed: false,
+        linkedPR: {
+          number: 9,
+          author: "alice",
+          state: "open",
+          merged: false,
+          url: "https://github.com/owner/repo/pull/9",
+        },
+      });
+      const live = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(live.vettingResult.checks.notClaimed).toBe(false);
+    });
+
     it("rejects a pull request given as an issue URL (#439)", async () => {
       const octokit = makeMockOctokit();
       const get = vi.mocked(octokit.issues.get);

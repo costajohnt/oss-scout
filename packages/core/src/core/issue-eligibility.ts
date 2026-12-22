@@ -20,7 +20,7 @@ import {
 } from "./search-budget.js";
 import type { CheckResult, LinkedPR } from "./types.js";
 import { isLinkedPRStalled } from "./linked-pr.js";
-import { parseGitHubUrl } from "./utils.js";
+import { daysBetween, parseGitHubUrl } from "./utils.js";
 
 /**
  * Result of the existing-PR check, including metadata for the first linked PR
@@ -502,6 +502,17 @@ export async function checkUserMergedPRsInRepo(
   });
 }
 
+/** A claim older than this, with no assignee and no open PR, has lapsed. */
+const STALE_CLAIM_DAYS = 90;
+
+export type ClaimCheckResult = CheckResult & {
+  /**
+   * Age in days of the newest claim when it is over STALE_CLAIM_DAYS. The
+   * check passes: the caller decides, since it knows about assignees and PRs.
+   */
+  staleClaimDays?: number;
+};
+
 /**
  * Check whether an issue has been claimed by another contributor
  * by scanning recent comments for claim phrases. Comments by `username` are
@@ -515,7 +526,7 @@ export async function checkNotClaimed(
   issueNumber: number,
   commentCount: number,
   username = "",
-): Promise<CheckResult> {
+): Promise<ClaimCheckResult> {
   if (commentCount === 0) return { passed: true };
 
   try {
@@ -530,6 +541,7 @@ export async function checkNotClaimed(
 
     const recentComments: Array<{
       body?: string | null;
+      created_at?: string;
       user?: { login?: string; type?: string } | null;
     }> = [];
     for (const page of pagesToFetch) {
@@ -560,16 +572,23 @@ export async function checkNotClaimed(
     }
 
     const me = username.toLowerCase();
+    let newestClaimAge = Infinity;
     for (const comment of recentComments) {
       const login = comment.user?.login?.toLowerCase() ?? "";
       if (login !== "" && login === me) continue;
       if (comment.user?.type === "Bot" || login.endsWith("[bot]")) continue;
-      if (commentClaimsIssue(comment.body || "")) {
-        return { passed: false };
-      }
+      if (!commentClaimsIssue(comment.body || "")) continue;
+      // An undated claim counts as fresh.
+      const age = comment.created_at
+        ? daysBetween(new Date(comment.created_at))
+        : 0;
+      newestClaimAge = Math.min(newestClaimAge, age);
     }
+    if (newestClaimAge <= STALE_CLAIM_DAYS) return { passed: false };
 
-    return { passed: true };
+    return newestClaimAge === Infinity
+      ? { passed: true }
+      : { passed: true, staleClaimDays: newestClaimAge };
   } catch (error) {
     rethrowIfFatal(error);
     const errMsg = errorMessage(error);
