@@ -61,7 +61,11 @@ import {
   resetGraphQLSearchQueryCount,
 } from "./search-phases.js";
 import { fetchWarmRepoCandidates } from "./warm-repos.js";
-import { sweepStarredRepos } from "./starred-sweep.js";
+import {
+  holdCursors,
+  interleaveByRepo,
+  sweepStarredRepos,
+} from "./starred-sweep.js";
 import {
   fetchActivitySeedRepos,
   fetchDependencySeedRepos,
@@ -692,12 +696,17 @@ export class IssueDiscovery {
    */
   starredSweepCursors: Record<string, string> | null = null;
 
-  /** The unlabeled starred sweep (#378): list, prefilter, vet. */
+  /**
+   * The unlabeled starred sweep (#378): list, prefilter, vet. `found` holds
+   * the candidates of earlier phases: their issues are not vetted again and
+   * count towards the per-repo cap.
+   */
   private async runStarredSweep(
     repos: string[],
     cursors: Record<string, string>,
     wanted: number,
     filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
+    found: IssueCandidate[],
   ): Promise<PhaseResult> {
     info(
       MODULE,
@@ -710,33 +719,67 @@ export class IssueDiscovery {
       new Date(),
       this.budgetTracker,
     );
-    // shortcut: cursors advance for every swept issue, but only the first
-    // wanted * 2 survivors are vetted; the rest are not revisited. Persist the
-    // unvetted overflow if sweeps routinely exceed the vet budget.
-    this.starredSweepCursors = sweep.cursors;
-    const toVet = filterIssues(sweep.items).slice(0, wanted * 2);
+    const foundUrls = new Set(found.map((c) => c.issue.url));
+    const queue = interleaveByRepo(filterIssues(sweep.items)).filter(
+      (i) => !foundUrls.has(i.html_url),
+    );
+    // A cursor only moves past issues that were vetted or filtered out (#413);
+    // whatever is left in the queue is read again next run.
+    const saveCursors = (settledUrls: string[]): void => {
+      const settled = new Set(settledUrls);
+      this.starredSweepCursors = holdCursors(
+        sweep.cursors,
+        queue.filter((i) => !settled.has(i.html_url)),
+      );
+    };
+    saveCursors([]);
     info(
       MODULE,
-      `Starred sweep: ${sweep.items.length} raw, ${toVet.length} to vet`,
+      `Starred sweep: ${sweep.items.length} raw, ${queue.length} to vet`,
     );
-    if (toVet.length === 0) {
+    // Vetting right after a rate limit would only hit it again.
+    if (queue.length === 0 || sweep.rateLimitHit) {
       return {
         candidates: [],
         error: sweep.allFailed ? "All starred sweep batches failed" : null,
         rateLimitHit: sweep.rateLimitHit,
       };
     }
-    const { candidates, allFailed, rateLimitHit } =
-      await this.vetter.vetIssuesParallel(
-        toVet.map((i) => i.html_url),
-        wanted,
-        "starred",
-      );
-    return {
-      candidates,
-      error: allFailed ? "all vetting failed" : null,
-      rateLimitHit: rateLimitHit || sweep.rateLimitHit,
-    };
+    // Results past the per-repo cap would be dropped at the end of the search,
+    // so leave those issues for the next run instead of vetting them now.
+    const toVet = applyPerRepoCap(
+      [
+        ...found.filter(isViable).map((c) => ({ issue: c.issue })),
+        ...queue.map((i) => ({
+          issue: {
+            url: i.html_url,
+            repo: extractRepoFromUrl(i.repository_url) ?? "",
+          },
+        })),
+      ],
+      KNOWN_REPO_PER_REPO_CAP,
+    )
+      .map((c) => c.issue.url)
+      .filter((url) => !foundUrls.has(url));
+    try {
+      const { candidates, allFailed, rateLimitHit, settledUrls } =
+        await this.vetter.vetIssuesParallel(toVet, wanted, "starred");
+      saveCursors(settledUrls);
+      return {
+        candidates,
+        error: allFailed ? "all vetting failed" : null,
+        rateLimitHit,
+      };
+    } catch (error) {
+      if (getHttpStatusCode(error) === 401) throw error;
+      const errMsg = errorMessage(error);
+      warn(MODULE, `Error vetting starred sweep issues: ${errMsg}`);
+      return {
+        candidates: [],
+        error: errMsg,
+        rateLimitHit: isRateLimitError(error),
+      };
+    }
   }
 
   /**
@@ -872,7 +915,12 @@ export class IssueDiscovery {
     // candidates, records its error under a stable key, and flips the
     // rate-limit flag the same way; only the key and the result differ.
     const recordPhaseResult = (key: string, result: PhaseResult): void => {
-      allCandidates.push(...result.candidates);
+      // Two phases can cover the same repo, and an issue listed twice would
+      // take both of that repo's slots (#413).
+      const seen = new Set(allCandidates.map((c) => c.issue.url));
+      allCandidates.push(
+        ...result.candidates.filter((c) => !seen.has(c.issue.url)),
+      );
       phaseErrors[key] = result.error;
       if (result.rateLimitHit) rateLimitHitDuringSearch = true;
     };
@@ -1116,6 +1164,7 @@ export class IssueDiscovery {
               options.starredSweep.cursors,
               wanted - found,
               filterIssues,
+              allCandidates,
             ),
           );
         }

@@ -13,7 +13,7 @@ import { errorMessage, getHttpStatusCode, isRateLimitError } from "./errors.js";
 import type { GitHubSearchItem } from "./issue-filtering.js";
 import { warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
-import { searchIssuesGraphQLFirst } from "./search-phases.js";
+import { interleaveArrays, searchIssuesGraphQLFirst } from "./search-phases.js";
 import { extractRepoFromUrl } from "./utils.js";
 
 const MODULE = "starred-sweep";
@@ -50,9 +50,60 @@ export function hasNoiseLabel(item: GitHubSearchItem): boolean {
   );
 }
 
+/** Creation time in ms; NaN when the source omitted it. */
+const createdMs = (item: GitHubSearchItem): number =>
+  Date.parse(String(item.created_at ?? ""));
+
+/**
+ * Vetting order for swept issues: one issue per repo per round, newest first,
+ * with the repo that has the newest issue leading. Taking them in read order
+ * instead gave the whole vet budget to the first few repos of the star list.
+ */
+export function interleaveByRepo(
+  items: GitHubSearchItem[],
+): GitHubSearchItem[] {
+  const byRepo = new Map<string, GitHubSearchItem[]>();
+  const newestFirst = [...items].sort(
+    (a, b) => (createdMs(b) || 0) - (createdMs(a) || 0),
+  );
+  for (const item of newestFirst) {
+    const queue = byRepo.get(item.repository_url);
+    if (queue) queue.push(item);
+    else byRepo.set(item.repository_url, [item]);
+  }
+  return interleaveArrays([...byRepo.values()]);
+}
+
+/**
+ * Move cursors back to just before the oldest issue in `unhandled` for each
+ * repo, so the next sweep reads those issues again. Issues of the same repo
+ * that were handled come back too; the caller's skip and recently-surfaced
+ * lists drop them.
+ */
+export function holdCursors(
+  cursors: Record<string, string>,
+  unhandled: GitHubSearchItem[],
+): Record<string, string> {
+  const held = { ...cursors };
+  for (const item of unhandled) {
+    const repo = extractRepoFromUrl(item.repository_url);
+    // GitHub timestamps have second precision and the query is `created:>`.
+    const before = createdMs(item) - 1000;
+    if (!repo || !held[repo] || Number.isNaN(before)) continue;
+    if (before < Date.parse(held[repo])) {
+      held[repo] = new Date(before).toISOString();
+    }
+  }
+  return held;
+}
+
 export interface StarredSweepResult {
   items: GitHubSearchItem[];
-  /** Updated per-repo cursors (ISO timestamps); failed batches keep their old value. */
+  /**
+   * Per-repo cursors (ISO timestamps) past every issue read; failed batches
+   * keep their old value. Callers that do not handle every item must pass the
+   * rest to {@link holdCursors} before persisting them.
+   */
   cursors: Record<string, string>;
   rateLimitHit: boolean;
   allFailed: boolean;
@@ -102,7 +153,7 @@ export async function sweepStarredRepos(
       let newest = NaN;
       for (const item of res.items) {
         // NaN when the source omitted it: the item is kept, the cursor ignores it.
-        const created = Date.parse(String(item.created_at ?? ""));
+        const created = createdMs(item);
         if (!Number.isNaN(created) && !(created <= newest)) newest = created;
         const repo = extractRepoFromUrl(item.repository_url);
         if (!repo || created <= Date.parse(sinceOf(repo))) continue;

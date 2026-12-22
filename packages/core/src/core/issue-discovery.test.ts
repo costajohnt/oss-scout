@@ -135,12 +135,11 @@ const mockFetchIssuesFromMaintainedRepos = vi
 
 let mockGraphqlSearchQueryCount = 0;
 
-vi.mock("./search-phases.js", () => ({
-  KNOWN_REPO_PER_REPO_CAP: 2,
+vi.mock("./search-phases.js", async (importActual) => ({
+  ...(await importActual<typeof import("./search-phases.js")>()),
   buildEffectiveLabels: vi.fn((_scopes: string[], labels: string[]) =>
     labels.length > 0 ? labels : ["good first issue"],
   ),
-  interleaveArrays: vi.fn((arrays: unknown[][]) => arrays.flat()),
   fetchIssuesFromKnownRepos: (...args: unknown[]) =>
     mockFetchIssuesFromKnownRepos(...args),
   searchAcrossLanguagesAndLabels: (...args: unknown[]) =>
@@ -2231,6 +2230,153 @@ describe("IssueDiscovery", () => {
 
       expect(candidates).toHaveLength(3);
       expect(candidates.every((c) => c.recommendation !== "skip")).toBe(true);
+    });
+  });
+
+  describe("searchIssues — starred sweep (#413)", () => {
+    const LAST_SWEEP = "2026-12-01T00:00:00.000Z";
+    const sweptItem = (repo: string, n: number, day: number) => ({
+      html_url: `https://github.com/${repo}/issues/${n}`,
+      repository_url: `https://api.github.com/repos/${repo}`,
+      updated_at: "2026-12-10T00:00:00Z",
+      created_at: `2026-12-${String(day).padStart(2, "0")}T00:00:00Z`,
+    });
+    const rateLimited = () =>
+      Object.assign(new Error("API rate limit exceeded"), { status: 403 });
+
+    /** A run whose merged phase finds one candidate before the sweep. */
+    function setup(starred: string[]) {
+      mockFetchWarmRepoCandidates.mockResolvedValue({
+        candidates: [makeCandidate("org/merged", "merged_pr")],
+        allReposFailed: false,
+        rateLimitHit: false,
+        vetError: null,
+      });
+      const discovery = makeDiscovery({
+        getReposWithMergedPRs: vi.fn(() => ["org/merged"]),
+        getStarredRepos: vi.fn(() => starred),
+      });
+      const vet = (
+        discovery as unknown as {
+          vetter: { vetIssuesParallel: ReturnType<typeof vi.fn> };
+        }
+      ).vetter.vetIssuesParallel;
+      const run = () =>
+        discovery.searchIssues({
+          maxResults: 10,
+          strategies: ["merged", "starred"],
+          full: true,
+          starredSweep: {
+            cursors: Object.fromEntries(starred.map((r) => [r, LAST_SWEEP])),
+          },
+        });
+      return { discovery, vet, run };
+    }
+
+    it("keeps earlier results and skips vetting when the sweep is rate limited", async () => {
+      const starred = Array.from({ length: 6 }, (_, i) => `star/r${i}`);
+      const { discovery, vet, run } = setup(starred);
+      mockSearchIssuesGraphQLFirst
+        .mockResolvedValueOnce({
+          total_count: 1,
+          items: [sweptItem("star/r0", 1, 5)],
+        })
+        .mockRejectedValueOnce(rateLimited());
+
+      const { candidates } = await run();
+
+      expect(candidates.map((c) => c.issue.repo)).toEqual(["org/merged"]);
+      expect(discovery.rateLimitWarning).toContain("rate limits");
+      expect(vet).not.toHaveBeenCalled();
+      // r0's issue was read but not vetted; r5 was never read.
+      expect(discovery.starredSweepCursors).toMatchObject({
+        "star/r0": "2026-12-04T23:59:59.000Z",
+        "star/r5": LAST_SWEEP,
+      });
+    });
+
+    it("keeps earlier results when vetting swept issues hits the rate limit, and rethrows a 401", async () => {
+      const { discovery, vet, run } = setup(["star/a"]);
+      mockSearchIssuesGraphQLFirst.mockResolvedValue({
+        total_count: 1,
+        items: [sweptItem("star/a", 1, 5)],
+      });
+      vet.mockRejectedValueOnce(rateLimited());
+
+      const { candidates } = await run();
+      expect(candidates.map((c) => c.issue.repo)).toEqual(["org/merged"]);
+      expect(discovery.rateLimitWarning).toContain("rate limits");
+      expect(discovery.starredSweepCursors!["star/a"]).toBe(
+        "2026-12-04T23:59:59.000Z",
+      );
+
+      vet.mockRejectedValueOnce(
+        Object.assign(new Error("Unauthorized"), { status: 401 }),
+      );
+      await expect(run()).rejects.toThrow("Unauthorized");
+    });
+
+    it("vets repos in turn, newest first, and moves a cursor only past settled issues", async () => {
+      const { discovery, vet, run } = setup(["star/a", "star/b"]);
+      mockSearchIssuesGraphQLFirst.mockResolvedValue({
+        total_count: 4,
+        items: [
+          sweptItem("star/a", 1, 3),
+          sweptItem("star/a", 2, 4),
+          sweptItem("star/a", 3, 6),
+          sweptItem("star/b", 1, 5),
+        ],
+      });
+      const url = (repo: string, n: number) =>
+        `https://github.com/${repo}/issues/${n}`;
+      vet.mockResolvedValueOnce({
+        candidates: [makeCandidate("star/b", "starred")],
+        allFailed: false,
+        rateLimitHit: false,
+        settledUrls: [url("star/a", 3), url("star/b", 1)],
+      });
+
+      await run();
+
+      expect((vet.mock.calls[0]![0] as string[]).slice(0, 2)).toEqual([
+        url("star/a", 3),
+        url("star/b", 1),
+      ]);
+      const cursors = discovery.starredSweepCursors!;
+      expect(cursors["star/a"]).toBe("2026-12-02T23:59:59.000Z");
+      expect(Date.parse(cursors["star/b"]!)).toBeGreaterThan(
+        Date.parse("2026-12-05T00:00:00Z"),
+      );
+    });
+
+    it("does not vet or return an issue the labeled pass already found", async () => {
+      const { vet, run } = setup(["star/a"]);
+      mockFetchIssuesFromKnownRepos.mockResolvedValue({
+        candidates: [makeCandidate("star/a", "starred")],
+        allReposFailed: false,
+        rateLimitHit: false,
+      });
+      mockSearchIssuesGraphQLFirst.mockResolvedValue({
+        total_count: 2,
+        items: [sweptItem("star/a", 1, 5), sweptItem("star/a", 2, 5)],
+      });
+
+      await run();
+
+      expect(vet.mock.calls[0]![0]).toEqual([
+        "https://github.com/star/a/issues/2",
+      ]);
+    });
+
+    it("returns an issue found by two phases once", async () => {
+      const { run } = setup(["star/a"]);
+      mockFetchIssuesFromKnownRepos.mockResolvedValue({
+        candidates: [makeCandidate("org/merged", "starred")],
+        allReposFailed: false,
+        rateLimitHit: false,
+      });
+      const { candidates } = await run();
+      expect(candidates).toHaveLength(1);
     });
   });
 

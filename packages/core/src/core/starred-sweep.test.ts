@@ -2,7 +2,12 @@ import { describe, it, expect, vi } from "vitest";
 import type { Octokit } from "@octokit/rest";
 import type { SearchBudgetTracker } from "./search-budget.js";
 import type { GitHubSearchItem } from "./issue-filtering.js";
-import { sweepStarredRepos, hasNoiseLabel } from "./starred-sweep.js";
+import {
+  hasNoiseLabel,
+  holdCursors,
+  interleaveByRepo,
+  sweepStarredRepos,
+} from "./starred-sweep.js";
 
 vi.mock("./logger.js", () => ({ warn: vi.fn() }));
 
@@ -104,6 +109,37 @@ describe("sweepStarredRepos", () => {
     expect(res.cursors).toEqual(cursors);
     expect(res.allFailed).toBe(true);
     expect(res.items).toEqual([]);
+  });
+});
+
+describe("interleaveByRepo", () => {
+  it("takes one issue per repo per round, newest first", () => {
+    const items = [
+      item("a/1", 1, "2026-12-01T00:00:00Z"),
+      item("a/1", 2, "2026-12-02T00:00:00Z"),
+      item("a/1", 3, "2026-12-03T00:00:00Z"),
+      item("b/2", 1, "2026-12-05T00:00:00Z"),
+      item("c/3", 1, "2026-12-01T12:00:00Z"),
+    ];
+    expect(interleaveByRepo(items).map((i) => i.html_url.slice(19))).toEqual([
+      "b/2/issues/1",
+      "a/1/issues/3",
+      "c/3/issues/1",
+      "a/1/issues/2",
+      "a/1/issues/1",
+    ]);
+  });
+});
+
+describe("holdCursors", () => {
+  it("moves a cursor back before the oldest unhandled issue of its repo only", () => {
+    const now = NOW.toISOString();
+    expect(
+      holdCursors({ "a/1": now, "b/2": now }, [
+        item("a/1", 2, "2026-12-03T00:00:00Z"),
+        item("a/1", 1, "2026-12-01T00:00:00Z"),
+      ]),
+    ).toEqual({ "a/1": "2026-11-30T23:59:59.000Z", "b/2": now });
   });
 });
 
