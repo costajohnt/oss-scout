@@ -74,10 +74,11 @@ runs:
         npx -y "$PKG" bootstrap || echo "bootstrap skipped (limited token scope)"
         # --full: runners start with no saved state, so the default rotation
         # would run the first strategy every time.
-        # A search that finds nothing exits non-zero; that is an empty digest,
-        # any other failure still fails the job.
+        # A search that finds nothing exits non-zero; that is an empty digest.
+        # When a phase failed, the message has details before "Try adjusting",
+        # and the job still fails.
         if ! out=$(npx -y "$PKG" search "$SCOUT_MAX_RESULTS" --strategy "$SCOUT_STRATEGY" --full --json); then
-          if jq -e '.error | startswith("No issue candidates found")' <<<"$out" >/dev/null 2>&1; then
+          if jq -e '.error | startswith("No issue candidates found across all search phases. Try adjusting")' <<<"$out" >/dev/null 2>&1; then
             echo "No candidates found; posting an empty digest."
           else
             echo "$out" >&2

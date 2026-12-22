@@ -460,7 +460,7 @@ export function registerTools(server: McpServer, scout: OssScout): void {
             content: [
               {
                 type: "text",
-                text: `Refused: this would remove ${removed.join(", ")} from aiPolicyBlocklist. Use "+owner/repo" to add entries; removing them needs the CLI: oss-scout config set aiPolicyBlocklist -- "-owner/repo"`,
+                text: `Refused: this would remove ${removed.join(", ")} from aiPolicyBlocklist. Use "+owner/repo" to add entries. Only the user can remove one, with the oss-scout CLI.`,
               },
             ],
             isError: true,

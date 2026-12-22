@@ -34,6 +34,9 @@ jobs:
       # documented exception, and needs no long-lived token.
       - name: Run CI on the release PR
         if: steps.release.outputs.prs_created == 'true'
+        # The publish jobs need this job, and a release is not repeated.
+        continue-on-error: true
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_PRS: ${{ steps.release.outputs.prs }}

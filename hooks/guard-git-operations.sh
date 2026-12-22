@@ -21,8 +21,14 @@ if [ -z "$command" ]; then
   exit 0
 fi
 
+case "$command" in
+  *push* | *rebase*) ;;
+  *) exit 0 ;;
+esac
+
 # One line per push/rebase in the command; see git-ops.awk for the rules.
-ops=$(printf '%s\n' "$command" | awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk")
+# A failure here must not surface: exit 2 would block the user's command.
+ops=$(printf '%s\n' "$command" | LC_ALL=C awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk" 2>/dev/null) || ops=""
 
 # Block a force push without a lease. --force and +refspec override
 # --force-with-lease, so a command with both is blocked too.

@@ -39,7 +39,7 @@ fi
 
 # Only trigger on git push (skip force pushes — guard-git-operations.sh handles those)
 # and pushes from another directory, which this hook would not format.
-ops=$(printf '%s\n' "$command" | awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk" 2>/dev/null)
+ops=$(printf '%s\n' "$command" | LC_ALL=C awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk" 2>/dev/null)
 if ! grep -qx push <<<"$ops" || grep -qxE 'force|lease' <<<"$ops"; then
   exit 0
 fi

@@ -93,10 +93,40 @@ describe("guard-git-operations.sh (#432)", () => {
     ["git rebase --continue", undefined],
     ["git rebase --skip", undefined],
     ["echo git push --force", undefined],
+    ['out="$(git push --force origin x 2>&1)"', "deny"],
+    ["echo `git push -f`", "deny"],
+    ["git push --force>/dev/null 2>&1", "deny"],
+    ["git push origin x 2>&1 --force", "deny"],
+    ["2>/dev/null git push -f", "deny"],
+    ["timeout 60 git push --force", "deny"],
+    ["env -u X git push --force", "deny"],
+    ["sudo -u me git push -f", "deny"],
+    ["sudo -n git push -f", "deny"],
+    ["echo x | xargs git push -f", "deny"],
+    ["# don't\ngit push -f\n# don't", "deny"],
+    ["cat >a <<EOF\nit's\nEOF\ngit push -f\ncat >b <<EOF\nit's\nEOF", "deny"],
+    ["cat <<-'E' && git push -f\n\tx\n\tE", "deny"],
+    ["echo $((1<<2))\ngit push -f", "deny"],
+    ["cat <<<x\ngit push -f", "deny"],
+    ["echo 😀; git push -f é", "deny"],
+    ["git push origin café", undefined],
+    ["cat > doc.md <<'EOF'\ngit push --force\ngit rebase main\nEOF", undefined],
+    ["git push origin main # not --force", undefined],
+    [
+      "git commit -m \"$(cat <<'EOF'\nfix: don't git push --force → x\n\ngit rebase main\nEOF\n)\" && git push",
+      undefined,
+    ],
+    ["gh pr comment 1 --body-file - <<EOF\ndon't push → x\nEOF", undefined],
+    ["git push > +log", undefined],
   ])("%j -> %s", (command, decision) => {
     expect(runHook(GUARD, command).decision).toBe(decision);
   });
 });
+
+it("the guard reads a very long command in time (#432)", () => {
+  const long = `echo '${"é x ".repeat(100_000)}'\ngit push -f`;
+  expect(runHook(GUARD, long).decision).toBe("deny");
+}, 5000);
 
 describe("auto-format-before-push.sh (#404)", () => {
   it("nudges about opting in without deciding on the command", () => {
