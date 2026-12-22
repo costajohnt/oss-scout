@@ -26,7 +26,7 @@ import {
   getSearchBudgetTracker,
   type SearchBudgetTracker,
 } from "./search-budget.js";
-import { graphqlSearchIssues } from "./issue-graphql.js";
+import { graphqlSearchIssues, graphqlSearchRepos } from "./issue-graphql.js";
 
 const MODULE = "search-phases";
 
@@ -233,6 +233,60 @@ export async function searchIssuesGraphQLFirst(
     `GraphQL broad search unavailable; falling back to REST search API`,
   );
   return cachedSearchIssues(octokit, params, tracker);
+}
+
+/** A repo pushed longer ago than this is not actively maintained. */
+export const MAINTAINED_PUSHED_DAYS = 30;
+
+/** Repository searches sent in one GraphQL query. */
+const REPO_SEARCHES_PER_QUERY = 10;
+
+/**
+ * Public repos pushed recently with at least `minStars`, most recently updated
+ * first: one repository search per topic, the topics taking turns (GitHub ANDs
+ * repeated `topic:` qualifiers and rejects OR between qualifiers). Without
+ * topics, one search over everything `langQuery` matches. Returns at least
+ * `wanted` names when GitHub has that many.
+ *
+ * `topic:`, `pushed:` and `stars:` only work in repository search. In an issue
+ * search GitHub matches them as plain text (#435, #331).
+ *
+ * Costs GraphQL points, not REST Search quota. There is no REST fallback: the
+ * issues of the repos are listed over GraphQL as well.
+ */
+export async function searchMaintainedRepos(
+  octokit: Octokit,
+  topics: string[],
+  langQuery: string,
+  minStars: number,
+  wanted: number,
+): Promise<string[]> {
+  const pushedSince = new Date(Date.now() - MAINTAINED_PUSHED_DAYS * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  const queries = (topics.length > 0 ? topics : [""]).map((topic) =>
+    [
+      topic && `topic:${topic}`,
+      langQuery,
+      `stars:>=${minStars} pushed:>=${pushedSince} archived:false is:public sort:updated-desc`,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
+  const first = Math.max(10, Math.ceil(wanted / queries.length));
+  const perTopic: string[][] = [];
+  for (let i = 0; i < queries.length; i += REPO_SEARCHES_PER_QUERY) {
+    if (i > 0) await sleep(GRAPHQL_INTER_QUERY_DELAY_MS);
+    graphqlSearchQueryCount++;
+    perTopic.push(
+      ...(await graphqlSearchRepos(
+        octokit,
+        queries.slice(i, i + REPO_SEARCHES_PER_QUERY),
+        first,
+      )),
+    );
+  }
+  return [...new Set(interleaveArrays(perTopic))];
 }
 
 // ── Search infrastructure ──

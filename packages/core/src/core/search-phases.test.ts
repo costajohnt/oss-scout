@@ -73,8 +73,10 @@ vi.mock("./issue-vetting.js", () => ({
 }));
 
 const mockGraphqlSearchIssues = vi.fn();
+const mockGraphqlSearchRepos = vi.fn();
 vi.mock("./issue-graphql.js", () => ({
   graphqlSearchIssues: (...args: unknown[]) => mockGraphqlSearchIssues(...args),
+  graphqlSearchRepos: (...args: unknown[]) => mockGraphqlSearchRepos(...args),
 }));
 
 import {
@@ -84,6 +86,7 @@ import {
   searchIssuesGraphQLFirst,
   getGraphQLSearchQueryCount,
   resetGraphQLSearchQueryCount,
+  searchMaintainedRepos,
   searchWithChunkedLabels,
   searchAcrossLanguagesAndLabels,
   buildLanguageVariants,
@@ -1467,5 +1470,57 @@ describe("searchAcrossLanguagesAndLabels", () => {
       ).mock.calls[0][0];
       expect(call.q).toContain("language:typescript");
     });
+  });
+});
+
+describe("searchMaintainedRepos (#435)", () => {
+  const octokit = {} as Octokit;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetGraphQLSearchQueryCount();
+  });
+
+  it("searches every topic, ten per query, and lets the topics take turns", async () => {
+    const topics = Array.from({ length: 12 }, (_, i) => `t${i}`);
+    mockGraphqlSearchRepos.mockImplementation(
+      async (_o: unknown, queries: string[]) =>
+        queries.map((q) => {
+          const topic = q.match(/topic:(\S+)/)![1];
+          return [`${topic}/first`, "shared/repo", `${topic}/second`];
+        }),
+    );
+
+    const repos = await searchMaintainedRepos(
+      octokit,
+      topics,
+      "language:go",
+      70,
+      40,
+    );
+
+    const queries = mockGraphqlSearchRepos.mock.calls.flatMap(
+      (c) => c[1] as string[],
+    );
+    expect(queries).toHaveLength(12);
+    expect(queries[0]).toMatch(
+      /^topic:t0 language:go stars:>=70 pushed:>=\d{4}-\d\d-\d\d archived:false is:public sort:updated-desc$/,
+    );
+    expect(repos.slice(0, 13)).toEqual([
+      ...topics.map((t) => `${t}/first`),
+      "shared/repo",
+    ]);
+    expect(repos).toHaveLength(25);
+    expect(mockGraphqlSearchRepos).toHaveBeenCalledTimes(2);
+    expect(getGraphQLSearchQueryCount()).toBe(2);
+  });
+
+  it("runs one search without a topic when no category is chosen", async () => {
+    mockGraphqlSearchRepos.mockResolvedValue([["a/b"]]);
+    expect(await searchMaintainedRepos(octokit, [], "", 0, 40)).toEqual([
+      "a/b",
+    ]);
+    const [, queries, first] = mockGraphqlSearchRepos.mock.calls[0]!;
+    expect(queries).toEqual([expect.stringMatching(/^stars:>=0 pushed:/)]);
+    expect(first).toBe(40);
   });
 });

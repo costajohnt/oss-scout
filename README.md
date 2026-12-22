@@ -101,7 +101,7 @@ oss-scout has five search strategies:
 | `orgs` | Orgs phase | Repos in your `preferredOrgs` | Explicit interest |
 | `starred` | Phase 1 | Your GitHub starred repos | Implicit interest |
 | `broad` | Phase 2 | General label/language filtered | Discovery |
-| `maintained` | Phase 3 | Actively maintained repos by topic | Exploration |
+| `maintained` | Phase 3 | Actively maintained repos: first ones near your work (your orgs, dependencies, languages, stars), then repos found by topic | Exploration |
 
 Each search runs **one** strategy, taking turns across runs (round-robin): the next search runs the next strategy in the table. That keeps a search to one strategy's worth of GitHub API calls while consecutive searches still cover every source. If the strategy whose turn it is finds nothing usable, the search moves on to the next one so it doesn't come back empty. Strategies with nothing to search (no `preferredOrgs`, no starred repos) are passed over.
 
@@ -249,7 +249,7 @@ oss-scout config reset                               # reset to defaults
 | `excludeOrgs` | string[] | [] | Orgs to never search |
 | `preferredOrgs` | string[] | [] | Orgs the `orgs` strategy searches (max 8 per query) |
 | `aiPolicyBlocklist` | string[] | matplotlib/matplotlib | Repos with anti-AI policies |
-| `projectCategories` | enum[] | [] | Topic filter: devtools, web-frameworks, etc. |
+| `projectCategories` | enum[] | [] | Topics the `maintained` strategy searches repos by when the repos near your work yield nothing: devtools, web-frameworks, etc. |
 | `defaultStrategy` | enum[] | all | Default search strategies: merged, orgs, starred, broad, maintained |
 | `interPhaseDelayMs` | number | 0 | Fixed pause before a search moves on to the next strategy. Off by default: the search budget tracker already paces calls against the 30/min limit |
 | `broadPhaseDelayMs` | number | 0 | Extra delay before the broad phase. Not used by `oss-scout search` since round-robin; applies only to library callers of `IssueDiscovery` that run every phase |

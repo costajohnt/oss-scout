@@ -52,7 +52,7 @@ import {
   buildEffectiveLabels,
   interleaveArrays,
   KNOWN_REPO_PER_REPO_CAP,
-  searchIssuesGraphQLFirst,
+  searchMaintainedRepos,
   filterVetAndScore,
   fetchIssuesFromKnownRepos,
   searchAcrossLanguagesAndLabels,
@@ -122,6 +122,12 @@ const PHASE0_MAX_REPOS = 200;
  */
 const STARRED_REPOS_PER_RUN = 10;
 const MAINTAINED_REPOS_PER_RUN = 15;
+
+/**
+ * Repos the maintained phase reads from repository search. Above the number of
+ * topics in category-mapping.ts, so every chosen topic is represented.
+ */
+const MAINTAINED_SEARCH_REPOS = 40;
 
 export { rotatingWindow };
 
@@ -461,8 +467,10 @@ async function runPhase2(
 }
 
 /**
- * Phase 3: Actively maintained repos (known repos first, Search API fallback).
- * `listingComplete` is false when some of the known repos were not read.
+ * Phase 3: Actively maintained repos. Reads the seed and starred repos first
+ * and looks for further repos (by topic, language, stars and recent push) only
+ * when those yield nothing viable. `listingComplete` is false when some of the
+ * seed and starred repos were not read.
  */
 async function runPhase3(
   octokit: Octokit,
@@ -477,18 +485,48 @@ async function runPhase3(
   starredRepos: string[],
   existingCandidates: IssueCandidate[],
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
-  tracker: SearchBudgetTracker,
   rotationOffset: number,
   seedSources: RepoSource[],
 ): Promise<PhaseResult & { listingComplete: boolean }> {
   info(MODULE, "Phase 3: Searching actively maintained repos...");
 
   const seenRepos = new Set(existingCandidates.map((c) => c.issue.repo));
+  const candidates: IssueCandidate[] = [];
+  let listingComplete = true;
+  let vetFailed = false;
+  let rateLimitHit = false;
 
-  // Step 1: list the health-gated seed repos (#379) and the starred window (no
-  // Search API quota used). Window the stable starred list, then filter:
-  // windowing the filtered list (whose length shifts with the candidates each
-  // run has found so far) can skip a repo for many runs (#324).
+  /** List, filter and vet the issues of `sources`; false when cut short. */
+  const listAndVet = async (
+    sources: RepoSource[],
+    label: string,
+  ): Promise<boolean> => {
+    const listed = await listMaintainedRepoIssues(
+      octokit,
+      sources,
+      minStars,
+      filterIssues,
+    );
+    const vetted = await filterVetAndScore(
+      vetter,
+      listed.items,
+      (items) => items, // filtered by the listing
+      [phase0RepoSet, seenRepos],
+      maxResults,
+      minStars,
+      label,
+    );
+    info(MODULE, `${label}: found ${vetted.candidates.length} candidates`);
+    candidates.push(...vetted.candidates);
+    vetFailed ||= vetted.allVetFailed;
+    rateLimitHit ||= vetted.rateLimitHit;
+    return listed.complete;
+  };
+
+  // Step 1: the health-gated seed repos (#379) and the starred window. Window
+  // the stable starred list, then filter: windowing the filtered list (whose
+  // length shifts with the candidates each run has found so far) can skip a
+  // repo for many runs (#324).
   const eligibleStarred = rotatingWindow(
     starredRepos,
     MAINTAINED_REPOS_PER_RUN,
@@ -504,131 +542,62 @@ async function runPhase3(
     })),
     { name: "starred window", repos: eligibleStarred },
   ];
-  let listingComplete = true;
-  // Skips found in step 1 are kept, but they don't stop the fallback (#437).
-  let skipped: IssueCandidate[] = [];
+  const known = new Set(sources.flatMap((s) => s.repos));
 
-  if (sources.some((s) => s.repos.length > 0)) {
-    const listed = await listMaintainedRepoIssues(
-      octokit,
-      sources,
-      minStars,
-      filterIssues,
-    );
-    listingComplete = listed.complete;
-
-    if (listed.items.length > 0) {
-      try {
-        const {
-          candidates,
-          allVetFailed,
-          rateLimitHit: vetRateLimitHit,
-        } = await filterVetAndScore(
-          vetter,
-          listed.items,
-          (items) => items, // filtered by the listing
-          [phase0RepoSet, seenRepos],
-          maxResults,
-          minStars,
-          "Phase 3 (known repos)",
-        );
-
-        if (candidates.some(isViable)) {
-          info(
-            MODULE,
-            `Found ${candidates.length} candidates from known maintained repos`,
-          );
-          return {
-            candidates,
-            error: allVetFailed ? "all vetting failed" : null,
-            rateLimitHit: vetRateLimitHit,
-            listingComplete,
-          };
-        }
-        skipped = candidates;
-      } catch (error) {
-        if (getHttpStatusCode(error) === 401) throw error;
-        warn(
-          MODULE,
-          `Phase 3 vetting failed, falling back to Search API:`,
-          errorMessage(error),
-        );
-      }
+  if (known.size > 0) {
+    try {
+      listingComplete = await listAndVet(sources, "Phase 3 (known repos)");
+    } catch (error) {
+      if (getHttpStatusCode(error) === 401) throw error;
+      warn(
+        MODULE,
+        `Phase 3 vetting failed, falling back to repository search:`,
+        errorMessage(error),
+      );
     }
   }
 
-  // Step 2: Fall back to Search API if the known repos didn't yield results
-  info(MODULE, "Phase 3: Falling back to Search API...");
-
-  const thirtyDaysAgo = new Date();
-  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-  const pushedSince = thirtyDaysAgo.toISOString().split("T")[0];
-  const categoryTopics = getTopicsForCategories(projectCategories);
-  const topicQuery =
-    categoryTopics.length > 0 ? `topic:${categoryTopics[0]}` : "";
-  // Drop `stars:>=` from the Search API query: combining it with `pushed:`
-  // causes GitHub's search backend to silently return 0 results even though
-  // each qualifier alone matches hundreds of issues (#331). The star threshold
-  // is already enforced by filterVetAndScore's STAR_FILTER after vetting, so
-  // removing it here is safe and restores the expected result set.
-  const phase3Query =
-    `is:issue is:open no:assignee ${langQuery} ${topicQuery} pushed:>=${pushedSince} archived:false`
-      .replace(/  +/g, " ")
-      .trim();
-
-  try {
-    const data = await searchIssuesGraphQLFirst(
-      octokit,
-      {
-        q: phase3Query,
-        sort: "updated",
-        order: "desc",
-        per_page: maxResults * 3,
-      },
-      tracker,
-    );
-
-    info(
-      MODULE,
-      `Found ${data.total_count} issues in maintained-repo search, processing top ${data.items.length}...`,
-    );
-
-    const {
-      candidates,
-      allVetFailed,
-      rateLimitHit: vetRateLimitHit,
-    } = await filterVetAndScore(
-      vetter,
-      data.items,
-      filterIssues,
-      [phase0RepoSet, excludedStarredSet, seenRepos],
-      maxResults,
-      minStars,
-      "Phase 3",
-    );
-
-    info(
-      MODULE,
-      `Found ${candidates.length} candidates from maintained-repo search`,
-    );
-
-    return {
-      candidates: [...candidates, ...skipped],
-      error: allVetFailed ? "all vetting failed" : null,
-      rateLimitHit: vetRateLimitHit,
-      listingComplete,
-    };
-  } catch (error) {
-    if (getHttpStatusCode(error) === 401) throw error;
-    const errMsg = errorMessage(error);
-    warn(MODULE, `Error in maintained-repo search: ${errMsg}`);
-    return {
-      candidates: skipped,
-      error: errMsg,
-      rateLimitHit: isRateLimitError(error),
-      listingComplete,
-    };
+  // Step 2: look for other repos. Skips from step 1 don't count (#437).
+  let error: string | null = null;
+  if (!candidates.some(isViable)) {
+    info(MODULE, "Phase 3: Looking for more repos with repository search...");
+    try {
+      const found = await searchMaintainedRepos(
+        octokit,
+        getTopicsForCategories(projectCategories),
+        langQuery,
+        minStars,
+        MAINTAINED_SEARCH_REPOS,
+      );
+      const repos = found
+        .filter(
+          (r) =>
+            !known.has(r) &&
+            !phase0RepoSet.has(r) &&
+            !excludedStarredSet.has(r) &&
+            !seenRepos.has(r),
+        )
+        .slice(0, MAINTAINED_SEARCH_REPOS);
+      if (repos.length > 0) {
+        await listAndVet(
+          [{ name: "repository search", repos }],
+          "Phase 3 (repository search)",
+        );
+      }
+    } catch (err) {
+      if (getHttpStatusCode(err) === 401) throw err;
+      error = errorMessage(err);
+      rateLimitHit ||= isRateLimitError(err);
+      warn(MODULE, `Error in maintained-repo search: ${error}`);
+    }
   }
+
+  return {
+    candidates,
+    error: error ?? (vetFailed ? "all vetting failed" : null),
+    rateLimitHit,
+    listingComplete,
+  };
 }
 
 // ── IssueDiscovery class ─────────────────────────────────────────────
@@ -1241,7 +1210,6 @@ export class IssueDiscovery {
           starredRepos,
           allCandidates,
           filterIssues,
-          tracker,
           repoRotation.maintained ?? 0,
           [
             { name: "org seeds", repos: orgSeeds.repos },

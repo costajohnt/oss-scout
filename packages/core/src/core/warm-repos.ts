@@ -23,7 +23,11 @@ import {
   type GitHubSearchItem,
 } from "./issue-filtering.js";
 import type { IssueVetter } from "./issue-vetting.js";
-import { interleaveArrays, KNOWN_REPO_PER_REPO_CAP } from "./search-phases.js";
+import {
+  interleaveArrays,
+  KNOWN_REPO_PER_REPO_CAP,
+  MAINTAINED_PUSHED_DAYS,
+} from "./search-phases.js";
 import type { IssueCandidate } from "./types.js";
 import { sleep } from "./utils.js";
 
@@ -417,9 +421,6 @@ function capVetsPerRepo(ranked: WarmIssue[]): WarmIssue[] {
     VET_PER_REPO,
   ).map((i) => i.item);
 }
-
-/** A repo pushed longer ago than this is not actively maintained. */
-const MAINTAINED_PUSHED_DAYS = 30;
 
 /** Repos the maintained phase reads, by where they came from. */
 export interface RepoSource {
