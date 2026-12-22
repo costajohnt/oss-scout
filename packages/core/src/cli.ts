@@ -106,7 +106,7 @@ program
         initialState: state,
       });
       const result = await bootstrapScout(scout, token);
-      saveLocalState(scout.getState());
+      scout.saveLocal();
 
       if (options.json) {
         console.log(formatJsonSuccess(result));

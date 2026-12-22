@@ -76,9 +76,9 @@ let tmpCounter = 0;
 /**
  * Save state to local file using atomic write (write to a unique tmp file,
  * then rename). A fixed ".tmp" path let two concurrent processes interleave
- * write/rename and crash one of them with ENOENT. The load-mutate-save cycle
- * is still last-writer-wins (no lock), but each save is now atomic and
- * crash-free on its own.
+ * write/rename and crash one of them with ENOENT. This replaces the whole
+ * file: after anything slower than a synchronous load-change-save, go through
+ * `OssScout.saveLocal()`, which merges first (#409).
  */
 export function saveLocalState(state: Readonly<ScoutState>): void {
   writeFileAtomic(getStatePath(), JSON.stringify(state, null, 2) + "\n");

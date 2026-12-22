@@ -90,6 +90,7 @@ describe("runFeatures", () => {
       features: featuresFn,
       getState: () => ({}),
       saveResults: vi.fn(),
+      saveLocal: vi.fn(),
       checkpoint: vi.fn().mockResolvedValue(true),
       getRepoScoreRecord: vi.fn().mockReturnValue(undefined),
     } as never);

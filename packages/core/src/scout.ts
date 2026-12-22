@@ -1122,6 +1122,23 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   }
 
   /**
+   * Save to ~/.oss-scout/state.json, first merging in what other processes
+   * wrote there since this scout loaded it. An MCP server runs for days (#294)
+   * and a full CLI search for minutes (#409), so writing the state as loaded
+   * would drop their changes. Throws when the file cannot be read or written.
+   *
+   * checkpoint() calls this in local mode. The CLI calls it directly, because
+   * its scouts also save locally in the other modes.
+   */
+  saveLocal(): void {
+    // ponytail: no lock. Load, merge and save run without yielding, so only a
+    // write by another process within those milliseconds is lost. Add a lock
+    // file if that ever shows up.
+    this.state = mergeStates(this.state, loadLocalState());
+    saveLocalState(this.state);
+  }
+
+  /**
    * Push pending changes to the persistence layer.
    * Pushes to gist if gist persistence is configured.
    */
@@ -1139,12 +1156,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       // claimed success while saving nothing (#116). A failed write keeps
       // the dirty flag and reports failure.
       try {
-        // Reload-and-merge before writing: a long-lived scout (the MCP
-        // server runs for days) would otherwise last-writer-wins clobber
-        // state.json changes made by the CLI since boot (#294). The
-        // tombstone-aware merge preserves both sides, mirroring gist mode.
-        this.state = mergeStates(this.state, loadLocalState());
-        saveLocalState(this.state);
+        this.saveLocal();
       } catch (err) {
         warn("scout", `State was not saved: ${errorMessage(err)}`);
         return false;
