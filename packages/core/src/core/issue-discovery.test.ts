@@ -1091,6 +1091,48 @@ describe("IssueDiscovery", () => {
       expect(await windowsRead()).toEqual({ starred: false, seedOrgs: false });
     });
 
+    describe("Phase 3: rate limits are reported as such (#439)", () => {
+      const run = async () => {
+        const discovery = makeDiscovery({
+          getStarredRepos: vi.fn(() => ["starred/repo"]),
+        });
+        const { candidates } = await discovery.searchIssues({
+          maxResults: 5,
+          strategies: ["maintained"],
+        });
+        expect(candidates).toEqual([]);
+        expect(discovery.rateLimitWarning).toContain("rate limits");
+      };
+
+      it("when listing the known repos hits the limit", async () => {
+        mockListMaintainedRepoIssues.mockResolvedValue({
+          ...listing([{} as GitHubSearchItem]),
+          complete: false,
+          rateLimitHit: true,
+        });
+        await run();
+        expect(mockFilterVetAndScore).not.toHaveBeenCalled();
+        expect(mockSearchMaintainedRepos).not.toHaveBeenCalled();
+      });
+
+      it("when vetting hits the limit", async () => {
+        mockFilterVetAndScore.mockRejectedValue(
+          Object.assign(new Error("slow down"), { status: 429 }),
+        );
+        await run();
+        expect(mockSearchMaintainedRepos).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ["org", mockFetchOrgSeedRepos],
+        ["dependency", mockFetchDependencySeedRepos],
+        ["activity", mockFetchActivitySeedRepos],
+      ])("when finding %s seeds hits the limit", async (_name, mock) => {
+        mock.mockResolvedValue(seeds([], true));
+        await run();
+      });
+    });
+
     describe("Phase 3: repository search (#435)", () => {
       const phase3 = (
         discovery: IssueDiscovery,

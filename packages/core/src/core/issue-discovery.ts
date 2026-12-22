@@ -519,6 +519,11 @@ async function runPhase3(
       minStars,
       filterIssues,
     );
+    // Vetting right after a rate limit would only hit it again.
+    if (listed.rateLimitHit) {
+      rateLimitHit = true;
+      return listed.complete;
+    }
     const vetted = await filterVetAndScore(
       vetter,
       listed.items,
@@ -555,23 +560,22 @@ async function runPhase3(
     { name: "starred window", repos: eligibleStarred },
   ];
   const known = new Set(sources.flatMap((s) => s.repos));
+  let error: string | null = null;
 
   if (known.size > 0) {
     try {
       listingComplete = await listAndVet(sources, "Phase 3 (known repos)");
-    } catch (error) {
-      if (getHttpStatusCode(error) === 401) throw error;
-      warn(
-        MODULE,
-        `Phase 3 vetting failed, falling back to repository search:`,
-        errorMessage(error),
-      );
+    } catch (err) {
+      if (getHttpStatusCode(err) === 401) throw err;
+      error = errorMessage(err);
+      rateLimitHit ||= isRateLimitError(err);
+      warn(MODULE, `Phase 3 vetting failed: ${error}`);
     }
   }
 
-  // Step 2: look for other repos. Skips from step 1 don't count (#437).
-  let error: string | null = null;
-  if (!candidates.some(isViable)) {
+  // Step 2: look for other repos. Skips from step 1 don't count (#437). After a
+  // rate limit this would fail the same way, so report that instead (#439).
+  if (!rateLimitHit && !candidates.some(isViable)) {
     info(MODULE, "Phase 3: Looking for more repos with repository search...");
     try {
       const found = await searchMaintainedRepos(
@@ -1230,7 +1234,14 @@ export class IssueDiscovery {
             { name: "activity seeds", repos: activitySeeds.repos },
           ],
         );
-        recordPhaseResult("3", result);
+        recordPhaseResult("3", {
+          ...result,
+          rateLimitHit:
+            result.rateLimitHit ||
+            orgSeeds.rateLimitHit ||
+            depSeeds.rateLimitHit ||
+            activitySeeds.rateLimitHit,
+        });
         this.maintainedWindowsRead = {
           starred: result.listingComplete,
           seedOrgs: result.listingComplete && !orgSeeds.rateLimitHit,
