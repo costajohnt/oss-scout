@@ -60,7 +60,7 @@ const NON_ACTIONABLE_LABELS = new Set(["question", "discussion", "support"]);
 /**
  * Labels that invite contributors, in any spelling ("good-first-issue",
  * "status: help wanted", "PRs welcome"). A maintainer already judged the
- * issue workable, whatever its title looks like (#427).
+ * issue workable, so a title ending in "?" is fine (#427).
  */
 const CONTRIBUTOR_LABEL =
   /good[\s_-]*first|first[\s_-]*timers|help[\s_-]*wanted|(?:contributions?|prs?)[\s_-]*welcome|up[\s_-]*for[\s_-]*grabs|low[\s_-]*hanging|hacktoberfest|\bbeginner|^(?:easy|starter|newbie)$/i;
@@ -72,17 +72,22 @@ const CONTRIBUTOR_LABEL =
  * continuation keeps ordinary titles out: negated and imperative ones ("Can't
  * open", "Do the migration once", "Have a dark theme") and those that merely
  * start with a wh-word ("When saving a file, the editor crashes", "Where
- * clause with NULL throws", "What's New dialog is empty").
+ * clause with NULL throws", "What's New dialog is empty"). "When", "where" and
+ * "who" also start plain clauses, so there the auxiliary must be followed by a
+ * pronoun or determiner, or the title must end with a question mark ("When are
+ * two tabs open the state desyncs" is a bug report). A "How to ..." title that
+ * names a page and what is wrong with it is a docs bug.
  */
 const QUESTION_TITLE = new RegExp(
   "^(?:" +
     [
       "(?:is|are|does|can|could|should|would|will|has)\\s+(?:i|we|you|it|this|that|these|those|the|a|an|any|anyone|someone|there|my|your|our)\\b",
       "(?:do|have)\\s+(?:i|we|you|they|any|anyone|someone)\\b",
-      "(?:how|why|what|when|where|which|who)\\s+(?:do|does|did|is|are|was|were|can|could|should|would|will)\\b(?!['’]t)(?!\\s+(?:new|null|not)\\b)",
+      "(?:how|why|what|which)\\s+(?:do|does|did|is|are|was|were|can|could|should|would|will)\\b(?!['’]t|-)(?!\\s+(?:new|null|not)\\b)",
+      "(?:when|where|who)\\s+(?:do|does|did|is|are|was|were|can|could|should|would|will)\\b(?!['’]t|-)(?:\\s+(?:i|we|you|they|he|she|it|this|that|these|those|the|a|an|any|anyone|someone|there|my|your|our)\\b(?!-)|(?=.*[?？؟]$))",
       "why\\s+(?:\\w+n['’]t|(?:is|are|does|do|can|will)\\s+not)\\b",
       "(?:how|why|what|where|who)['’]s\\s+(?!new\\b)",
-      "how\\s+(?:to\\s|(?:many|much|long|often|come)\\b)",
+      "how\\s+(?:to\\s(?!.*\\b(?:page|guide|section|tutorial|docs?|link)\\s+(?:is|are|has|404s?|broken|missing|outdated)\\b)|(?:many|much|long|often|come)\\b)",
       "(?:what|which)\\s+\\S+\\s+(?:do|does|can|should)\\s+(?:i|we|you)\\b",
     ].join("|") +
     ")",
@@ -112,8 +117,9 @@ export type NonActionableReason =
  * titled as a question ("Does X work with Y?"), or given a one-word
  * placeholder title ("logan").
  *
- * With a label that invites contributors, a trailing question mark or a short
- * title is not held against the issue.
+ * With a label that invites contributors, a trailing question mark is not held
+ * against the issue. A one-word title still is: "logan" says nothing, whatever
+ * its labels.
  *
  * `labelsOnly` skips the title checks. A maintainer writing "Should the
  * exporter stream?" in a repo the user contributes to is scoping work, not
@@ -133,10 +139,14 @@ export function nonActionableReason(
   const title = (item.title ?? "").trim();
   if (DEPENDENCY_DASHBOARD.test(title)) return "dependency dashboards";
   if (QUESTION_TITLE.test(title)) return "question titles";
-  if (labelNames.some((n) => CONTRIBUTOR_LABEL.test(n))) return null;
-  if (QUESTION_MARK_END.test(title)) return "question titles";
   if (!/\S\s+\S/.test(title) && !UNSPACED_SCRIPT.test(title)) {
     return "short titles";
+  }
+  if (
+    QUESTION_MARK_END.test(title) &&
+    !labelNames.some((n) => CONTRIBUTOR_LABEL.test(n))
+  ) {
+    return "question titles";
   }
   return null;
 }
@@ -232,6 +242,9 @@ export function detectLabelFarmingRepos(
 export function isViable(candidate: { recommendation: string }): boolean {
   return candidate.recommendation !== "skip";
 }
+
+/** Issues that may be vetted per result asked for. */
+export const VET_ATTEMPTS_PER_RESULT = 2;
 
 /** Stable partition: viable candidates first, `skip` ones after them. */
 export function viableFirst<T extends { recommendation: string }>(

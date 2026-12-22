@@ -162,6 +162,11 @@ describe("isNonActionableIssue", () => {
     "ไม่สามารถบันทึกไฟล์ได้",
     "로그인 오류",
     "Dependency dashboard does not render on mobile",
+    "When will-change is set, the layer flickers",
+    "When are two tabs open the state desyncs",
+    "Who is online widget crashes",
+    "What is-odd returns for negative numbers is wrong",
+    "How to Contribute page 404s",
   ])("keeps ordinary title: %s (#427)", (title) => {
     expect(nonActionableReason(item(title))).toBeNull();
   });
@@ -176,8 +181,11 @@ describe("isNonActionableIssue", () => {
     "What’s the difference between build and bundle",
     "Which version should I install",
     "Where can I find the changelog",
-    "When will v3 be released",
-    "Who can review my change",
+    "When will v3 be released?",
+    "When will the next version be released",
+    "Where are these options documented",
+    "Who can review my change?",
+    "How to link the docs page to a component",
     "Have you considered using Rust",
     "Do you support Windows ARM",
     "这个配置怎么用？",
@@ -192,9 +200,9 @@ describe("isNonActionableIssue", () => {
     "status: help wanted",
     "contributions welcome",
     "hacktoberfest",
-  ])("keeps a short or ?-ending title labelled %s (#427)", (label) => {
+  ])("keeps a ?-ending title labelled %s (#427)", (label) => {
     const titled = (title: string) => nonActionableReason(item(title, [label]));
-    expect(titled("Pagination")).toBeNull();
+    expect(titled("logan")).toBe("short titles");
     expect(titled("Support for Python 3.14?")).toBeNull();
     expect(titled("How do I configure the output")).toBe("question titles");
     expect(titled("Dependency Dashboard")).toBe("dependency dashboards");
