@@ -324,6 +324,32 @@ async function fetchContributionGuidelinesUncached(
   return undefined;
 }
 
+// Word boundary matters: a bare substring check matches "class", "clang", etc.
+const CLA = String.raw`(?:cla|contributor license agreement)\b`;
+const CLA_MENTION = new RegExp(String.raw`\b${CLA}`);
+/** "no CLA is required", "you don't need to sign a CLA", "a CLA is not required". */
+const CLA_NEGATED = new RegExp(
+  [
+    String.raw`\bno (?:(?:signed|formal|separate|additional) )?${CLA}`,
+    String.raw`(?:\bnot|n't) (?:(?:currently|yet) )?(?:require|need|have|use|ask)\b[^.]{0,60}\b${CLA}`,
+    String.raw`\b${CLA}[^.]{0,40}(?:\bnot|n't) (?:(?:currently|be) )?(?:required|needed|necessary|require|need)\b`,
+  ].join("|"),
+);
+/** "You don't need to sign the CLA again", "... for typo fixes": it exists. */
+const CLA_EXCEPTION = /\b(?:again|if|unless|until|for|when)\b/;
+
+/** True when some sentence mentions a CLA without ruling it out. */
+function requiresCla(lowerContent: string): boolean {
+  return lowerContent
+    .split(/[.!?]\s|\n[ \t]*\n/)
+    .map((sentence) => sentence.replace(/\s+/g, " "))
+    .some(
+      (sentence) =>
+        CLA_MENTION.test(sentence) &&
+        (!CLA_NEGATED.test(sentence) || CLA_EXCEPTION.test(sentence)),
+    );
+}
+
 /**
  * Parse the raw content of a CONTRIBUTING.md file to extract structured guidelines:
  * branch naming, commit format, test framework, linter, formatter, CLA requirement.
@@ -361,23 +387,23 @@ function parseContributionGuidelines(content: string): ContributionGuidelines {
     }
   }
 
+  // Whole names only, so "perspective" is not RSpec (#440). The "rc" suffix
+  // covers ".eslintrc" and ".prettierrc".
+  const mentions = (tool: string): boolean =>
+    new RegExp(`(?<![a-z])${tool}(?:rc)?(?![a-z])`).test(lowerContent);
+
   // Detect test framework
-  if (lowerContent.includes("jest")) guidelines.testFramework = "Jest";
-  else if (lowerContent.includes("rspec")) guidelines.testFramework = "RSpec";
-  else if (lowerContent.includes("pytest")) guidelines.testFramework = "pytest";
-  else if (lowerContent.includes("mocha")) guidelines.testFramework = "Mocha";
+  if (mentions("jest")) guidelines.testFramework = "Jest";
+  else if (mentions("rspec")) guidelines.testFramework = "RSpec";
+  else if (mentions("pytest")) guidelines.testFramework = "pytest";
+  else if (mentions("mocha")) guidelines.testFramework = "Mocha";
 
   // Detect linter
-  if (lowerContent.includes("eslint")) guidelines.linter = "ESLint";
-  else if (lowerContent.includes("rubocop")) guidelines.linter = "RuboCop";
-  else if (lowerContent.includes("prettier")) guidelines.formatter = "Prettier";
+  if (mentions("eslint")) guidelines.linter = "ESLint";
+  else if (mentions("rubocop")) guidelines.linter = "RuboCop";
+  else if (mentions("prettier")) guidelines.formatter = "Prettier";
 
-  // Detect CLA requirement. Word boundary matters: a bare substring check
-  // matches "class", "clang", "clarify", etc. and flags nearly every doc.
-  if (
-    /\bcla\b/.test(lowerContent) ||
-    lowerContent.includes("contributor license agreement")
-  ) {
+  if (requiresCla(lowerContent)) {
     guidelines.claRequired = true;
   }
 

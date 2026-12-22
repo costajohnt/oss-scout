@@ -492,6 +492,37 @@ describe("parseContributionGuidelines branches (#162)", () => {
     expect(g?.[field as keyof typeof g]).toBe(expected);
   });
 
+  it.each([
+    ["Try to see it from the user's perspective.", "perspective"],
+    ["No jesting in the issue tracker.", "jesting"],
+  ])("finds no test framework in %j (#440)", async (text, repo) => {
+    expect((await parse(text, repo))?.testFramework).toBeUndefined();
+  });
+
+  it.each([
+    ["Config lives in .eslintrc.json", "eslintrc", "linter", "ESLint"],
+    ["Run `bundle exec rspec`.", "rspec-code", "testFramework", "RSpec"],
+    ["We use ts-jest.", "ts-jest", "testFramework", "Jest"],
+  ] as const)("still reads %j", async (text, repo, field, expected) => {
+    expect((await parse(text, repo))?.[field]).toBe(expected);
+  });
+
+  it.each([
+    ["No CLA is required.", undefined],
+    ["You do not need to sign a CLA.", undefined],
+    ["We don't require a\nContributor License Agreement.", undefined],
+    ["A CLA is not required.", undefined],
+    ["You must sign the CLA.", true],
+    ["We cannot merge without a signed CLA.", true],
+    ["No pull request is merged without a CLA.", true],
+    ["You do not need to sign the CLA again. ", true],
+    ["No CLA is needed for typo fixes.", true],
+    ["Sign the CLA first. You do not need to sign a CLA twice.", true],
+  ])("reads the CLA rule in %j as %s (#440)", async (text, expected) => {
+    const repo = `cla-${text.replace(/\W+/g, "-")}`;
+    expect((await parse(text, repo))?.claRequired).toBe(expected);
+  });
+
   it("extracts a quoted non-conventional commit message format", async () => {
     const g = await parse(
       "# Contributing\n\nYour commit message must match `[JIRA-123] summary`.",
