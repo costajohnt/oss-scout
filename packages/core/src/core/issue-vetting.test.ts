@@ -1388,7 +1388,6 @@ describe("IssueVetter", () => {
         ["Tracking: Q3 roadmap"],
         ["RFC: new plugin API"],
         ["[Epic] Rewrite the exporter"],
-        ["Question about streaming"],
         ["Blocked on upstream fix"],
       ])("title %j marks the work undecided", async (title) => {
         expect(await clearFor({ title })).toEqual({
@@ -1397,7 +1396,24 @@ describe("IssueVetter", () => {
         });
       });
 
-      it.each([["blocked"], ["needs-design"], ["question"], ["on hold"]])(
+      it.each([
+        ["Add support for Python 3.14"],
+        ["Rename the meta tag helper"],
+        ["Close the discussion panel on Escape"],
+        ["Skip the confirm question with --yes"],
+      ])("title %j does not (#430)", async (title) => {
+        expect(await clearFor({ title })).toEqual({ clear: true, noted: true });
+      });
+
+      it.each([
+        ["blocked"],
+        ["needs-design"],
+        ["question"],
+        ["support"],
+        ["discussion"],
+        ["meta"],
+        ["on hold"],
+      ])(
         "label %j marks the work undecided even next to 'help wanted'",
         async (label) => {
           expect(await clearFor({ labels: ["help wanted", label] })).toEqual({

@@ -1405,6 +1405,21 @@ describe("analyzeRequirements", () => {
     expect(analyzeRequirements(body)).toBe(true);
   });
 
+  it.each([
+    ["Node.js", false],
+    ["Next.js/Nuxt.js", false],
+    ["Vue.js or Express.js", false],
+    ["src/index.js", true],
+    ["lib/chart.js/helpers.js and test/run.js", true],
+    ["utils.ts", true],
+  ])("naming %s as a code reference: %s (#430)", (name, expected) => {
+    expect(
+      analyzeRequirements(
+        `It would be nice if this library could run on ${name} some day, please consider it.`,
+      ),
+    ).toBe(expected);
+  });
+
   it("returns false for short vague body", () => {
     const body = "This is broken. Please fix it.";
     expect(analyzeRequirements(body)).toBe(false);

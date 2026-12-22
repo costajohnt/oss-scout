@@ -674,9 +674,11 @@ export function analyzeRequirements(body: string): boolean {
     /\b(actual(ly)?|instead|but|currently|observed|got)\b/i.test(body);
   const hasCodeRef =
     /```|`[^`\n]+`/.test(body) ||
-    /\w\.(ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|vue|svelte)\b/.test(
+    /\w\.(ts|tsx|jsx|mjs|cjs|py|rb|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs|php|sh|vue|svelte)\b/.test(
       body,
     ) ||
+    // "Node.js" and "Vue.js/Nuxt.js" are products, "src/index.js" is a file.
+    /(?<!\.js)\/[\w.-]{1,100}\.js\b/.test(body) ||
     /^[ \t]+at[ \t]+\S+[ \t]+\(/m.test(body);
 
   return hasCodeRef || (hasSteps && hasExpectedVsActual);

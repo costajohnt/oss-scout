@@ -92,10 +92,16 @@ const DECIDED_LABEL_VETO =
 
 /**
  * Labels and title words that say the work is not settled, whoever filed it:
- * a roadmap or tracking issue, an RFC, a question, something blocked.
+ * a roadmap or tracking issue, an RFC, something blocked.
  */
 const UNDECIDED_MARKER =
-  /\b(?:tracking|epic|meta|rfc|roadmap|blocked|on[- ]hold|question|discussion|support|needs?[- ](?:info|design|discussion|triage|decision))\b/i;
+  /\b(?:tracking|epic|rfc|roadmap|blocked|on[- ]hold|needs?[- ](?:info|design|discussion|triage|decision))\b/i;
+
+/**
+ * More undecided markers, for labels only: "support" as a label is a help
+ * request, while the title "Add support for Python 3.14" is decided work.
+ */
+const UNDECIDED_LABEL = /\b(?:meta|question|discussion|support)\b/i;
 
 /**
  * Feature-mode signals supplied by the caller (orchestrator) — the vetter
@@ -641,6 +647,7 @@ export class IssueVetter {
       !bodyIsClear &&
       core.body.trim().length >= 50 &&
       ![core.title, ...core.labels].some((t) => UNDECIDED_MARKER.test(t)) &&
+      !core.labels.some((l) => UNDECIDED_LABEL.test(l)) &&
       ((!!core.authorIsMaintainer && !isOwnIssue) ||
         core.labels.some(
           (l) => DECIDED_LABEL.test(l) && !DECIDED_LABEL_VETO.test(l),
