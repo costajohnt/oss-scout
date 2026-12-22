@@ -261,6 +261,8 @@ export interface RecommendationInput {
   claimInconclusive: boolean;
   claimReason?: string;
   mergedCountInconclusive: boolean;
+  /** An AI-policy probe failed, so "no policy found" proves nothing (#416). */
+  aiPolicyInconclusive?: boolean;
   effectiveMergedCount: number;
   orgName: string;
   orgHasMergedPRs: boolean;
@@ -298,6 +300,21 @@ export interface RecommendationOutput {
   reasonsToApprove: string[];
   reasonsToSkip: string[];
   recommendation: "approve" | "skip" | "needs_review";
+}
+
+/**
+ * True when any check could not be completed. Such a vet is never approved,
+ * and never cached: that would pin a transient failure for the whole TTL.
+ */
+function hasInconclusiveChecks(input: RecommendationInput): boolean {
+  return (
+    input.projectCheckFailed ||
+    input.existingPRInconclusive ||
+    input.claimInconclusive ||
+    input.mergedCountInconclusive ||
+    !!input.aiPolicyInconclusive ||
+    input.repoAcceptsContributions === null
+  );
 }
 
 /**
@@ -342,6 +359,8 @@ export function deriveRecommendation(
   } else if (!input.projectIsActive) {
     notes.push("Project may be inactive");
   }
+  if (input.aiPolicyInconclusive)
+    notes.push("Could not verify the repo's AI contribution policy");
   if (!input.clearRequirements) notes.push("Issue requirements are unclear");
   if (!input.contributionGuidelinesFound)
     notes.push("No CONTRIBUTING.md found");
@@ -422,13 +441,7 @@ export function deriveRecommendation(
 
   // Downgrade an "approve" when any check was inconclusive — "approve" should
   // only be given when checks actually passed, not when they were skipped.
-  const hasInconclusiveChecks =
-    input.projectCheckFailed ||
-    input.existingPRInconclusive ||
-    input.claimInconclusive ||
-    input.mergedCountInconclusive ||
-    input.repoAcceptsContributions === null;
-  if (recommendation === "approve" && hasInconclusiveChecks) {
+  if (recommendation === "approve" && hasInconclusiveChecks(input)) {
     recommendation = "needs_review";
     notes.push(
       "Recommendation downgraded: one or more checks were inconclusive",
@@ -726,46 +739,39 @@ export class IssueVetter {
     // check a closed issue would vet as still available (#120).
     const issueClosed = core.state === "closed";
 
-    // Never cache a verdict built on inconclusive/failed checks (e.g. a
-    // transient 5xx): that would pin a degraded result for the whole TTL.
-    const hasInconclusiveChecks =
-      projectHealth.checkFailed ||
-      !!existingPRCheck.inconclusive ||
-      !!claimCheck.inconclusive ||
-      mergedCountInconclusive ||
-      repoAcceptsContributions === null;
-
+    const recommendationInput: RecommendationInput = {
+      noExistingPR,
+      ownPR,
+      linkedPRMerged,
+      linkedPRClosed,
+      notClaimed,
+      clearRequirements,
+      contributionGuidelinesFound: !!contributionGuidelines,
+      projectIsActive: projectHealth.checkFailed
+        ? false
+        : projectHealth.isActive,
+      projectCheckFailed: !!projectHealth.checkFailed,
+      projectFailureReason: projectHealth.failureReason,
+      existingPRInconclusive: !!existingPRCheck.inconclusive,
+      existingPRReason: existingPRCheck.inconclusive
+        ? existingPRCheck.reason
+        : undefined,
+      claimInconclusive: !!claimCheck.inconclusive,
+      claimReason: claimCheck.inconclusive ? claimCheck.reason : undefined,
+      mergedCountInconclusive,
+      aiPolicyInconclusive: !!antiLLMPolicy.inconclusive,
+      effectiveMergedCount,
+      orgName,
+      orgHasMergedPRs,
+      matchesCategory,
+      issueClosed,
+      passedAllChecks: vettingResult.passedAllChecks,
+      repoAcceptsContributions,
+      notTakeableReason,
+      cautionReasons,
+    };
     const { notes, reasonsToApprove, reasonsToSkip, recommendation } =
-      deriveRecommendation({
-        noExistingPR,
-        ownPR,
-        linkedPRMerged,
-        linkedPRClosed,
-        notClaimed,
-        clearRequirements,
-        contributionGuidelinesFound: !!contributionGuidelines,
-        projectIsActive: projectHealth.checkFailed
-          ? false
-          : projectHealth.isActive,
-        projectCheckFailed: !!projectHealth.checkFailed,
-        projectFailureReason: projectHealth.failureReason,
-        existingPRInconclusive: !!existingPRCheck.inconclusive,
-        existingPRReason: existingPRCheck.inconclusive
-          ? existingPRCheck.reason
-          : undefined,
-        claimInconclusive: !!claimCheck.inconclusive,
-        claimReason: claimCheck.inconclusive ? claimCheck.reason : undefined,
-        mergedCountInconclusive,
-        effectiveMergedCount,
-        orgName,
-        orgHasMergedPRs,
-        matchesCategory,
-        issueClosed,
-        passedAllChecks: vettingResult.passedAllChecks,
-        repoAcceptsContributions,
-        notTakeableReason,
-        cautionReasons,
-      });
+      deriveRecommendation(recommendationInput);
     vettingResult.notes = notes;
     if (maintainerDecided)
       notes.push(
@@ -844,11 +850,10 @@ export class IssueVetter {
     };
 
     // Cache the vetting result to avoid redundant API calls on repeated
-    // searches — but never cache results built on inconclusive/failed checks
-    // (e.g. a transient 5xx): that would pin a degraded verdict for the whole
-    // TTL. Next vet retries instead. Mirrors the error-path rule in
+    // searches — but never results built on inconclusive checks. Next vet
+    // retries instead. Mirrors the error-path rule in
     // issue-eligibility's checkUserMergedPRsInRepo.
-    if (!hasInconclusiveChecks) {
+    if (!hasInconclusiveChecks(recommendationInput)) {
       cache.set(cacheKey, "", result);
     }
 

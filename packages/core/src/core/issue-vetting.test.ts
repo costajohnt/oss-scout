@@ -263,6 +263,22 @@ describe("IssueVetter", () => {
       expect(cacheSet).not.toHaveBeenCalled();
     });
 
+    it("neither approves nor caches when the AI-policy probe failed (#416)", async () => {
+      const cacheSet = installCacheSpy();
+      vi.mocked(fetchAndScanAntiLLMPolicy).mockResolvedValue({
+        matched: false,
+        matchedKeywords: [],
+        sourceFile: null,
+        inconclusive: true,
+      });
+      const result = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("needs_review");
+      expect(result.vettingResult.notes).toContain(
+        "Could not verify the repo's AI contribution policy",
+      );
+      expect(cacheSet).not.toHaveBeenCalled();
+    });
+
     it("does not cache when the merged-PR count check transiently failed", async () => {
       const cacheSet = installCacheSpy();
       vi.mocked(checkUserMergedPRsInRepo).mockResolvedValueOnce(null);

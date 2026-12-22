@@ -293,6 +293,7 @@ describe("fetchAndScanAntiLLMPolicy", () => {
       matched: false,
       matchedKeywords: [],
       sourceFile: null,
+      inconclusive: true,
     });
     expect(cacheSet).not.toHaveBeenCalled();
   });

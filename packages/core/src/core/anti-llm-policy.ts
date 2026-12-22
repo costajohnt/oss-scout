@@ -190,7 +190,8 @@ export interface AntiLLMPolicyOptions {
  * Fetch CONTRIBUTING/CODE_OF_CONDUCT/README in priority order and return the
  * first family whose text matches an anti-LLM keyword. Returns
  * `{matched: false, matchedKeywords: [], sourceFile: null}` when no source
- * file matches. Cached per-repo for POLICY_SCAN_CACHE_TTL_MS.
+ * file matches, plus `inconclusive: true` when a probe failed transiently.
+ * Conclusive results are cached per-repo for POLICY_SCAN_CACHE_TTL_MS.
  *
  * Sequential by design: if CONTRIBUTING throws auth/rate-limit, we want to
  * short-circuit rather than burn API budget on COC + README probes.
@@ -247,8 +248,8 @@ export async function fetchAndScanAntiLLMPolicy(
   };
   // Skip the cache write when probes failed transiently — otherwise a
   // single 5xx pin "no policy" for an hour for a repo that may actually have one.
-  if (!anyTransientFailure) {
-    cache.set(cacheKey, "", noMatch);
-  }
+  // The caller must also know the scan proved nothing (#416).
+  if (anyTransientFailure) return { ...noMatch, inconclusive: true };
+  cache.set(cacheKey, "", noMatch);
   return noMatch;
 }

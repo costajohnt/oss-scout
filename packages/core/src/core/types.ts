@@ -100,6 +100,11 @@ export interface AntiLLMPolicyResult {
   matched: boolean;
   matchedKeywords: string[];
   sourceFile: AntiLLMPolicySourceFile | null;
+  /**
+   * No match was found, but a probe failed transiently (5xx, network), so a
+   * policy may exist unseen. Only ever set alongside `matched: false`.
+   */
+  inconclusive?: true;
 }
 
 /**
