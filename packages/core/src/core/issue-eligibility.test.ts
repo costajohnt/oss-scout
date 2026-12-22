@@ -1051,6 +1051,10 @@ describe("bodyClaimsIssue", () => {
     "- [ ] I'm willing to submit a PR",
     "1. [ ] I'm willing to submit a PR",
     "+ [ ] I'm willing to submit a PR",
+    "<!-- I plan to send a PR -->",
+    "```\nI plan to send a PR\n```",
+    "I'm happy to open a PR, but it will take a few weeks.",
+    "I'm happy to open a PR unless someone else has one already.",
     "~~~\nI'd like to work on this.\n~~~",
     "For now I'll fix it by pinning lodash to 4.17.20.",
     "I will fix it locally with a patch in the meantime.",
@@ -1633,8 +1637,18 @@ describe("analyzeRequirements", () => {
     ).toBe(expected);
   });
 
-  it("returns false for short vague body", () => {
-    const body = "This is broken. Please fix it.";
+  it.each([
+    ["short", "This is broken. Please fix it."],
+    ["short, though it names a file", "Please fix utils.ts, it is broken."],
+    [
+      "steps without expected-vs-actual",
+      "1. Open the settings page\n2. Click on the save button\n3. It crashes",
+    ],
+    [
+      "expected-vs-actual without steps",
+      "The settings page should keep my changes but it loses them every time.",
+    ],
+  ])("returns false for a vague body: %s", (_name, body) => {
     expect(analyzeRequirements(body)).toBe(false);
   });
 

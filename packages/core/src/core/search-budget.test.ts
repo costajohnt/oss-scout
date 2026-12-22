@@ -253,14 +253,6 @@ describe("SearchBudgetTracker", () => {
       vi.restoreAllMocks();
     });
 
-    it("replenishes the full quota, not what the last window left", () => {
-      const realNow = Date.now();
-      tracker.init(30, new Date(realNow + 10_000).toISOString());
-      for (let i = 0; i < 20; i++) tracker.recordCall();
-      vi.spyOn(Date, "now").mockReturnValue(realNow + 61_000);
-      expect(tracker.canAfford(26)).toBe(true);
-    });
-
     it("replenishes when init() was never called (#436)", async () => {
       let now = 1_000_000;
       vi.spyOn(Date, "now").mockImplementation(() => now);

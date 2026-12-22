@@ -304,8 +304,13 @@ describe("IssueVetter", () => {
         failureReason: "Server error",
       });
       const vetter = makeVetter();
-      await vetter.vetIssue(VALID_ISSUE_URL);
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
       expect(cacheSet).not.toHaveBeenCalled();
+      // An outage says nothing about the project: not a failed check.
+      expect(result.vettingResult.checks.projectActive).toBe(true);
+      expect(result.vettingResult.passedAllChecks).toBe(true);
+      expect(result.reasonsToSkip).not.toContain("Inactive project");
+      expect(result.recommendation).toBe("needs_review");
     });
 
     it("passes the stored closed-without-merge count into scoring (#125)", async () => {
@@ -676,6 +681,25 @@ describe("IssueVetter", () => {
       expect(result.reasonsToSkip).not.toContain("Has existing PR");
     });
 
+    it("does not call the user's own closed PR one in flight", async () => {
+      vi.mocked(checkNoExistingPR).mockResolvedValueOnce({
+        passed: false,
+        linkedPR: {
+          number: 99,
+          author: "octocat",
+          state: "closed",
+          merged: false,
+          url: "https://github.com/owner/repo/pull/99",
+        },
+      });
+      const vetter = makeVetter({ getGitHubUsername: () => "octocat" });
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("skip");
+      expect(result.reasonsToSkip).not.toContain(
+        "You already have a PR in flight",
+      );
+    });
+
     it("treats a competing PR (different author) as existing-PR competition", async () => {
       vi.mocked(checkNoExistingPR).mockResolvedValueOnce({
         passed: false,
@@ -720,6 +744,22 @@ describe("IssueVetter", () => {
         matchedKeywords: ["no ai-generated", "human-authored only"],
         sourceFile: "CONTRIBUTING.md",
       });
+      expect(result.recommendation).toBe("needs_review");
+      expect(result.reasonsToSkip).toContain(
+        "AI contribution policy in CONTRIBUTING.md",
+      );
+    });
+
+    it("does not approve an issue whose author looks like a bot", async () => {
+      const octokit = makeMockOctokit();
+      const { data } = await octokit.issues.get();
+      vi.mocked(octokit.issues.get).mockResolvedValue({
+        data: { ...data, user: { login: "triage-bot", type: "User" } },
+      } as never);
+      const vetter = new IssueVetter(octokit, makeStubStateReader());
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("needs_review");
+      expect(result.reasonsToSkip).toContain("Author login looks like a bot");
     });
 
     it("returns cached result within 15min TTL", async () => {
@@ -808,6 +848,16 @@ describe("IssueVetter", () => {
       });
       const result = await vetter.vetIssue(VALID_ISSUE_URL);
       expect(result.reasonsToApprove).toContainEqual(
+        expect.stringContaining("Org affinity"),
+      );
+    });
+
+    it("gives no org affinity for merged PRs in the same repo", async () => {
+      const vetter = makeVetter({
+        getReposWithMergedPRs: () => ["owner/repo"],
+      });
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.reasonsToApprove).not.toContainEqual(
         expect.stringContaining("Org affinity"),
       );
     });
