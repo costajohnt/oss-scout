@@ -167,6 +167,7 @@ function makeMockVetter(
       candidates,
       allFailed: opts?.allFailed ?? false,
       rateLimitHit: opts?.rateLimitHit ?? false,
+      attempted: candidates.length,
     }),
   } as unknown as IssueVetter;
 }
@@ -637,11 +638,13 @@ describe("fetchIssuesFromKnownRepos", () => {
           candidates: [candidate1],
           allFailed: false,
           rateLimitHit: false,
+          attempted: 1,
         })
         .mockResolvedValueOnce({
           candidates: [candidate2],
           allFailed: false,
           rateLimitHit: false,
+          attempted: 1,
         }),
     } as unknown as IssueVetter;
 
@@ -804,6 +807,7 @@ describe("fetchIssuesFromKnownRepos", () => {
         candidates: urls.slice(0, max).map((u) => makeCandidate(u, 100)),
         allFailed: false,
         rateLimitHit: false,
+        attempted: 1,
       })),
     } as unknown as IssueVetter;
   }
@@ -872,6 +876,7 @@ describe("fetchIssuesFromKnownRepos", () => {
       })),
       allFailed: false,
       rateLimitHit: false,
+      attempted: 1,
       settledUrls: [],
     });
 
@@ -1080,6 +1085,33 @@ describe("fetchIssuesFromKnownRepos", () => {
       }
     ).issues.listForRepo.mock.calls[0][0];
     expect(call).not.toHaveProperty("labels");
+  });
+
+  it("stops after two vets per result asked for, across repos", async () => {
+    const vetter = {
+      vetIssuesParallel: vi.fn(async (urls: string[], max: number) => ({
+        candidates: [],
+        allFailed: false,
+        rateLimitHit: false,
+        settledUrls: [],
+        attempted: Math.min(urls.length, max * 2),
+      })),
+    };
+    await fetchIssuesFromKnownRepos(
+      makeTenIssueOctokit(),
+      vetter as unknown as IssueVetter,
+      ["a/1", "a/2", "a/3", "a/4", "a/5"],
+      [],
+      3,
+      "starred",
+      (items) => items,
+    );
+    const attempts = await Promise.all(
+      vetter.vetIssuesParallel.mock.results.map(
+        async (r) => (await r.value).attempted,
+      ),
+    );
+    expect(attempts).toEqual([4, 2]);
   });
 });
 

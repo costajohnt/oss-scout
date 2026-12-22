@@ -59,6 +59,7 @@ import { getHttpCache, versionedCacheKey } from "./http-cache.js";
 import {
   isViable,
   MAINTAINER_ASSOCIATIONS,
+  VET_ATTEMPTS_PER_RESULT,
   viableFirst,
 } from "./issue-filtering.js";
 import {
@@ -75,9 +76,6 @@ const MODULE = "issue-vetting";
 
 /** Vetting concurrency: kept low to reduce burst pressure on GitHub's secondary rate limit. */
 const MAX_CONCURRENT_VETTING = 3;
-
-/** Issues `vetIssuesParallel` may vet per result asked for. */
-const VET_ATTEMPTS_PER_RESULT = 2;
 
 /** TTL for cached vetting results (15 minutes). Kept short so config changes take effect quickly. */
 const VETTING_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -930,6 +928,7 @@ export class IssueVetter {
     allFailed: boolean;
     rateLimitHit: boolean;
     settledUrls: string[];
+    attempted: number;
   }> {
     const candidates: IssueCandidate[] = [];
     const settledUrls: string[] = [];
@@ -1094,6 +1093,7 @@ export class IssueVetter {
       allFailed,
       rateLimitHit: rateLimitFailures > 0,
       settledUrls,
+      attempted: attemptedCount,
     };
   }
 }

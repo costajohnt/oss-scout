@@ -19,6 +19,7 @@ import {
   type GitHubSearchItem,
   detectLabelFarmingRepos,
   isViable,
+  VET_ATTEMPTS_PER_RESULT,
 } from "./issue-filtering.js";
 import { IssueVetter } from "./issue-vetting.js";
 import { extractRepoFromUrl, sleep } from "./utils.js";
@@ -327,12 +328,13 @@ export async function fetchIssuesFromKnownRepos(
   let failedRepos = 0;
   let rateLimitFailures = 0;
 
-  // Skips do not count (#437). The vet bound is per repo: every repo in the
-  // list costs at most KNOWN_REPO_PER_REPO_CAP results' worth of attempts.
+  // Skips do not count (#437), so the vets are bounded on their own: a list
+  // full of claimed issues must not cost several vets for every repo in it.
   let viableCount = 0;
+  let attemptsLeft = maxResults * VET_ATTEMPTS_PER_RESULT;
 
   for (let i = 0; i < repos.length; i++) {
-    if (viableCount >= maxResults) break;
+    if (viableCount >= maxResults || attemptsLeft <= 0) break;
 
     // Delay between repos to avoid REST secondary rate limits
     if (i > 0) await sleep(INTER_QUERY_DELAY_MS);
@@ -391,12 +393,16 @@ export async function fetchIssuesFromKnownRepos(
             KNOWN_REPO_PER_REPO_CAP,
             maxResults - viableCount,
           );
-          const { candidates: vetted, rateLimitHit: vetRateLimitHit } =
-            await vetter.vetIssuesParallel(
-              filtered.map((item) => item.html_url),
-              remainingNeeded,
-              priority,
-            );
+          const {
+            candidates: vetted,
+            rateLimitHit: vetRateLimitHit,
+            attempted,
+          } = await vetter.vetIssuesParallel(
+            filtered.slice(0, attemptsLeft).map((item) => item.html_url),
+            remainingNeeded,
+            priority,
+          );
+          attemptsLeft -= attempted;
           const kept = vetted.slice(0, remainingNeeded);
           candidates.push(...kept);
           viableCount += kept.filter(isViable).length;
