@@ -15,10 +15,10 @@ import { warn } from "../core/logger.js";
  *
  * - `persistence: "gist"` preference → gist-backed scout. createScout loads
  *   local state itself and merges it with the gist, and `checkpoint()` pushes
- *   to the gist. The caller still calls `saveLocalState` to keep the local
+ *   to the gist. The caller still calls `saveLocal()` to keep the local
  *   file fresh as an offline cache.
  * - otherwise → provided-state scout backed by the local file. The command's
- *   `saveLocalState` + `checkpoint()` persist locally.
+ *   `saveLocal()` call persists locally; `checkpoint()` has nothing to do.
  *
  * Gist mode requires a token: unauthenticated gist bootstrap 401s and that
  * error propagates by design, which crashed local-only commands (results

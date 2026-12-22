@@ -85,6 +85,16 @@ describe("syncOpenPRs (#164)", () => {
     expect((scout.getState().openPRs ?? []).length).toBe(1);
   });
 
+  it("says when the outcome could not be saved (#439)", async () => {
+    const state = ScoutStateSchema.parse({ version: 1, openPRs: [pr(1)] });
+    const push = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const scout = new OssScout("token", state, { push } as never);
+    pullsGet.mockResolvedValue(reply("open", false));
+
+    expect((await scout.syncOpenPRs()).persistFailed).toBe(true);
+    expect(await scout.syncOpenPRs()).not.toHaveProperty("persistFailed");
+  });
+
   it("propagates a rate-limit error (fatal)", async () => {
     const state = ScoutStateSchema.parse({ version: 1 });
     state.openPRs = [pr(5)];

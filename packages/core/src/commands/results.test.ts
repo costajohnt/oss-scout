@@ -10,6 +10,7 @@ vi.mock("../core/local-state.js", () => {
     saveLocalState: (state: any) => {
       mockState = state;
     },
+    withStateLock: (fn: () => unknown) => fn(),
     hasLocalState: () => true,
     _setMockState: (state: any) => {
       mockState = state;

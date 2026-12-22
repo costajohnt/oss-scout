@@ -15,7 +15,6 @@ vi.mock("../core/local-state.js", () => {
     _setMockState: (state: any) => {
       mockState = state;
     },
-    _getMockState: () => mockState,
   };
 });
 
@@ -44,6 +43,7 @@ const fakeScout = {
     return syncResult;
   }),
   getState: () => scoutState,
+  saveLocal: vi.fn(),
   checkpoint: vi.fn(async () => true),
 };
 
@@ -52,11 +52,6 @@ vi.mock("./command-scout.js", () => ({
 }));
 
 const { runSync } = await import("./sync.js");
-
-async function getMockState(): Promise<any> {
-  const mod = (await import("../core/local-state.js")) as any;
-  return mod._getMockState();
-}
 
 async function setMockState(state: any) {
   const mod = (await import("../core/local-state.js")) as any;
@@ -81,8 +76,38 @@ describe("runSync", () => {
     // checkpoint() is a no-op returning true. Unless runSync asks withScout to
     // persist, sync reports success while ~/.oss-scout/state.json is unchanged.
     await runSync();
-    const persisted = await getMockState();
-    expect(persisted.lastSearchAt).toBe("2026-08-07T00:00:00.000Z");
+    expect(fakeScout.saveLocal).toHaveBeenCalledOnce();
+  });
+
+  it("reports a failed gist sync, and only the final outcome (#439)", async () => {
+    const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+    fakeScout.checkpoint.mockResolvedValueOnce(false);
+    expect((await runSync()).persistFailed).toBe(true);
+    expect(stderr).toHaveBeenCalledWith(
+      expect.stringContaining("gist sync failed"),
+    );
+
+    // The scout's own push failed, but the retry went through.
+    fakeScout.syncOpenPRs.mockResolvedValueOnce({
+      ...syncResult,
+      persistFailed: true,
+    });
+    expect((await runSync()).persistFailed).toBeUndefined();
+    stderr.mockRestore();
+  });
+
+  it("saves what was recorded before a failure, and still reports it", async () => {
+    fakeScout.syncOpenPRs.mockRejectedValueOnce(new Error("Bad credentials"));
+    await expect(runSync()).rejects.toThrow("Bad credentials");
+    expect(fakeScout.saveLocal).toHaveBeenCalledOnce();
+  });
+
+  it("reports the original failure when saving fails as well", async () => {
+    fakeScout.syncOpenPRs.mockRejectedValueOnce(new Error("Bad credentials"));
+    fakeScout.saveLocal.mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+    await expect(runSync()).rejects.toThrow("Bad credentials");
   });
 
   it("still checkpoints for gist-mode scouts", async () => {

@@ -2,13 +2,18 @@
  * Config command — view and update oss-scout preferences.
  */
 
-import { loadLocalState, saveLocalState } from "../core/local-state.js";
+import {
+  loadLocalState,
+  saveLocalState,
+  withStateLock,
+} from "../core/local-state.js";
 import { ScoutPreferencesSchema } from "../core/schemas.js";
 import type { ScoutPreferences } from "../core/schemas.js";
 import {
   applyPreferenceField,
   PREFERENCE_KEYS,
 } from "../core/preference-fields.js";
+import { applyPreferences } from "../core/state-merge.js";
 
 /** What an unset value means, where "(none)" / "(not set)" would mislead. */
 const UNSET_LABELS: Record<string, string> = {
@@ -63,23 +68,32 @@ export function getConfigData(): ScoutPreferences {
  * Update a single preference by key.
  */
 export function runConfigSet(key: string, value: string): ScoutPreferences {
-  const state = loadLocalState();
-  const validated = applyPreferenceField(state.preferences, key, value);
-  state.preferences = validated;
-  state.preferencesUpdatedAt = new Date().toISOString(); // #117 merge recency
-  saveLocalState(state);
-
-  return validated;
+  return withStateLock(() => {
+    const state = loadLocalState();
+    const validated = applyPreferenceField(state.preferences, key, value);
+    applyPreferences(state, { [key]: validated[key] });
+    saveLocalState(state);
+    return validated;
+  });
 }
 
 /**
- * Reset preferences to defaults.
+ * Reset preferences to defaults. A deliberate choice for every key, so it
+ * also wins over the gist if sync is turned on again.
  */
 export function runConfigReset(): ScoutPreferences {
-  const state = loadLocalState();
-  const defaults = ScoutPreferencesSchema.parse({});
-  state.preferences = defaults;
-  state.preferencesUpdatedAt = new Date().toISOString(); // #117 merge recency
-  saveLocalState(state);
-  return defaults;
+  return withStateLock(() => {
+    const state = loadLocalState();
+    const defaults = ScoutPreferencesSchema.parse({});
+    // Also clear keys without a default (scope) or unknown to this binary.
+    const cleared = Object.fromEntries(
+      [...PREFERENCE_KEYS, ...Object.keys(state.preferences)].map((key) => [
+        key,
+        undefined,
+      ]),
+    );
+    applyPreferences(state, { ...cleared, ...defaults });
+    saveLocalState(state);
+    return defaults;
+  });
 }

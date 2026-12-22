@@ -43,14 +43,29 @@ import type {
   VetListEntry,
 } from "./core/types.js";
 import { CONCRETE_STRATEGIES } from "./core/schemas.js";
-import { GistStateStore, mergeStates } from "./core/gist-state-store.js";
+import { GistStateStore } from "./core/gist-state-store.js";
+import {
+  applyPreferences,
+  isManualSkip,
+  stampAfter,
+  withoutExpired,
+  mergeGistState,
+  mergeStates,
+  tombstoneKey,
+  type TombstoneList,
+} from "./core/state-merge.js";
 import type {
   DegradedReason,
   GistOctokitLike,
 } from "./core/gist-state-store.js";
 import { getOctokit } from "./core/github.js";
 import type { Octokit } from "@octokit/rest";
-import { loadLocalState, saveLocalState } from "./core/local-state.js";
+import {
+  loadLocalState,
+  readLocalState,
+  saveLocalState,
+  withStateLock,
+} from "./core/local-state.js";
 import { warn, setLogLevel } from "./core/logger.js";
 import { extractRepoFromUrl, parseGitHubUrl } from "./core/utils.js";
 import {
@@ -61,6 +76,7 @@ import {
   ValidationError,
 } from "./core/errors.js";
 import { getHttpCache } from "./core/http-cache.js";
+import { calculateRepoScore } from "./core/issue-scoring.js";
 import { isSkipRemembered, rememberSkip } from "./core/warm-repos.js";
 
 /** Vetter skip reasons that come from the existing-PR check. */
@@ -106,7 +122,12 @@ export function toGistOctokit(octokit: Octokit): GistOctokitLike {
         return { data: { id: data.id, files } };
       },
       async create(params) {
-        const { data } = await octokit.gists.create(params);
+        // A lost reply does not mean nothing was created, so the client must
+        // not send this again (#450).
+        const { data } = await octokit.gists.create({
+          ...params,
+          request: { retries: 0 },
+        });
         if (!data.id) throw new Error("Gist create returned no id");
         return { data: { id: data.id } };
       },
@@ -173,7 +194,7 @@ export async function createScout(config: ScoutConfig): Promise<OssScout> {
       warn("scout", offlineModeMessage(result.degradedReason));
     }
     const localState = loadLocalState();
-    state = mergeStates(localState, result.state);
+    state = mergeGistState(localState, result.state);
     if (config.gistId) {
       state.gistId = config.gistId;
     } else if (result.gistId) {
@@ -233,7 +254,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * looking new (#419).
    */
   private recordRunStart(): void {
-    this.state.lastSearchAt = new Date().toISOString();
+    // Later than any run it was merged with, also on a machine whose clock is
+    // behind: a merge keeps the latest start.
+    this.state.lastSearchAt = stampAfter(this.state.lastSearchAt);
     this.dirty = true;
   }
 
@@ -255,6 +278,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         .filter(
           (s) =>
             !(
+              !isManualSkip(s) &&
               unlockedRepos.has(s.repo.toLowerCase()) &&
               LINKED_PR_SKIP_REASON.test(s.reason ?? "")
             ),
@@ -590,12 +614,30 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       if (firstHardError) break;
       const task = this.vetIssue(item.issueUrl)
         .then((candidate) => {
+          const status = this.classifyVetResult(candidate);
+          // A failed check reports a pass, so "available" would be a guess.
+          // As an error it leaves the recorded status alone (#450).
+          if (
+            status === "still_available" &&
+            candidate.availabilityUnknown !== undefined
+          ) {
+            results.push({
+              issueUrl: item.issueUrl,
+              repo: item.repo,
+              number: item.number,
+              title: item.title,
+              status: "error",
+              ok: false,
+              errorMessage: `Could not check availability: ${candidate.availabilityUnknown}`,
+            });
+            return;
+          }
           results.push({
             issueUrl: item.issueUrl,
             repo: item.repo,
             number: item.number,
             title: item.title,
-            status: this.classifyVetResult(candidate),
+            status,
             ok: true,
             recommendation: candidate.recommendation,
             viabilityScore: candidate.viabilityScore,
@@ -675,23 +717,30 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       const status = currentStatus.get(saved.issueUrl);
       if (status !== undefined && status !== "error") {
         saved.lastStatus = status;
+        saved.lastStatusAt = stampAfter(saved.lastStatusAt);
       }
     }
     if (results.length > 0) this.dirty = true;
 
     let prunedCount: number | undefined;
     if (options?.prune) {
+      // "error" says nothing about the issue, so an outage must not empty the
+      // list (#450).
       const unavailableUrls = new Set(
         results
-          .filter((r) => r.status !== "still_available")
+          .filter((r) => r.status !== "still_available" && r.status !== "error")
           .map((r) => r.issueUrl),
       );
-      const before = (this.state.savedResults ?? []).length;
-      this.state.savedResults = (this.state.savedResults ?? []).filter(
+      const saved = this.state.savedResults ?? [];
+      const pruned = saved.filter((r) => unavailableUrls.has(r.issueUrl));
+      this.state.savedResults = saved.filter(
         (r) => !unavailableUrls.has(r.issueUrl),
       );
-      prunedCount = before - (this.state.savedResults?.length ?? 0);
-      if (prunedCount > 0) this.addTombstones([...unavailableUrls]);
+      prunedCount = pruned.length;
+      this.addTombstones(
+        "saved",
+        pruned.map((r) => ({ url: r.issueUrl, at: r.lastSeenAt })),
+      );
       this.dirty = true;
     }
 
@@ -805,17 +854,27 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
 
   /**
    * Record that a PR was merged in this repo.
-   * Updates the merged PRs list and recalculates the repo score.
+   * Updates the merged PRs list and recalculates the repo score. The PR may
+   * have been closed and reopened before, so earlier records of it are
+   * dropped, or it would count as both merged and closed (#440).
    */
   recordMergedPR(pr: MergedPRRecord): void {
     const existing = this.state.mergedPRs ?? [];
+    const closed = this.state.closedPRs ?? [];
+    const open = this.state.openPRs ?? [];
+    const isOther = (p: { url: string }) => p.url !== pr.url;
     // Deduplicate by URL
-    if (existing.some((p) => p.url === pr.url)) return;
+    const isNew = existing.every(isOther);
+    if (!isNew && closed.every(isOther) && open.every(isOther)) return;
 
-    this.state.mergedPRs = [
-      ...existing,
-      { url: pr.url, title: pr.title, mergedAt: pr.mergedAt },
-    ];
+    if (isNew) {
+      this.state.mergedPRs = [
+        ...existing,
+        { url: pr.url, title: pr.title, mergedAt: pr.mergedAt },
+      ];
+    }
+    this.state.closedPRs = closed.filter(isOther);
+    this.state.openPRs = open.filter(isOther);
     this.updateRepoScoreFromPRs(pr.repo);
     this.dirty = true;
   }
@@ -827,9 +886,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     const existing = this.state.closedPRs ?? [];
     if (existing.some((p) => p.url === pr.url)) return;
 
+    // Closed again after we saw it reopened, so it must not look like the
+    // closure that the reopening cancelled.
+    const reopenedAt = this.state.tombstones?.find(
+      (t) => tombstoneKey(t.list, t.url) === tombstoneKey("closed", pr.url),
+    )?.removedAt;
+    const closedAt =
+      reopenedAt !== undefined && pr.closedAt <= reopenedAt
+        ? stampAfter(reopenedAt)
+        : pr.closedAt;
     this.state.closedPRs = [
       ...existing,
-      { url: pr.url, title: pr.title, closedAt: pr.closedAt },
+      { url: pr.url, title: pr.title, closedAt },
     ];
     this.updateRepoScoreFromPRs(pr.repo);
     this.dirty = true;
@@ -837,16 +905,34 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
 
   /**
    * Record that a PR is currently open in this repo.
-   * Open PRs signal active engagement even when nothing is merged yet.
+   * Open PRs signal active engagement even when nothing is merged yet. A PR
+   * recorded as closed has been reopened, so that record is dropped; otherwise
+   * the next merge would take the PR for resolved.
    */
   recordOpenPR(pr: OpenPRRecord): void {
     const existing = this.state.openPRs ?? [];
-    if (existing.some((p) => p.url === pr.url)) return;
+    const closures = (this.state.closedPRs ?? []).filter(
+      (p) => p.url === pr.url,
+    );
+    const isNew = existing.every((p) => p.url !== pr.url);
+    if (!isNew && closures.length === 0) return;
 
-    this.state.openPRs = [
-      ...existing,
-      { url: pr.url, title: pr.title, openedAt: pr.openedAt },
-    ];
+    if (isNew) {
+      this.state.openPRs = [
+        ...existing,
+        { url: pr.url, title: pr.title, openedAt: pr.openedAt },
+      ];
+    }
+    if (closures.length > 0) {
+      this.state.closedPRs = this.state.closedPRs.filter(
+        (p) => p.url !== pr.url,
+      );
+      this.addTombstones(
+        "closed",
+        closures.map((p) => ({ url: p.url, at: p.closedAt })),
+      );
+      this.updateRepoScoreFromPRs(pr.repo);
+    }
     this.dirty = true;
   }
 
@@ -918,8 +1004,8 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
 
     this.state.openPRs = remaining;
     this.dirty = true;
-    await this.checkpoint();
-    return result;
+    const persisted = await this.checkpoint();
+    return persisted ? result : { ...result, persistFailed: true };
   }
 
   /**
@@ -950,19 +1036,17 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     };
 
     // Recalculate score
-    updated.score = this.calculateScore(updated);
+    updated.score = calculateRepoScore(updated);
     this.state.repoScores[repo] = updated;
     this.dirty = true;
   }
 
   /**
-   * Update user preferences.
+   * Update user preferences. Pass only the keys being set: each one is
+   * recorded as set now and wins the next merge (#405).
    */
   updatePreferences(updates: Partial<ScoutPreferences>): void {
-    this.state.preferences = { ...this.state.preferences, ...updates };
-    // Stamp so the gist merge keeps the fresher preferences instead of
-    // always taking the remote copy (#117).
-    this.state.preferencesUpdatedAt = new Date().toISOString();
+    applyPreferences(this.state, updates);
     this.dirty = true;
   }
 
@@ -980,17 +1064,27 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   /**
    * Save search candidates to state, deduplicating by URL.
    * If a candidate already exists, updates score/recommendation/lastSeenAt
-   * but preserves firstSeenAt.
+   * but preserves firstSeenAt. A manually skipped issue is not saved; an
+   * earlier skip by the vetter is dropped, because it has now changed its mind
+   * (#407).
    */
   saveResults(
     candidates: Array<
       IssueCandidate | (IssueCandidate & { horizon?: Horizon })
     >,
   ): void {
+    // Not before the start of this run, which can be ahead of the clock.
     const now = new Date().toISOString();
+    const runStart = this.state.lastSearchAt;
+    const firstSeenAt = runStart && runStart > now ? runStart : now;
     const existing = new Map(
       (this.state.savedResults ?? []).map((r) => [r.issueUrl, r]),
     );
+
+    const skips = new Map(
+      (this.state.skippedIssues ?? []).map((s) => [s.url.toLowerCase(), s]),
+    );
+    const overturned = new Set<string>();
 
     for (const c of candidates) {
       // A vetter "skip" is a decision, not a result: route it to the skip list
@@ -1010,11 +1104,22 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           title: c.issue.title,
           reason: c.reasonsToSkip.join("; ") || "vetter: skip",
           permanent,
+          source: "vetter",
         });
         continue;
       }
+      const skip = skips.get(c.issue.url.toLowerCase());
+      if (skip && isManualSkip(skip)) continue;
+      if (skip) {
+        overturned.add(c.issue.url.toLowerCase());
+        this.addTombstones("vetter-skips", [
+          { url: skip.url, at: skip.skippedAt },
+        ]);
+      }
       const prev = existing.get(c.issue.url);
       existing.set(c.issue.url, {
+        // Keeps lastStatus, which only vet-list sets, and unknown keys (#440).
+        ...prev,
         issueUrl: c.issue.url,
         repo: c.issue.repo,
         number: c.issue.number,
@@ -1023,14 +1128,19 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         recommendation: c.recommendation,
         viabilityScore: c.viabilityScore,
         searchPriority: c.searchPriority,
-        firstSeenAt: prev?.firstSeenAt ?? now,
-        lastSeenAt: now,
+        firstSeenAt: prev?.firstSeenAt ?? firstSeenAt,
+        lastSeenAt: this.stampFor(c.issue.url, prev?.lastSeenAt),
         lastScore: c.viabilityScore,
-        horizon: "horizon" in c ? c.horizon : undefined,
+        horizon: ("horizon" in c ? c.horizon : undefined) ?? prev?.horizon,
       });
     }
 
     this.state.savedResults = [...existing.values()];
+    if (overturned.size > 0) {
+      this.state.skippedIssues = this.getSkippedIssues().filter(
+        (s) => !overturned.has(s.url.toLowerCase()),
+      );
+    }
     this.dirty = true;
   }
 
@@ -1045,7 +1155,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * Clear all saved results.
    */
   clearResults(): void {
-    this.addTombstones((this.state.savedResults ?? []).map((r) => r.issueUrl));
+    this.addTombstones(
+      "saved",
+      (this.state.savedResults ?? []).map((r) => ({
+        url: r.issueUrl,
+        at: r.lastSeenAt,
+      })),
+    );
     this.state.savedResults = [];
     this.dirty = true;
   }
@@ -1053,15 +1169,41 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   /**
    * Record deletion tombstones (#117) so a later gist merge does not
    * resurrect these URLs from another machine's copy. A re-add with a newer
-   * timestamp overrides the tombstone in mergeStates.
+   * timestamp overrides the tombstone in mergeStates. A tombstone covers only
+   * the list it names (#445). `at` is the removed entry's own timestamp.
    */
-  private addTombstones(urls: string[]): void {
-    if (urls.length === 0) return;
-    const removedAt = new Date().toISOString();
-    const existing = this.state.tombstones ?? [];
-    const byUrl = new Map(existing.map((t) => [t.url, t]));
-    for (const url of urls) byUrl.set(url, { url, removedAt });
-    this.state.tombstones = [...byUrl.values()];
+  private addTombstones(
+    list: TombstoneList,
+    removed: { url: string; at: string }[],
+  ): void {
+    if (removed.length === 0) return;
+    const byKey = new Map(
+      withoutExpired(this.state.tombstones ?? []).map((t) => [
+        tombstoneKey(t.list, t.url),
+        t,
+      ]),
+    );
+    for (const { url, at } of removed) {
+      const key = tombstoneKey(list, url);
+      const removedAt = stampAfter(at, byKey.get(key)?.removedAt);
+      byKey.set(key, { url, removedAt, list });
+    }
+    this.state.tombstones = [...byKey.values()];
+  }
+
+  /**
+   * Timestamp for adding `url` to a list: later than `earlier` and than every
+   * deletion of it, whatever its list, because older binaries apply a
+   * tombstone to all lists.
+   */
+  private stampFor(url: string, ...earlier: (string | undefined)[]): string {
+    const key = url.toLowerCase();
+    return stampAfter(
+      ...earlier,
+      ...(this.state.tombstones ?? [])
+        .filter((t) => t.url.toLowerCase() === key)
+        .map((t) => t.removedAt),
+    );
   }
 
   // ── Skip List ───────────────────────────────────────────────────────
@@ -1069,6 +1211,10 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   /**
    * Skip an issue. Pass `permanent: false` for vetter-derived transient skips
    * so they expire via cullExpiredSkips (#348); manual skips default to permanent.
+   * A skip counts as the user's own, which the vetter never overrides, unless
+   * `source` is "vetter".
+   * @returns false when the issue was already skipped. Skipping by hand again
+   * still renews the date, so save the state in that case too.
    */
   skipIssue(
     url: string,
@@ -1078,46 +1224,73 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       title?: string;
       reason?: string;
       permanent?: boolean;
+      source?: "vetter";
     },
-  ): void {
+  ): boolean {
     const existing = this.state.skippedIssues ?? [];
-    const hit = existing.find((s) => s.url === url);
-    if (hit) {
-      // Upgrade a transient entry to permanent if a terminal reason is seen later
-      // (e.g., issue gets closed after a closed-competing-PR skip was recorded).
-      if (metadata?.permanent === true && hit.permanent !== true) {
-        hit.permanent = true;
-        // Bump skippedAt so the upgraded entry wins the gist merge over the
-        // stale transient copy, and outlives a cull tombstone another
-        // machine recorded for that copy.
-        hit.skippedAt = new Date().toISOString();
-        this.dirty = true;
-      }
-      return;
-    }
     const permanent = metadata?.permanent ?? true;
-    this.state.skippedIssues = [
-      ...existing,
-      {
-        url,
-        repo: metadata?.repo ?? "",
-        number: metadata?.number ?? 0,
-        title: metadata?.title ?? "",
-        skippedAt: new Date().toISOString(),
-        permanent,
-        ...(metadata?.reason ? { reason: metadata.reason } : {}),
-      },
-    ];
+    const reason = metadata?.reason;
+    const manual = metadata?.source !== "vetter";
+    const key = url.toLowerCase();
+    const hit = existing.find((s) => s.url.toLowerCase() === key);
+    const skippedAt = this.stampFor(
+      url,
+      hit?.skippedAt,
+      ...(this.state.savedResults ?? [])
+        .filter((r) => r.issueUrl.toLowerCase() === key)
+        .map((r) => r.lastSeenAt),
+    );
+    if (hit) {
+      // Upgrade a transient entry to permanent if a terminal reason is seen
+      // later (e.g., issue gets closed after a closed-competing-PR skip was
+      // recorded), and any vetter entry to a manual one: search() lets some
+      // vetter skips through by their reason, so a manual skip must not keep
+      // it (#407).
+      const wasManual = isManualSkip(hit);
+      const upgrade =
+        (permanent && hit.permanent === false) || (manual && !wasManual);
+      if (!upgrade) {
+        if (manual) {
+          // Deciding again must outlive an unskip made elsewhere in between.
+          hit.skippedAt = skippedAt;
+          this.dirty = true;
+        }
+        return false;
+      }
+      hit.permanent = permanent || hit.permanent !== false;
+      hit.source = manual || wasManual ? "user" : "vetter";
+      if (reason) hit.reason = reason;
+      else delete hit.reason;
+      // Bump skippedAt so the upgraded entry wins the gist merge over the
+      // stale transient copy, and outlives a cull tombstone another
+      // machine recorded for that copy.
+      hit.skippedAt = skippedAt;
+    } else {
+      this.state.skippedIssues = [
+        ...existing,
+        {
+          url,
+          repo: metadata?.repo ?? "",
+          number: metadata?.number ?? 0,
+          title: metadata?.title ?? "",
+          skippedAt,
+          permanent,
+          source: manual ? "user" : "vetter",
+          ...(reason ? { reason } : {}),
+        },
+      ];
+    }
     // Also remove from saved results if present. No tombstone needed: the
     // skip entry itself is the durable record, and mergeStates reconciles
     // saved results against the skip list so a merge can't resurrect a
     // skipped URL into the saved list (#117).
     if (this.state.savedResults) {
       this.state.savedResults = this.state.savedResults.filter(
-        (r) => r.issueUrl !== url,
+        (r) => r.issueUrl.toLowerCase() !== key,
       );
     }
     this.dirty = true;
+    return true;
   }
 
   /**
@@ -1131,11 +1304,14 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * Remove a specific issue from the skip list.
    */
   unskipIssue(url: string): void {
-    const before = (this.state.skippedIssues ?? []).length;
-    this.state.skippedIssues = (this.state.skippedIssues ?? []).filter(
-      (s) => s.url !== url,
+    const key = url.toLowerCase();
+    const isHit = (s: SkippedIssue) => s.url.toLowerCase() === key;
+    const skips = this.state.skippedIssues ?? [];
+    this.state.skippedIssues = skips.filter((s) => !isHit(s));
+    this.addTombstones(
+      "skipped",
+      skips.filter(isHit).map((s) => ({ url, at: s.skippedAt })),
     );
-    if (this.state.skippedIssues.length < before) this.addTombstones([url]);
     this.dirty = true;
   }
 
@@ -1143,7 +1319,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    * Clear all skipped issues.
    */
   clearSkippedIssues(): void {
-    this.addTombstones((this.state.skippedIssues ?? []).map((s) => s.url));
+    this.addTombstones(
+      "skipped",
+      (this.state.skippedIssues ?? []).map((s) => ({
+        url: s.url,
+        at: s.skippedAt,
+      })),
+    );
     this.state.skippedIssues = [];
     this.dirty = true;
   }
@@ -1160,7 +1342,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   cullExpiredSkips(maxDays: number = 90): number {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - maxDays);
-    const culledUrls: string[] = [];
+    const culled: { url: string; at: string }[] = [];
     this.state.skippedIssues = (this.state.skippedIssues ?? []).filter((s) => {
       // Permanent entries are never culled.
       if (s.permanent !== false) return true;
@@ -1169,14 +1351,14 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
         return true; // keep entries with invalid dates rather than silently dropping
       }
       if (d >= cutoff) return true;
-      culledUrls.push(s.url);
+      culled.push({ url: s.url, at: s.skippedAt });
       return false;
     });
-    if (culledUrls.length > 0) {
-      this.addTombstones(culledUrls);
+    if (culled.length > 0) {
+      this.addTombstones("expired-skips", culled);
       this.dirty = true;
     }
-    return culledUrls.length;
+    return culled.length;
   }
 
   // ── Persistence ─────────────────────────────────────────────────────
@@ -1186,6 +1368,49 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
    */
   isDirty(): boolean {
     return this.dirty;
+  }
+
+  /**
+   * Save to ~/.oss-scout/state.json, first merging in what other processes
+   * wrote there since this scout loaded it. An MCP server runs for days (#294)
+   * and a full CLI search for minutes (#409), so writing the state as loaded
+   * would drop their changes. Throws when the file cannot be read or written.
+   *
+   * checkpoint() calls this in local mode. The CLI calls it directly, because
+   * its scouts also save locally in the other modes.
+   */
+  saveLocal(): void {
+    withStateLock(() => {
+      this.state = mergeStates(this.state, loadLocalState());
+      saveLocalState(this.state);
+    });
+  }
+
+  /**
+   * Run a synchronous reload, change and checkpoint while no other process
+   * saves state.json. `fn` may return a promise, but only what it does before
+   * its first await is covered. Runs `fn` as is in the other modes, which do
+   * not save that file and may have no writable home folder.
+   */
+  withLocalLock<T>(fn: () => T): T {
+    return this.persistLocal ? withStateLock(fn) : fn();
+  }
+
+  /**
+   * Pick up what other processes saved to ~/.oss-scout/state.json, keeping
+   * changes not yet saved here (#440). For a long-lived local-mode scout; does
+   * nothing in the other modes. A missing or unreadable file leaves the state
+   * as it is.
+   */
+  reloadLocal(): void {
+    if (!this.persistLocal) return;
+    try {
+      const saved = readLocalState();
+      if (!saved) return;
+      this.state = this.dirty ? mergeStates(this.state, saved) : saved;
+    } catch (err) {
+      warn("scout", `State was not reloaded: ${errorMessage(err)}`);
+    }
   }
 
   /**
@@ -1206,13 +1431,9 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       // claimed success while saving nothing (#116). A failed write keeps
       // the dirty flag and reports failure.
       try {
-        // Reload-and-merge before writing: a long-lived scout (the MCP
-        // server runs for days) would otherwise last-writer-wins clobber
-        // state.json changes made by the CLI since boot (#294). The
-        // tombstone-aware merge preserves both sides, mirroring gist mode.
-        this.state = mergeStates(this.state, loadLocalState());
-        saveLocalState(this.state);
-      } catch {
+        this.saveLocal();
+      } catch (err) {
+        warn("scout", `State was not saved: ${errorMessage(err)}`);
         return false;
       }
     }
@@ -1248,26 +1469,5 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
               .sort((a, b) => b.mergedAt.localeCompare(a.mergedAt))[0]?.mergedAt
           : undefined,
     });
-  }
-
-  /**
-   * Calculate repo score from observed data.
-   * base 5, +1 per merged PR (max +3), -1 per closed-without-merge (max -3),
-   * +1 active maintainers, -2 hostile comments, clamped to [1, 10].
-   *
-   * `isResponsive` is intentionally NOT scored (#167): nothing in oss-scout
-   * ever computes it, so awarding +1 for it was dead weight that the
-   * now-computed `hasActiveMaintainers` signal already covers as the activity
-   * proxy. The field is retained on RepoSignals for backward compatibility but
-   * no longer affects the score. With the current signals the reachable range
-   * is [1, 9]; the upper clamp stays as defensive hygiene.
-   */
-  private calculateScore(repoScore: RepoScore): number {
-    let score = 5;
-    score += Math.min(repoScore.mergedPRCount, 3);
-    score -= Math.min(repoScore.closedWithoutMergeCount, 3);
-    if (repoScore.signals.hasActiveMaintainers) score += 1;
-    if (repoScore.signals.hasHostileComments) score -= 2;
-    return Math.max(1, Math.min(10, score));
   }
 }

@@ -48,12 +48,13 @@ $ oss-scout setup
 
 Detecting GitHub username...
 GitHub username [yourname]:
-Preferred languages (or "any" for all) [any]: typescript, rust
+Preferred languages (comma-separated, or "any" for all) [any]: typescript, rust
 Issue labels to search for [good first issue, help wanted]:
-Difficulty scope (beginner, intermediate, advanced) [all]: beginner, intermediate
+Difficulty scope (beginner, intermediate, advanced, or "all") [all]: beginner, intermediate
 Minimum repo stars [50]: 100
-Project categories (nonprofit, devtools, infrastructure, web-frameworks, data-ml, education) [none]: devtools
-Repos to exclude (owner/repo, comma-separated, optional):
+Project categories (nonprofit, devtools, infrastructure, web-frameworks, data-ml, education, or "none") [none]: devtools
+Repos to exclude (owner/repo, comma-separated, or "none") [none]:
+Local SLM triage model for faster pre-filtering (Ollama model id, e.g. gemma4:e4b, or "none") [none]:
 
 ✅ Setup complete! Preferences saved.
 ```
@@ -189,7 +190,7 @@ oss-scout vet-list --prune    # re-vet and remove stale issues
 
 ### Skip list
 
-Skip issues you don't want to see again. Skipped issues are excluded from future search results permanently; issues the vetter rejects land here too, with the reason.
+Skip issues you don't want to see again. Skipped issues are excluded from future search results permanently; issues the vetter rejects land here too, with the reason. Those can come back: some expire after 90 days, and one that is vetted again and passes moves to your saved results. `skip add` makes such a skip permanent.
 
 ```bash
 oss-scout skip add https://github.com/owner/repo/issues/123    # skip an issue
@@ -212,13 +213,17 @@ Your GitHub token needs the `gist` scope: `gh auth refresh -s gist`
 
 State is pushed to the gist after each search, features, vet-list, sync, or skip change. `setup`, `bootstrap` and `config` save locally, and the next of those commands pushes them. When you run oss-scout on a different machine, it finds the gist and pulls the latest state.
 
+Each preference is merged on its own, and the value set last wins, so two machines can change different settings and a new machine picks up what is already in the gist. `persistence` itself is never taken from the gist: turn sync on or off on each machine. `config reset` counts as setting every preference, so its defaults replace the gist's values if you turn sync on again.
+
 ## Configuration
 
 ### Interactive setup
 
 ```bash
-oss-scout setup    # first-run interactive configuration
+oss-scout setup    # interactive configuration
 ```
+
+Safe to run again: each prompt shows the current value, Enter keeps it, and preferences that setup does not ask about stay as they are.
 
 ### View and update individual settings
 
@@ -400,7 +405,7 @@ Note: --debug is program-level; --json is a per-subcommand flag (it goes after
 the command, e.g. `oss-scout search --json`, not `oss-scout --json search`).
 
 Setup:
-  setup                         Interactive first-run configuration
+  setup                         Interactive configuration (safe to re-run)
   bootstrap                     Import starred repos and PR history from GitHub
   sync                          Reconcile tracked open PRs (mark merged/closed)
 
@@ -477,6 +482,7 @@ Automatically filtered out:
 ├── category-mapping        Project categories to GitHub topic mapping
 ├── http-cache              ETag response caching, in-flight deduplication
 ├── gist-state-store        Gist-backed persistence with conflict resolution
+├── state-merge             Merge rules for each state field and preference
 └── ScoutState (Zod)        Preferences, repo scores, PR history, saved results
 ```
 

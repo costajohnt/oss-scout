@@ -11,6 +11,7 @@ vi.mock("../core/local-state.js", () => {
     saveLocalState: (state: any) => {
       mockState = state;
     },
+    withStateLock: (fn: () => unknown) => fn(),
     hasLocalState: () => true,
     _setMockState: (state: any) => {
       mockState = state;
@@ -126,6 +127,55 @@ describe("skip command", () => {
 
       const state = await getMockState();
       expect(state.skippedIssues).toHaveLength(1);
+    });
+
+    it("saves the new date when a skip is repeated", async () => {
+      const url = "https://github.com/owner/repo/issues/1";
+      const state = ScoutStateSchema.parse({ version: 1 });
+      state.skippedIssues = [
+        {
+          url,
+          repo: "owner/repo",
+          number: 1,
+          title: "t",
+          skippedAt: "2026-06-01T00:00:00.000Z",
+          permanent: true,
+        },
+      ];
+      await setMockState(structuredClone(state));
+
+      expect((await runSkip({ issueUrl: url, state })).alreadySkipped).toBe(
+        true,
+      );
+
+      const [entry] = (await getMockState()).skippedIssues;
+      expect(entry.skippedAt > "2026-06-02").toBe(true);
+    });
+
+    it("makes a skip the vetter recorded permanent (#407)", async () => {
+      const url = "https://github.com/owner/repo/issues/1";
+      const state = ScoutStateSchema.parse({ version: 1 });
+      state.skippedIssues = [
+        {
+          url,
+          repo: "owner/repo",
+          number: 1,
+          title: "t",
+          skippedAt: "2026-06-01T00:00:00.000Z",
+          permanent: false,
+          reason: "Has existing PR",
+        },
+      ];
+      await setMockState(state);
+
+      expect(await runSkip({ issueUrl: url })).toEqual({
+        skipped: true,
+        alreadySkipped: false,
+      });
+
+      const [entry] = (await getMockState()).skippedIssues;
+      expect(entry.permanent).toBe(true);
+      expect(entry.reason).toBeUndefined();
     });
 
     it("removes issue from saved results when skipping", async () => {

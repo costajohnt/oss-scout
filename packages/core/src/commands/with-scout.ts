@@ -11,7 +11,7 @@
 
 import { buildCommandScout } from "./command-scout.js";
 import { requireGitHubToken, getGitHubToken } from "../core/utils.js";
-import { loadLocalState, saveLocalState } from "../core/local-state.js";
+import { loadLocalState } from "../core/local-state.js";
 import { errorMessage } from "../core/errors.js";
 import { warn } from "../core/logger.js";
 import type { OssScout } from "../scout.js";
@@ -21,15 +21,17 @@ const GIST_SYNC_WARNING =
   "Warning: changes saved locally but gist sync failed.";
 
 /**
- * Write the scout's state to disk and push the gist checkpoint, warning to
+ * Merge the scout's state into the local file and push the gist checkpoint, warning to
  * stderr if the gist push failed (local save still succeeded).
+ * @returns false when the gist push failed.
  */
-export async function persistScout(scout: OssScout): Promise<void> {
-  saveLocalState(scout.getState());
+export async function persistScout(scout: OssScout): Promise<boolean> {
+  scout.saveLocal();
   const persisted = await scout.checkpoint();
   if (!persisted) {
     console.error(GIST_SYNC_WARNING);
   }
+  return persisted;
 }
 
 export interface WithScoutOptions {

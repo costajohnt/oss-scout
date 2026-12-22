@@ -8,14 +8,10 @@
 import * as fs from "fs";
 import * as path from "path";
 import { ScoutStateSchema, parseScoutState } from "./schemas.js";
-import type {
-  ScoutState,
-  RepoScore,
-  SavedCandidate,
-  SkippedIssue,
-} from "./schemas.js";
+import type { ScoutState } from "./schemas.js";
 import { getDataDir } from "./utils.js";
-import { writeFileAtomic } from "./local-state.js";
+import { readStateFile, withFileLock, writeFileAtomic } from "./local-state.js";
+import { mergeGistState } from "./state-merge.js";
 import { debug, warn } from "./logger.js";
 import {
   errorMessage,
@@ -23,6 +19,8 @@ import {
   isRateLimitError,
   rethrowIfFatal,
 } from "./errors.js";
+
+export { mergeStates } from "./state-merge.js";
 
 const MODULE = "gist-state";
 
@@ -109,6 +107,9 @@ function getCachePath(): string {
 export class GistStateStore {
   private gistId: string | null = null;
 
+  /** The cache exists but could not be read, so it must not be replaced. */
+  private cacheUnreadable = false;
+
   constructor(private octokit: GistOctokitLike) {}
 
   /**
@@ -132,15 +133,18 @@ export class GistStateStore {
    * Push state to the gist. Also writes to local cache as fallback.
    */
   async push(state: ScoutState): Promise<boolean> {
+    // First, because an auth or rate-limit error below throws. The next
+    // bootstrap merges the cache into the gist, so nothing is lost.
+    this.writeCache(state);
+
     if (!this.gistId) {
       warn(MODULE, "No gist ID — cannot push");
-      this.writeCache(state);
       return false;
     }
 
     // Fetch the current gist and merge before writing, so a concurrent push
     // from another machine is not blindly clobbered (#117). The deletion
-    // tombstones in mergeStates keep removals from resurfacing. A fetch
+    // tombstones in the merge keep removals from resurfacing. A fetch
     // failure (not auth/rate-limit, which propagate) degrades to writing the
     // local snapshot, the prior best-effort behavior.
     //
@@ -153,13 +157,12 @@ export class GistStateStore {
     try {
       const remote = await this.fetchGistState(this.gistId);
       if (remote.kind === "ok") {
-        toWrite = mergeStates(state, remote.state);
+        toWrite = mergeGistState(state, remote.state);
       } else if (remote.kind === "invalid") {
         // The remote holds content this binary can't validate — possibly a
         // newer state version or recoverable corruption. Overwriting would
         // destroy it; mirror the bootstrap guard ("using local cache to
         // avoid data loss") and report sync failure instead (#286).
-        this.writeCache(state);
         warn(
           MODULE,
           "Remote gist content failed validation — not overwriting it. Changes saved locally; gist sync skipped.",
@@ -238,24 +241,7 @@ export class GistStateStore {
 
     // 2. Search user's gists
     const search = await this.searchForGist();
-    if (search.id) {
-      debug(MODULE, `Found gist via search: ${search.id}`);
-      this.saveGistId(search.id);
-      this.gistId = search.id;
-      const fetched = await this.fetchGistState(search.id);
-      if (fetched.kind === "ok") {
-        const state = this.mergeCacheInto(fetched.state);
-        this.writeCache(state);
-        return { gistId: search.id, state, created: false };
-      }
-      // Gist exists but content failed validation — fall back to cache
-      // to avoid overwriting the user's data by creating a new gist.
-      warn(
-        MODULE,
-        `Found existing gist ${search.id} but content failed validation. Using local cache to avoid data loss.`,
-      );
-      return this.bootstrapFromCache("unknown");
-    }
+    if (search.id) return this.adoptGist(search.id);
     if (!search.exhaustive) {
       // The account has more gists than we scanned; an existing state gist
       // may sit beyond the scan window, and creating a new one would fork
@@ -268,12 +254,47 @@ export class GistStateStore {
 
     // 3. Create new gist
     debug(MODULE, "No existing gist found, creating new one");
-    const freshState = ScoutStateSchema.parse({ version: 1 });
-    const newId = await this.createGist(freshState);
+    // Not necessarily a first run: the gist may have been deleted, and then
+    // the cache is the last good copy (#410). It names the deleted gist.
+    const cached = this.readCache();
+    const state: ScoutState = cached
+      ? { ...cached, gistId: undefined }
+      : ScoutStateSchema.parse({ version: 1 });
+    let newId: string;
+    try {
+      newId = await this.createGist(state);
+    } catch (err) {
+      // The gist may exist even though the reply never arrived; use it rather
+      // than leave it behind and create another one next time (#450).
+      rethrowIfFatal(err);
+      const retry = await this.searchForGist();
+      if (!retry.id) throw err;
+      return this.adoptGist(retry.id);
+    }
     this.saveGistId(newId);
     this.gistId = newId;
-    this.writeCache(freshState);
-    return { gistId: newId, state: freshState, created: true };
+    this.writeCache(state);
+    return { gistId: newId, state, created: true };
+  }
+
+  /** Use an existing state gist found by search. */
+  private async adoptGist(gistId: string): Promise<BootstrapResult> {
+    debug(MODULE, `Found gist via search: ${gistId}`);
+    this.saveGistId(gistId);
+    this.gistId = gistId;
+    const fetched = await this.fetchGistState(gistId);
+    if (fetched.kind === "ok") {
+      const state = this.mergeCacheInto(fetched.state);
+      this.writeCache(state);
+      return { gistId, state, created: false };
+    }
+    // Gist exists but content failed validation — fall back to cache
+    // to avoid overwriting the user's data by creating a new gist.
+    warn(
+      MODULE,
+      `Found existing gist ${gistId} but content failed validation. Using local cache to avoid data loss.`,
+    );
+    return this.bootstrapFromCache("unknown");
   }
 
   private bootstrapFromCache(reason: DegradedReason): BootstrapResult {
@@ -391,280 +412,42 @@ export class GistStateStore {
    * Merge the local state-cache into a freshly fetched gist state before it
    * overwrites the cache (#117). Without this, a prior failed push left its
    * only copy of the user's changes in state-cache.json, which the next
-   * successful bootstrap silently clobbered. Tombstone-aware mergeStates
+   * successful bootstrap silently clobbered. Tombstone-aware merging
    * keeps both sides' real changes.
    */
   private mergeCacheInto(fetched: ScoutState): ScoutState {
     const cached = this.readCache();
-    return cached ? mergeStates(cached, fetched) : fetched;
+    return cached ? mergeGistState(cached, fetched) : fetched;
   }
 
   private readCache(): ScoutState | null {
     try {
-      const raw = fs.readFileSync(getCachePath(), "utf-8");
-      return parseScoutState(JSON.parse(raw));
+      return readStateFile(getCachePath());
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== "ENOENT") {
-        warn(MODULE, `Failed to read state cache: ${errorMessage(err)}`);
-      }
+      this.cacheUnreadable = true;
+      warn(MODULE, `Continuing without the state cache: ${errorMessage(err)}`);
       return null;
     }
   }
 
+  /**
+   * Merges with what is there: after another process's failed push, the cache
+   * holds the only copy of its changes. `gistId` is this state's, because the
+   * cached one may name a deleted gist (#410).
+   */
   private writeCache(state: ScoutState): void {
+    if (this.cacheUnreadable) return;
     try {
-      writeFileAtomic(getCachePath(), JSON.stringify(state, null, 2) + "\n");
+      const cachePath = getCachePath();
+      withFileLock(cachePath, () => {
+        const cached = readStateFile(cachePath);
+        const toWrite = cached
+          ? { ...mergeGistState(state, cached), gistId: state.gistId }
+          : state;
+        writeFileAtomic(cachePath, JSON.stringify(toWrite, null, 2) + "\n");
+      });
     } catch (err) {
       warn(MODULE, `Failed to write cache: ${errorMessage(err)}`);
     }
   }
-}
-
-// ── State merging ────────────────────────────────────────────────────
-
-/**
- * Merge two ScoutState objects with conflict resolution:
- * - repoScores: per-repo, keep the one with more total PR activity
- * - mergedPRs/closedPRs/openPRs: union by URL
- * - preferences: remote wins
- * - starredRepos: keep the list with the fresher timestamp
- * - savedResults: union by issueUrl, keep newer lastSeenAt
- * - unknown top-level keys (from a newer binary, #137): carried over via
- *   spreads, remote wins on conflicts to mirror the preferences rule
- */
-/** Retain tombstones this long so a slow-to-sync machine still honors them. */
-const TOMBSTONE_TTL_MS = 90 * 24 * 60 * 60 * 1000;
-
-type Tombstone = { url: string; removedAt: string };
-
-/**
- * Merge tombstones from both sides (newest removedAt per URL wins) and drop
- * any older than the TTL so the list cannot grow without bound (#117).
- */
-function mergeTombstones(local: Tombstone[], remote: Tombstone[]): Tombstone[] {
-  const cutoff = Date.now() - TOMBSTONE_TTL_MS;
-  const byUrl = new Map<string, Tombstone>();
-  for (const t of [...local, ...remote]) {
-    const existing = byUrl.get(t.url);
-    if (!existing || t.removedAt > existing.removedAt) byUrl.set(t.url, t);
-  }
-  return [...byUrl.values()].filter((t) => {
-    // An unparseable removedAt is dropped: keeping it (the old behavior)
-    // made it immortal — it never aged past the TTL and, compared lexically
-    // in applyTombstones, suppressed its URL on every merge forever (#292).
-    const ts = new Date(t.removedAt).getTime();
-    return Number.isFinite(ts) && ts >= cutoff;
-  });
-}
-
-/**
- * Drop merged items that a tombstone deleted, unless the item was re-added
- * after the deletion (item timestamp newer than the tombstone) (#117).
- */
-function applyTombstones<T>(
-  items: T[],
-  tombstones: Tombstone[],
-  urlOf: (item: T) => string,
-  touchedAtOf: (item: T) => string,
-): T[] {
-  if (tombstones.length === 0) return items;
-  const byUrl = new Map(tombstones.map((t) => [t.url, t.removedAt]));
-  return items.filter((item) => {
-    const removedAt = byUrl.get(urlOf(item));
-    if (removedAt === undefined) return true;
-    // Keep only if re-added strictly after the deletion
-    return touchedAtOf(item) > removedAt;
-  });
-}
-
-export function mergeStates(local: ScoutState, remote: ScoutState): ScoutState {
-  const tombstones = mergeTombstones(
-    local.tombstones ?? [],
-    remote.tombstones ?? [],
-  );
-  const savedResults = applyTombstones(
-    mergeSavedResults(local.savedResults ?? [], remote.savedResults ?? []),
-    tombstones,
-    (r) => r.issueUrl,
-    (r) => r.lastSeenAt,
-  );
-  const skippedIssues = applyTombstones(
-    mergeSkippedIssues(local.skippedIssues ?? [], remote.skippedIssues ?? []),
-    tombstones,
-    (s) => s.url,
-    (s) => s.skippedAt,
-  );
-  // A skipped URL must never linger in saved results (skipIssue's own
-  // invariant). Enforce it after the merge so a remote copy can't resurrect
-  // a now-skipped result into the saved list (#117).
-  const skippedUrls = new Set(skippedIssues.map((s) => s.url));
-  const savedResultsFinal = savedResults.filter(
-    (r) => !skippedUrls.has(r.issueUrl),
-  );
-
-  // Preferences: keep the side with the fresher preferencesUpdatedAt instead
-  // of always taking remote, which silently reverted a local edit (#117).
-  const localPrefsTs = local.preferencesUpdatedAt;
-  const remotePrefsTs = remote.preferencesUpdatedAt;
-  const localPrefsWin =
-    localPrefsTs !== undefined &&
-    (remotePrefsTs === undefined || localPrefsTs > remotePrefsTs);
-  const preferences = localPrefsWin ? local.preferences : remote.preferences;
-  const preferencesUpdatedAt = pickFresherTimestamp(
-    localPrefsTs,
-    remotePrefsTs,
-  );
-
-  // A resolved PR must never reappear as open. openPRs removals carry no
-  // tombstone, so the plain union resurrected PRs that sync had just
-  // recorded as merged/closed — in local mode this meant openPRs could
-  // never shrink and every sync re-checked every resolved PR forever
-  // (#303). Presence in the merged mergedPRs/closedPRs is authoritative
-  // removal; this also self-heals states corrupted before the fix.
-  const mergedPRsFinal = unionByUrl(local.mergedPRs, remote.mergedPRs);
-  const closedPRsFinal = unionByUrl(local.closedPRs, remote.closedPRs);
-  const resolvedUrls = new Set([
-    ...mergedPRsFinal.map((p) => p.url),
-    ...closedPRsFinal.map((p) => p.url),
-  ]);
-  const openPRsFinal = unionByUrl(
-    local.openPRs ?? [],
-    remote.openPRs ?? [],
-  ).filter((p) => !resolvedUrls.has(p.url));
-
-  return {
-    ...local,
-    ...remote,
-    version: 1,
-    stateRevision: Math.max(local.stateRevision, remote.stateRevision),
-    preferences,
-    preferencesUpdatedAt,
-    tombstones,
-    repoScores: mergeRepoScores(local.repoScores, remote.repoScores),
-    starredRepos: mergeStarredRepos(local, remote),
-    starredReposLastFetched: pickFresherTimestamp(
-      local.starredReposLastFetched,
-      remote.starredReposLastFetched,
-    ),
-    mergedPRs: mergedPRsFinal,
-    closedPRs: closedPRsFinal,
-    openPRs: openPRsFinal,
-    savedResults: savedResultsFinal,
-    skippedIssues,
-    lastSearchAt: pickFresherTimestamp(local.lastSearchAt, remote.lastSearchAt),
-    lastRunAt:
-      pickFresherTimestamp(local.lastRunAt, remote.lastRunAt) ??
-      new Date().toISOString(),
-    gistId: remote.gistId ?? local.gistId,
-    searchRotation: mergeSearchRotation(
-      local.searchRotation,
-      remote.searchRotation,
-    ),
-  };
-}
-
-/**
- * Merge the language-rotation cursor: prefer the side with the fresher
- * `lastRotatedAt`; if neither (or both) have a timestamp, fall back to the
- * larger `languageOffset` so a merge never regresses the rotation cursor.
- */
-function mergeSearchRotation(
-  local: ScoutState["searchRotation"],
-  remote: ScoutState["searchRotation"],
-): ScoutState["searchRotation"] {
-  const localRotation = local ?? { languageOffset: 0 };
-  const remoteRotation = remote ?? { languageOffset: 0 };
-  const localTs = localRotation.lastRotatedAt;
-  const remoteTs = remoteRotation.lastRotatedAt;
-
-  if (localTs && remoteTs) {
-    return localTs >= remoteTs ? localRotation : remoteRotation;
-  }
-  if (localTs) return localRotation;
-  if (remoteTs) return remoteRotation;
-
-  return remoteRotation.languageOffset >= localRotation.languageOffset
-    ? remoteRotation
-    : localRotation;
-}
-
-function mergeRepoScores(
-  local: Record<string, RepoScore>,
-  remote: Record<string, RepoScore>,
-): Record<string, RepoScore> {
-  // Null prototype: repo names are parsed record keys, so a "__proto__" key
-  // must land as an own property, not a prototype assignment.
-  const merged: Record<string, RepoScore> = Object.assign(
-    Object.create(null),
-    local,
-  );
-  for (const [repo, remoteScore] of Object.entries(remote)) {
-    const localScore = merged[repo];
-    if (!localScore) {
-      merged[repo] = remoteScore;
-    } else {
-      const localActivity =
-        localScore.mergedPRCount + localScore.closedWithoutMergeCount;
-      const remoteActivity =
-        remoteScore.mergedPRCount + remoteScore.closedWithoutMergeCount;
-      merged[repo] = remoteActivity >= localActivity ? remoteScore : localScore;
-    }
-  }
-  return merged;
-}
-
-function mergeStarredRepos(local: ScoutState, remote: ScoutState): string[] {
-  const localTs = local.starredReposLastFetched;
-  const remoteTs = remote.starredReposLastFetched;
-  if (!localTs && !remoteTs)
-    return remote.starredRepos.length >= local.starredRepos.length
-      ? remote.starredRepos
-      : local.starredRepos;
-  if (!localTs) return remote.starredRepos;
-  if (!remoteTs) return local.starredRepos;
-  return remoteTs >= localTs ? remote.starredRepos : local.starredRepos;
-}
-
-function unionByUrl<T extends { url: string }>(local: T[], remote: T[]): T[] {
-  const seen = new Map<string, T>();
-  for (const item of local) seen.set(item.url, item);
-  for (const item of remote) seen.set(item.url, item);
-  return [...seen.values()];
-}
-
-function mergeSavedResults(
-  local: SavedCandidate[],
-  remote: SavedCandidate[],
-): SavedCandidate[] {
-  const merged = new Map<string, SavedCandidate>();
-  for (const item of local) merged.set(item.issueUrl, item);
-  for (const item of remote) {
-    const existing = merged.get(item.issueUrl);
-    if (!existing || item.lastSeenAt > existing.lastSeenAt) {
-      merged.set(item.issueUrl, item);
-    }
-  }
-  return [...merged.values()];
-}
-
-function mergeSkippedIssues(
-  local: SkippedIssue[],
-  remote: SkippedIssue[],
-): SkippedIssue[] {
-  const merged = new Map<string, SkippedIssue>();
-  for (const item of local) merged.set(item.url, item);
-  for (const item of remote) {
-    const existing = merged.get(item.url);
-    if (!existing || item.skippedAt > existing.skippedAt) {
-      merged.set(item.url, item);
-    }
-  }
-  return [...merged.values()];
-}
-
-function pickFresherTimestamp(a?: string, b?: string): string | undefined {
-  if (!a) return b;
-  if (!b) return a;
-  return a >= b ? a : b;
 }
