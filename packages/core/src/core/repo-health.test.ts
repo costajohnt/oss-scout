@@ -111,6 +111,45 @@ describe("checkProjectHealth", () => {
     expect(health.daysSinceLastCommit).toBeGreaterThan(30);
   });
 
+  it("counts an old commit that was rebase-merged recently as activity (#431)", async () => {
+    const oldDate = new Date("2023-01-01").toISOString();
+    const octokit = {
+      repos: {
+        get: vi.fn().mockResolvedValue({
+          data: {
+            open_issues_count: 5,
+            pushed_at: oldDate,
+            stargazers_count: 10,
+            forks_count: 2,
+            language: "JavaScript",
+          },
+          headers: {},
+        }),
+        listCommits: vi.fn().mockResolvedValue({
+          data: [
+            {
+              commit: {
+                author: { date: oldDate },
+                committer: { date: new Date().toISOString() },
+              },
+            },
+          ],
+        }),
+      },
+      graphql: vi.fn().mockResolvedValue({
+        merged: { issueCount: 0 },
+        closedUnmerged: { issueCount: 0 },
+      }),
+    } as unknown as Octokit;
+
+    const health = await checkProjectHealth(
+      octokit,
+      "rebase-org",
+      "rebase-repo",
+    );
+    expect(health.isActive).toBe(true);
+  });
+
   it("propagates a non-fatal merge-stats failure as checkFailed (not a cached success)", async () => {
     // Issue-2 guard: a transient Search API blip must not be baked into the 4h
     // health snapshot as a null merge signal — it fails the whole check so the

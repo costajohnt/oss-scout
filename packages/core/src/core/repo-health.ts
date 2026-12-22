@@ -172,15 +172,22 @@ export async function checkProjectHealth(
               headers,
             }) as Promise<{
               data: Array<{
-                commit?: { author?: { date?: string } | null } | null;
+                commit?: {
+                  author?: { date?: string } | null;
+                  committer?: { date?: string } | null;
+                } | null;
               }>;
               headers: Record<string, string>;
             }>,
         );
 
         const lastCommit = commits[0];
+        // Committer date, not author date: a commit written weeks ago and
+        // rebase-merged today is activity today (#431).
         const lastCommitAt =
-          lastCommit?.commit?.author?.date || repoData.pushed_at;
+          lastCommit?.commit?.committer?.date ||
+          lastCommit?.commit?.author?.date ||
+          repoData.pushed_at;
         const daysSinceLastCommit = daysBetween(new Date(lastCommitAt));
 
         const ciStatus: "passing" | "failing" | "unknown" = "unknown";
