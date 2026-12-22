@@ -165,6 +165,13 @@ describe("rate limit callbacks", () => {
     expect(result).toBe(false);
   });
 
+  it("does not wait for a reset that is minutes away (#436)", () => {
+    const { onRateLimit, onSecondaryRateLimit } = getRateLimitCallbacks();
+    const request = { method: "GET", url: "/repos/o/r" };
+    expect(onRateLimit(3001, request, {}, 0)).toBe(false);
+    expect(onSecondaryRateLimit(600, request, {}, 0)).toBe(false);
+  });
+
   it("onSecondaryRateLimit should retry on first attempt", () => {
     const { onSecondaryRateLimit } = getRateLimitCallbacks();
     const result = onSecondaryRateLimit(

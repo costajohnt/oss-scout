@@ -882,9 +882,7 @@ export class IssueVetter {
    * - Everything, when the GitHub username is unknown: the GraphQL `author:`
    *   filter needs a concrete login and the REST path falls back to `@me`.
    */
-  private async prefetchMergedPRCounts(
-    issueRefs: MergedPRRepoRef[],
-  ): Promise<void> {
+  async prefetchMergedPRCounts(issueRefs: MergedPRRepoRef[]): Promise<void> {
     const username = this.stateReader.getGitHubUsername?.() ?? "";
     if (!username) return;
 

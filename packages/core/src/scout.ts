@@ -523,6 +523,18 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     // exact silent-failure mode the documented strategy aims to prevent.
     let firstHardError: unknown = null;
 
+    // One batched GraphQL lookup instead of a Search API call per repo, which
+    // is capped at 30 a minute (#436). Same prefetch vetIssuesParallel uses.
+    await new IssueVetter(
+      getOctokit(this.githubToken),
+      this,
+    ).prefetchMergedPRCounts(
+      saved.flatMap(({ issueUrl }) => {
+        const p = parseGitHubUrl(issueUrl);
+        return p ? [{ owner: p.owner, repo: p.repo }] : [];
+      }),
+    );
+
     for (const item of saved) {
       if (firstHardError) break;
       const task = this.vetIssue(item.issueUrl)
