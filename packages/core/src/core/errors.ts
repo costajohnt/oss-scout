@@ -71,7 +71,7 @@ export function isAuthError(error: unknown): boolean {
 
 export function isRateLimitError(error: unknown): boolean {
   // GraphQL's primary limit arrives as HTTP 200 with errors[].type
-  // RATE_LIMITED; @octokit/graphql throws it with no status at all. The
+  // RATE_LIMITED, or RATE_LIMIT with code graphql_rate_limit; @octokit/graphql throws it with no status at all. The
   // throttling plugin intercepts that response first and, once its retries
   // run out, throws a plain Error carrying the response body as `.data`, so
   // the errors array sits one level down.
@@ -83,7 +83,10 @@ export function isRateLimitError(error: unknown): boolean {
     if (
       Array.isArray(gqlErrors) &&
       gqlErrors.some(
-        (g: { type?: string } | null) => g?.type === "RATE_LIMITED",
+        (g: { type?: string; code?: string } | null) =>
+          g?.type === "RATE_LIMITED" ||
+          g?.type === "RATE_LIMIT" ||
+          g?.code === "graphql_rate_limit",
       )
     ) {
       return true;

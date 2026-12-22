@@ -165,6 +165,13 @@ describe("rate limit callbacks", () => {
     expect(result).toBe(false);
   });
 
+  it("waits out a one-minute quota when the local clock runs behind", () => {
+    const { onRateLimit, onSecondaryRateLimit } = getRateLimitCallbacks();
+    const request = { method: "GET", url: "/search/issues" };
+    expect(onRateLimit(70, request, {}, 0)).toBe(true);
+    expect(onSecondaryRateLimit(70, request, {}, 0)).toBe(true);
+  });
+
   it("does not wait for a reset that is minutes away (#436)", () => {
     const { onRateLimit, onSecondaryRateLimit } = getRateLimitCallbacks();
     const request = { method: "GET", url: "/repos/o/r" };

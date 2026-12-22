@@ -56,6 +56,22 @@ describe("a rate limit with a distant reset", () => {
       graphql,
       50,
     ],
+    [
+      "GraphQL 200 in the form the throttling plugin does not know",
+      200,
+      spent,
+      {
+        errors: [
+          {
+            type: "RATE_LIMIT",
+            code: "graphql_rate_limit",
+            message: "API rate limit already exceeded for user ID 1.",
+          },
+        ],
+      },
+      graphql,
+      50,
+    ],
   ] as const)(
     "%s: fails after one request and names the reset time",
     async (_name, status, headers, body, call, minutes) => {

@@ -81,11 +81,12 @@ function formatResetTime(date: Date): string {
 
 /**
  * Longest wait worth sitting out. The search quota resets every 60 s and the
- * throttling plugin adds one second. The hourly core and GraphQL quotas can be
+ * throttling plugin adds one second; the rest is room for a local clock that
+ * runs behind GitHub's. The hourly core and GraphQL quotas can be
  * most of an hour away; waiting for those looks like a hang and keeps callers
  * from returning the results they already have (#436).
  */
-const MAX_RETRY_WAIT_S = 61;
+const MAX_RETRY_WAIT_S = 75;
 
 /**
  * Name the reset time in the message of a rate-limit error the client gave up
@@ -172,6 +173,15 @@ export function getOctokit(token: string): Octokit {
   _octokit.hook?.wrap("request", async (request, options) => {
     try {
       const res = await request(options);
+      // The throttling plugin only knows the GraphQL limit as RATE_LIMITED.
+      // Any other form would be thrown outside this hook, without a reset time.
+      if (isRateLimitError(res.data) && options.url.endsWith("/graphql")) {
+        const { errors } = res.data as { errors: { message?: string }[] };
+        throw Object.assign(new Error(errors[0]?.message ?? "rate limit"), {
+          response: res,
+          data: res.data,
+        });
+      }
       recordResponse(res.headers);
       return res;
     } catch (err) {
