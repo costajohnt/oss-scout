@@ -483,6 +483,9 @@ function vetOutput(overrides: Partial<VetOutput> = {}): VetOutput {
     recommendation: "approve",
     reasonsToApprove: [],
     reasonsToSkip: [],
+    viabilityScore: 80,
+    antiLLMPolicy: { matched: false, matchedKeywords: [], sourceFile: null },
+    slmTriage: null,
     projectHealth: {
       repo: "owner/repo",
       lastCommitAt: "2026-06-01T00:00:00.000Z",

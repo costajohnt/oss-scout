@@ -159,6 +159,29 @@ describe("runVet", () => {
     );
   });
 
+  it("returns the score, the AI policy and the SLM triage (#439)", async () => {
+    const candidate = {
+      ...makeVettedCandidate(),
+      viabilityScore: 73,
+      antiLLMPolicy: {
+        matched: true,
+        matchedKeywords: ["no ai"],
+        sourceFile: "CONTRIBUTING.md" as const,
+      },
+      slmTriage: null,
+    };
+    mockVetIssue.mockResolvedValue(candidate);
+
+    const { runVet } = await import("./vet.js");
+    const result = await runVet({
+      issueUrl: "https://github.com/owner/repo/issues/42",
+    });
+
+    expect(result.viabilityScore).toBe(73);
+    expect(result.antiLLMPolicy).toEqual(candidate.antiLLMPolicy);
+    expect(result.slmTriage).toBeNull();
+  });
+
   it("returns projectHealth", async () => {
     const candidate = makeVettedCandidate();
     mockVetIssue.mockResolvedValue(candidate);
