@@ -46,13 +46,15 @@ export interface CacheEntry {
   url: string;
   body: unknown;
   cachedAt: string;
+  /** Kept this long by `evictStale()`, for entries meant to outlive a day. */
+  maxAgeMs?: number;
 }
 
 /**
  * Maximum age (in ms) before a cache entry is considered stale and eligible for
  * eviction during cleanup. Defaults to 24 hours. Entries older than this are
  * still *usable* for conditional requests (the ETag may still be valid), but
- * `evictStale()` will remove them.
+ * `evictStale()` will remove them unless they carry their own `maxAgeMs`.
  */
 const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -140,14 +142,17 @@ export class HttpCache {
   }
 
   /**
-   * Store a response with its ETag.
+   * Store a response with its ETag. An entry read back with a freshness window
+   * over 24 hours needs that window as `maxAgeMs`, or `evictStale()` deletes
+   * it first (#415).
    */
-  set(url: string, etag: string, body: unknown): void {
+  set(url: string, etag: string, body: unknown, maxAgeMs?: number): void {
     const entry: CacheEntry = {
       etag,
       url,
       body,
       cachedAt: new Date().toISOString(),
+      maxAgeMs,
     };
     try {
       fs.writeFileSync(this.pathFor(url), JSON.stringify(entry), {
@@ -180,7 +185,8 @@ export class HttpCache {
   }
 
   /**
-   * Remove stale entries older than `maxAgeMs` from the cache directory.
+   * Remove stale entries older than `maxAgeMs`, or than their own max age if
+   * they were stored with one, from the cache directory.
    * Intended to be called periodically (e.g., once per search invocation).
    */
   evictStale(maxAgeMs: number = DEFAULT_MAX_AGE_MS): number {
@@ -195,7 +201,7 @@ export class HttpCache {
           const raw = fs.readFileSync(filePath, "utf-8");
           const entry = JSON.parse(raw) as CacheEntry;
           const age = now - new Date(entry.cachedAt).getTime();
-          if (age > maxAgeMs) {
+          if (age > (entry.maxAgeMs ?? maxAgeMs)) {
             fs.unlinkSync(filePath);
             evicted++;
           }

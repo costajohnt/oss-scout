@@ -340,6 +340,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
           merged: rotation.phase0Offset ?? 0,
           starred: rotation.starredOffset ?? 0,
           maintained: rotation.maintainedOffset ?? 0,
+          seedOrgs: rotation.seedOrgOffset,
         },
         // A full search runs every enabled phase in one run, so it skips the
         // one-strategy round-robin (#336) that the default search uses.
@@ -360,7 +361,12 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       // barren language slice leading the next run. Advance the cursor off the
       // strategiesUsed the error carries, then rethrow unchanged (#249 follow-up).
       if (err instanceof ValidationError) {
-        this.advanceRotation(rotation, err.strategiesUsed ?? [], options?.full);
+        this.advanceRotation(
+          rotation,
+          err.strategiesUsed ?? [],
+          options?.full,
+          discovery.maintainedWindowsRead,
+        );
         this.saveStarredSweepCursors(discovery);
       }
       throw err;
@@ -370,7 +376,12 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     // Advance each rotation cursor only when its phase actually ran —
     // otherwise a search that skipped it (e.g. sufficient results from
     // cheaper phases) would still shift that phase's next starting point.
-    this.advanceRotation(rotation, strategiesUsed, options?.full);
+    this.advanceRotation(
+      rotation,
+      strategiesUsed,
+      options?.full,
+      discovery.maintainedWindowsRead,
+    );
 
     // Feed the freshly observed maintainer-responsiveness signals back into the
     // repo scores so the next search ranks responsive/active repos higher (#167).
@@ -412,6 +423,7 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
     rotation: SearchRotation,
     strategiesUsed: readonly string[],
     full = false,
+    maintainedWindowsRead: IssueDiscovery["maintainedWindowsRead"] = null,
   ): void {
     const ran = (strategy: string): number =>
       strategiesUsed.includes(strategy) ? 1 : 0;
@@ -421,7 +433,13 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
       languageOffset: rotation.languageOffset + ran("broad"),
       phase0Offset: (rotation.phase0Offset ?? 0) + ran("merged"),
       starredOffset: (rotation.starredOffset ?? 0) + ran("starred"),
-      maintainedOffset: (rotation.maintainedOffset ?? 0) + ran("maintained"),
+      // A window the maintained phase could not read is offered again (#414).
+      maintainedOffset:
+        (rotation.maintainedOffset ?? 0) +
+        (maintainedWindowsRead?.starred === false ? 0 : ran("maintained")),
+      seedOrgOffset:
+        (rotation.seedOrgOffset ?? 0) +
+        (maintainedWindowsRead?.seedOrgs === false ? 0 : ran("maintained")),
       strategyOffset: full
         ? rotation.strategyOffset
         : CONCRETE_STRATEGIES.indexOf(

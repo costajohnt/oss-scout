@@ -7,20 +7,27 @@
  * returns the fields needed to decide which issues deserve a vet (assignee,
  * closing PR, author association, comment count), so every warm repo is read
  * on every run and the vet budget goes to the issues most likely to be
- * takeable instead of to whichever four happen to be newest.
+ * takeable instead of to whichever four happen to be newest. The maintained
+ * phase lists its seed and starred repos through the same query.
  */
 
 import type { Octokit } from "@octokit/rest";
 import { errorMessage, getHttpStatusCode, isRateLimitError } from "./errors.js";
 import { getHttpCache, versionedCacheKey } from "./http-cache.js";
-import { warn } from "./logger.js";
+import { info, warn } from "./logger.js";
 import {
   applyPerRepoCap,
+  isViable,
+  viableFirst,
   MAINTAINER_ASSOCIATIONS,
   type GitHubSearchItem,
 } from "./issue-filtering.js";
 import type { IssueVetter } from "./issue-vetting.js";
-import { KNOWN_REPO_PER_REPO_CAP } from "./search-phases.js";
+import {
+  interleaveArrays,
+  KNOWN_REPO_PER_REPO_CAP,
+  MAINTAINED_PUSHED_DAYS,
+} from "./search-phases.js";
 import type { IssueCandidate } from "./types.js";
 import { sleep } from "./utils.js";
 
@@ -109,6 +116,7 @@ interface IssueNode {
 interface RepoNode {
   nameWithOwner: string;
   isArchived: boolean;
+  pushedAt?: string | null;
   stargazerCount?: number;
   issues: { nodes: (IssueNode | null)[] | null } | null;
 }
@@ -140,6 +148,7 @@ async function queryRepos(
       `r${i}: repository(owner: $o${i}, name: $n${i}) {
         nameWithOwner
         isArchived
+        pushedAt
         stargazerCount
         issues(first: ${ISSUES_PER_REPO}, states: OPEN, orderBy: { field: CREATED_AT, direction: DESC }) {
           nodes {
@@ -192,11 +201,18 @@ function takeableIssues(
   listedAs: string,
   node: RepoNode | null | undefined,
   minStars: number,
+  pushedSince?: number,
 ): WarmIssue[] | null {
   const nodes = node?.issues?.nodes;
   if (!node || !nodes) return null;
   if (node.isArchived) return [];
   if ((node.stargazerCount ?? 0) < minStars) return [];
+  if (
+    pushedSince !== undefined &&
+    !(Date.parse(node.pushedAt ?? "") >= pushedSince)
+  ) {
+    return [];
+  }
   // GraphQL follows renames, so name the repo as GitHub does now: the issue
   // URLs use that name, and so will the vetted candidates.
   const repo = node.nameWithOwner;
@@ -233,13 +249,21 @@ function takeableIssues(
  * A 401 propagates. A rate limit stops the walk and returns what was read,
  * flagged, so the caller can report an incomplete search. Any other failure
  * costs only the repos involved, unless batch after batch yields nothing, in
- * which case the walk stops and the rest count as failed.
+ * which case the walk stops (`stoppedEarly`) and the rest count as failed.
+ *
+ * With `pushedSince` (epoch ms), repos not pushed since then yield nothing.
  */
 export async function listWarmRepoIssues(
   octokit: Octokit,
   repos: string[],
   minStars = 0,
-): Promise<{ items: WarmIssue[]; failedRepos: number; rateLimitHit: boolean }> {
+  pushedSince?: number,
+): Promise<{
+  items: WarmIssue[];
+  failedRepos: number;
+  rateLimitHit: boolean;
+  stoppedEarly?: true;
+}> {
   const valid = repos.filter((r) => {
     const parts = r.split("/");
     return parts.length === 2 && parts.every((p) => GH_NAME_PATTERN.test(p));
@@ -260,7 +284,12 @@ export async function listWarmRepoIssues(
       const { data, permanent } = await queryRepos(octokit, batch, noRetry);
       const retry: string[] = [];
       batch.forEach((repo, j) => {
-        const found = takeableIssues(repo, data[`r${j}`], minStars);
+        const found = takeableIssues(
+          repo,
+          data[`r${j}`],
+          minStars,
+          pushedSince,
+        );
         if (found) for (const issue of found) byUrl.set(issue.html_url, issue);
         // A repo that did not resolve next to others most likely lost out to
         // the per-query resource limit; alone it fits.
@@ -283,6 +312,7 @@ export async function listWarmRepoIssues(
     }
   };
 
+  let stoppedEarly: true | undefined;
   let deadBatches = 0;
   for (let i = 0; i < valid.length && !rateLimitHit; i += BATCH_SIZE) {
     if (i > 0) await sleep(INTER_BATCH_DELAY_MS);
@@ -307,11 +337,17 @@ export async function listWarmRepoIssues(
         `${deadBatches} batches in a row returned nothing; stopping the warm-repo walk`,
       );
       failedRepos += Math.max(0, valid.length - (i + batch.length));
+      stoppedEarly = true;
       break;
     }
   }
 
-  return { items: [...byUrl.values()], failedRepos, rateLimitHit };
+  return {
+    items: [...byUrl.values()],
+    failedRepos,
+    rateLimitHit,
+    stoppedEarly,
+  };
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -355,6 +391,91 @@ export function rankWarmIssues(
     .map((entry) => entry.issue);
 }
 
+/**
+ * The issues the caller's filter keeps. The filter is keyed on repo names from
+ * config and state, which after a rename may be the old name or the new one,
+ * so an issue must pass under both.
+ */
+function applyRepoFilter(
+  items: WarmIssue[],
+  filterFn: (items: GitHubSearchItem[]) => GitHubSearchItem[],
+): WarmIssue[] {
+  const passing = (candidates: GitHubSearchItem[]): Set<string> =>
+    new Set(filterFn(candidates).map((i) => i.html_url));
+  const kept = passing(items);
+  const keptAsListed = passing(
+    items.map((i) => ({
+      ...i,
+      repository_url: `https://api.github.com/repos/${i.listedAs}`,
+    })),
+  );
+  return items.filter(
+    (i) => kept.has(i.html_url) && keptAsListed.has(i.html_url),
+  );
+}
+
+/** The top {@link VET_PER_REPO} issues of each repo, in the order given. */
+function capVetsPerRepo(ranked: WarmIssue[]): WarmIssue[] {
+  return applyPerRepoCap(
+    ranked.map((item) => ({ item, issue: { repo: item.repo } })),
+    VET_PER_REPO,
+  ).map((i) => i.item);
+}
+
+/** Repos the maintained phase reads, by where they came from. */
+export interface RepoSource {
+  name: string;
+  repos: string[];
+}
+
+/**
+ * Untaken issues of recently pushed repos from several sources, ready to vet:
+ * filtered, best issues first within each source, and the sources taking turns
+ * so none of them can use up the vet budget alone (#414).
+ *
+ * Every repo is read, eight per query, instead of stopping at a number of
+ * issues. `complete` is false when a rate limit or outage cut the walk short,
+ * so the caller can offer the same repos again.
+ */
+export async function listMaintainedRepoIssues(
+  octokit: Octokit,
+  sources: RepoSource[],
+  minStars: number,
+  filterFn: (items: GitHubSearchItem[]) => GitHubSearchItem[],
+): Promise<{ items: WarmIssue[]; complete: boolean; rateLimitHit: boolean }> {
+  const seen = new Set<string>();
+  const unique = sources.map(({ name, repos }) => ({
+    name,
+    repos: new Set(repos.filter((r) => !seen.has(r) && seen.add(r))),
+  }));
+  const { items, failedRepos, rateLimitHit, stoppedEarly } =
+    await listWarmRepoIssues(
+      octokit,
+      [...seen],
+      minStars,
+      Date.now() - MAINTAINED_PUSHED_DAYS * DAY_MS,
+    );
+  if (failedRepos > 0) {
+    info(MODULE, `Maintained: ${failedRepos} repo(s) could not be read`);
+  }
+  const eligible = applyRepoFilter(items, filterFn);
+  const perSource = unique.map(({ name, repos }) => {
+    const own = (i: WarmIssue): boolean => repos.has(i.listedAs);
+    const kept = eligible.filter(own);
+    info(
+      MODULE,
+      `Maintained: ${name}: ${repos.size} repos, ` +
+        `${items.filter(own).length} issues listed, ${kept.length} kept`,
+    );
+    return capVetsPerRepo(rankWarmIssues(kept, () => null));
+  });
+  return {
+    items: interleaveArrays(perSource),
+    complete: !rateLimitHit && !stoppedEarly,
+    rateLimitHit,
+  };
+}
+
 const skipMemoryKey = (url: string): string =>
   versionedCacheKey(`warm-skip:${url}`);
 
@@ -386,36 +507,19 @@ export async function fetchWarmRepoCandidates(
 }> {
   const cache = getHttpCache();
   const listed = await listWarmRepoIssues(octokit, repos, minStars);
-  // The caller's filter and scores are keyed on repo names from config and
-  // state, which after a rename may be the old name or the new one. An issue
-  // must pass the filter under both, and takes whichever score exists.
-  const passing = (items: GitHubSearchItem[]): Set<string> =>
-    new Set(filterFn(items).map((i) => i.html_url));
-  const kept = passing(listed.items);
-  const keptAsListed = passing(
-    listed.items.map((i) => ({
-      ...i,
-      repository_url: `https://api.github.com/repos/${i.listedAs}`,
-    })),
-  );
   const ranked = rankWarmIssues(
-    listed.items.filter(
+    applyRepoFilter(listed.items, filterFn).filter(
       (i) =>
-        kept.has(i.html_url) &&
-        keptAsListed.has(i.html_url) &&
         cache.getEntryIfFresh(skipMemoryKey(i.html_url), SKIP_MEMORY_MS) ===
-          null,
+        null,
     ),
     repoScore,
   );
   // Over-fetch 2x for the vetter's rejects, spread across repos so one busy
   // repo cannot use the whole vet budget.
-  const toVet = applyPerRepoCap(
-    ranked.map((i) => ({ url: i.html_url, issue: { repo: i.repo } })),
-    VET_PER_REPO,
-  )
+  const toVet = capVetsPerRepo(ranked)
     .slice(0, Math.min(maxResults * 2, MAX_VETS))
-    .map((i) => i.url);
+    .map((i) => i.html_url);
 
   let candidates: IssueCandidate[] = [];
   let rateLimitHit = listed.rateLimitHit;
@@ -424,9 +528,8 @@ export async function fetchWarmRepoCandidates(
   // what was read would most likely hit the same limit.
   if (toVet.length > 0 && !listed.rateLimitHit) {
     try {
-      // Ask for every URL back: the vetter stops at its result cap whatever
-      // the recommendation, so a smaller cap would let early skips crowd out
-      // viable issues further down the ranking.
+      // Ask for every URL back, so the best two of each repo are picked from
+      // the whole ranking and every skip is remembered.
       const vetted = await vetter.vetIssuesParallel(
         toVet,
         toVet.length,
@@ -434,7 +537,7 @@ export async function fetchWarmRepoCandidates(
       );
       rateLimitHit ||= vetted.rateLimitHit;
       for (const c of vetted.candidates) {
-        if (c.recommendation === "skip") {
+        if (!isViable(c)) {
           cache.set(skipMemoryKey(c.issue.url), "", true);
         }
       }
@@ -445,10 +548,7 @@ export async function fetchWarmRepoCandidates(
         (a, b) => (rank.get(a.issue.url) ?? 0) - (rank.get(b.issue.url) ?? 0),
       );
       candidates = applyPerRepoCap(
-        [
-          ...byRank.filter((c) => c.recommendation !== "skip"),
-          ...byRank.filter((c) => c.recommendation === "skip"),
-        ],
+        viableFirst(byRank),
         KNOWN_REPO_PER_REPO_CAP,
       ).slice(0, maxResults);
     } catch (err) {

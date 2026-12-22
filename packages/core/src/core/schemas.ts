@@ -408,6 +408,10 @@ export const ScoutStateSchema = z.looseObject({
    * searched within a few runs. `phase0Offset` is still advanced but no
    * longer read: the merged phase reads every contributed repo each run.
    *
+   * `seedOrgOffset` does the same for the orgs the maintained phase takes seed
+   * repos from (#414). Both it and `maintainedOffset` stay put when a rate
+   * limit kept the phase from reading its window.
+   *
    * `strategyOffset` is the round-robin cursor (#336): a position in
    * CONCRETE_STRATEGIES. A search runs the first usable strategy from there,
    * and the cursor moves to just after the strategy that led.
@@ -418,6 +422,7 @@ export const ScoutStateSchema = z.looseObject({
       phase0Offset: z.number().int().min(0).default(0),
       starredOffset: z.number().int().min(0).default(0),
       maintainedOffset: z.number().int().min(0).default(0),
+      seedOrgOffset: z.number().int().min(0).optional(),
       strategyOffset: z.number().int().min(0).default(0),
       lastRotatedAt: z.string().optional(),
     })
