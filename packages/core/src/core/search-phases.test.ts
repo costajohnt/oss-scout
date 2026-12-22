@@ -63,7 +63,8 @@ vi.mock("./http-cache.js", () => ({
   getHttpCache: vi.fn(() => mockCache),
 }));
 
-vi.mock("./issue-filtering.js", () => ({
+vi.mock("./issue-filtering.js", async (importActual) => ({
+  ...(await importActual<typeof import("./issue-filtering.js")>()),
   detectLabelFarmingRepos: vi.fn(() => new Set<string>()),
 }));
 
@@ -844,7 +845,6 @@ describe("fetchIssuesFromKnownRepos", () => {
     expect(listForRepo).toHaveBeenCalledTimes(3);
     expect(vetter.vetIssuesParallel).toHaveBeenCalledTimes(3);
     for (const call of vi.mocked(vetter.vetIssuesParallel).mock.calls) {
-      expect(call[0]).toHaveLength(KNOWN_REPO_PER_REPO_CAP * 2);
       expect(call[1]).toBe(KNOWN_REPO_PER_REPO_CAP);
     }
     expect(result.candidates).toHaveLength(6);
@@ -855,6 +855,38 @@ describe("fetchIssuesFromKnownRepos", () => {
         ),
       ).toHaveLength(KNOWN_REPO_PER_REPO_CAP);
     }
+  });
+
+  it("keeps reading repos while the vetter only returns skips (#437)", async () => {
+    const octokit = makeTenIssueOctokit();
+    const vetter = makeMockVetter([
+      { ...makeCandidate("https://github.com/a/b/issues/1", 100) },
+      { ...makeCandidate("https://github.com/a/b/issues/2", 100) },
+    ]);
+    vi.mocked(vetter.vetIssuesParallel).mockResolvedValueOnce({
+      candidates: [1, 2].map((n) => ({
+        ...makeCandidate(`https://github.com/x/y/issues/${n}`, 100),
+        recommendation: "skip" as const,
+      })),
+      allFailed: false,
+      rateLimitHit: false,
+      settledUrls: [],
+    });
+
+    const result = await fetchIssuesFromKnownRepos(
+      octokit,
+      vetter,
+      ["x/y", "a/b", "e/f"],
+      [],
+      2,
+      "starred",
+      (items) => items,
+    );
+
+    expect(vetter.vetIssuesParallel).toHaveBeenCalledTimes(2);
+    expect(
+      result.candidates.filter((c) => c.recommendation !== "skip"),
+    ).toHaveLength(2);
   });
 
   it("stops once the spread-out cap reaches maxResults and never exceeds it", async () => {

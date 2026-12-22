@@ -18,6 +18,7 @@ import { getHttpCache, versionedCacheKey } from "./http-cache.js";
 import {
   type GitHubSearchItem,
   detectLabelFarmingRepos,
+  isViable,
 } from "./issue-filtering.js";
 import { IssueVetter } from "./issue-vetting.js";
 import { extractRepoFromUrl, sleep } from "./utils.js";
@@ -344,8 +345,12 @@ export async function fetchIssuesFromKnownRepos(
   let failedRepos = 0;
   let rateLimitFailures = 0;
 
+  // Skips do not count (#437). The vet bound is per repo: every repo in the
+  // list costs at most KNOWN_REPO_PER_REPO_CAP results' worth of attempts.
+  let viableCount = 0;
+
   for (let i = 0; i < repos.length; i++) {
-    if (candidates.length >= maxResults) break;
+    if (viableCount >= maxResults) break;
 
     // Delay between repos to avoid REST secondary rate limits
     if (i > 0) await sleep(INTER_QUERY_DELAY_MS);
@@ -399,20 +404,20 @@ export async function fetchIssuesFromKnownRepos(
         if (filtered.length > 0) {
           // Per-repo cap so one productive repo cannot fill the phase and
           // starve the rest of the list (audit finding: Phase 0 queried 1 of
-          // 10 merged-PR repos). Over-fetch 2x for the vetter's rejects.
+          // 10 merged-PR repos). The vetter bounds its own attempts.
           const remainingNeeded = Math.min(
             KNOWN_REPO_PER_REPO_CAP,
-            maxResults - candidates.length,
+            maxResults - viableCount,
           );
           const { candidates: vetted, rateLimitHit: vetRateLimitHit } =
             await vetter.vetIssuesParallel(
-              filtered
-                .slice(0, remainingNeeded * 2)
-                .map((item) => item.html_url),
+              filtered.map((item) => item.html_url),
               remainingNeeded,
               priority,
             );
-          candidates.push(...vetted.slice(0, remainingNeeded));
+          const kept = vetted.slice(0, remainingNeeded);
+          candidates.push(...kept);
+          viableCount += kept.filter(isViable).length;
           if (vetRateLimitHit) rateLimitFailures++;
         }
       }
@@ -591,26 +596,24 @@ export async function filterVetAndScore(
     );
   }
 
-  // Drop repos already known to be below minStars before vetting: the vet
-  // budget (remainingNeeded * 2) was otherwise spent mostly on tiny repos and
+  // Drop repos already known to be below minStars before vetting: the vetter's
+  // attempt budget was otherwise spent mostly on tiny repos and
   // the post-vet STAR_FILTER below discarded nearly all of them. Items from
   // REST search carry no star count and still rely on the post-vet filter.
   let preVetStarDropped = 0;
-  const itemsToVet = filterIssues(items)
-    .filter((item) => {
-      const repoFullName = extractRepoFromUrl(item.repository_url);
-      if (!repoFullName) return false;
-      if (spamRepos.has(repoFullName)) return false;
-      if (
-        typeof item.repositoryStars === "number" &&
-        item.repositoryStars < minStars
-      ) {
-        preVetStarDropped++;
-        return false;
-      }
-      return excludedRepoSets.every((s) => !s.has(repoFullName));
-    })
-    .slice(0, remainingNeeded * 2);
+  const itemsToVet = filterIssues(items).filter((item) => {
+    const repoFullName = extractRepoFromUrl(item.repository_url);
+    if (!repoFullName) return false;
+    if (spamRepos.has(repoFullName)) return false;
+    if (
+      typeof item.repositoryStars === "number" &&
+      item.repositoryStars < minStars
+    ) {
+      preVetStarDropped++;
+      return false;
+    }
+    return excludedRepoSets.every((s) => !s.has(repoFullName));
+  });
   if (preVetStarDropped > 0) {
     debug(
       MODULE,

@@ -53,7 +53,8 @@ vi.mock("./issue-vetting.js", () => ({
   }),
 }));
 
-vi.mock("./issue-filtering.js", () => ({
+vi.mock("./issue-filtering.js", async (importActual) => ({
+  ...(await importActual<typeof import("./issue-filtering.js")>()),
   isDocOnlyIssue: vi.fn(() => false),
   isNonActionableIssue: vi.fn(() => false),
   applyPerRepoCap: vi.fn((candidates: IssueCandidate[]) => candidates),
@@ -135,6 +136,7 @@ const mockFetchIssuesFromMaintainedRepos = vi
 let mockGraphqlSearchQueryCount = 0;
 
 vi.mock("./search-phases.js", () => ({
+  KNOWN_REPO_PER_REPO_CAP: 2,
   buildEffectiveLabels: vi.fn((_scopes: string[], labels: string[]) =>
     labels.length > 0 ? labels : ["good first issue"],
   ),

@@ -43,12 +43,15 @@ import {
   isDocOnlyIssue,
   isNonActionableIssue,
   applyPerRepoCap,
+  isViable,
+  viableFirst,
 } from "./issue-filtering.js";
 import { IssueVetter, type ScoutStateReader } from "./issue-vetting.js";
 import { getTopicsForCategories } from "./category-mapping.js";
 import {
   buildEffectiveLabels,
   interleaveArrays,
+  KNOWN_REPO_PER_REPO_CAP,
   searchIssuesGraphQLFirst,
   fetchIssuesFromMaintainedRepos,
   filterVetAndScore,
@@ -252,7 +255,7 @@ async function runPhaseOrgs(
   maxResults: number,
   minStars: number,
   phase0RepoSet: Set<string>,
-  starredRepoSet: Set<string>,
+  excludedStarredSet: Set<string>,
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
   tracker: SearchBudgetTracker,
 ): Promise<PhaseResult> {
@@ -290,7 +293,7 @@ async function runPhaseOrgs(
       vetter,
       allItems,
       filterIssues,
-      [phase0RepoSet, starredRepoSet],
+      [phase0RepoSet, excludedStarredSet],
       maxResults,
       minStars,
       "Orgs phase",
@@ -361,7 +364,7 @@ async function runPhase2(
   maxResults: number,
   minStars: number,
   phase0RepoSet: Set<string>,
-  starredRepoSet: Set<string>,
+  excludedStarredSet: Set<string>,
   existingCandidates: IssueCandidate[],
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
   tracker: SearchBudgetTracker,
@@ -421,7 +424,7 @@ async function runPhase2(
         vetter,
         allItems,
         filterIssues,
-        [phase0RepoSet, starredRepoSet, seenRepos],
+        [phase0RepoSet, excludedStarredSet, seenRepos],
         budgetPerTier,
         minStars,
         `Phase 2 [${tier}]`,
@@ -460,7 +463,7 @@ async function runPhase2(
   }
 
   return {
-    candidates: interleaved.slice(0, maxResults),
+    candidates: viableFirst(interleaved).slice(0, maxResults),
     error,
     rateLimitHit,
   };
@@ -476,6 +479,7 @@ async function runPhase3(
   maxResults: number,
   phase0RepoSet: Set<string>,
   starredRepoSet: Set<string>,
+  excludedStarredSet: Set<string>,
   starredRepos: string[],
   existingCandidates: IssueCandidate[],
   filterIssues: (items: GitHubSearchItem[]) => GitHubSearchItem[],
@@ -596,7 +600,7 @@ async function runPhase3(
       vetter,
       data.items,
       filterIssues,
-      [phase0RepoSet, starredRepoSet, seenRepos],
+      [phase0RepoSet, excludedStarredSet, seenRepos],
       maxResults,
       minStars,
       "Phase 3",
@@ -874,12 +878,13 @@ export class IssueDiscovery {
     };
 
     // Skip-recommended candidates (already claimed, linked PR merged, etc.)
-    // are not actionable results, so the gates deciding whether phases 2/3
-    // still need to run count only viable (non-skip) candidates (#265).
+    // are not actionable results, so the gates deciding whether later phases
+    // still need to run, and how many results they are asked for, count only
+    // viable (non-skip) candidates (#265, #437).
     // Gating on allCandidates.length let a run hit the cap with zero
     // actionable candidates and never reach the phases that surface new repos.
     const viableCandidateCount = (): number =>
-      allCandidates.filter((c) => c.recommendation !== "skip").length;
+      allCandidates.filter(isViable).length;
 
     // Pre-flight rate limit check
     this.rateLimitWarning = null;
@@ -1035,6 +1040,14 @@ export class IssueDiscovery {
       maintained: true,
     };
 
+    // Keep starred repos out of the other phases only when the starred phase
+    // will search them. Otherwise nothing would, and their issues could never
+    // be found (#437).
+    const excludedStarredSet =
+      enabledStrategies.has("starred") && canRun.starred
+        ? starredRepoSet
+        : new Set<string>();
+
     // One runner per strategy: query the phase for up to `wanted` candidates,
     // fold the result in, and record the strategy as used. Both execution
     // modes below call these; they differ only in which phases run and when.
@@ -1072,7 +1085,7 @@ export class IssueDiscovery {
             wanted,
             minStars,
             phase0RepoSet,
-            starredRepoSet,
+            excludedStarredSet,
             filterIssues,
             tracker,
           ),
@@ -1080,7 +1093,7 @@ export class IssueDiscovery {
         strategiesUsed.push("orgs");
       },
       starred: async (wanted) => {
-        const before = allCandidates.length;
+        const before = viableCandidateCount();
         recordPhaseResult(
           "1",
           await runPhase1(
@@ -1094,13 +1107,14 @@ export class IssueDiscovery {
         );
         // The labeled pass is the cheap fast path; the sweep is the coverage
         // mechanism over every starred repo (#378).
-        if (options.starredSweep && allCandidates.length - before < wanted) {
+        const found = viableCandidateCount() - before;
+        if (options.starredSweep && found < wanted) {
           recordPhaseResult(
             "1sweep",
             await this.runStarredSweep(
               starredRepos.filter((r) => !phase0RepoSet.has(r)),
               options.starredSweep.cursors,
-              wanted - (allCandidates.length - before),
+              wanted - found,
               filterIssues,
             ),
           );
@@ -1122,7 +1136,7 @@ export class IssueDiscovery {
             wanted,
             minStars,
             phase0RepoSet,
-            starredRepoSet,
+            excludedStarredSet,
             allCandidates,
             filterIssues,
             tracker,
@@ -1166,6 +1180,7 @@ export class IssueDiscovery {
             wanted,
             phase0RepoSet,
             starredRepoSet,
+            excludedStarredSet,
             starredRepos,
             allCandidates,
             filterIssues,
@@ -1256,7 +1271,7 @@ export class IssueDiscovery {
           1,
           Math.ceil(
             (maxResults * fullPhasesStarted) / Math.max(1, runnablePhaseCount),
-          ) - allCandidates.length,
+          ) - viableCandidateCount(),
         );
         const before = allCandidates.length;
         await runStrategy[strategy](budget);
@@ -1293,7 +1308,7 @@ export class IssueDiscovery {
           await runFullPhase("merged");
         } else {
           await runStrategy.merged(
-            Math.min(maxResults - allCandidates.length, phase0Cap),
+            Math.min(maxResults - viableCandidateCount(), phase0Cap),
           );
         }
       }
@@ -1302,20 +1317,20 @@ export class IssueDiscovery {
       // qualifiers). Runs before starred so org results get first claim on the
       // remaining budget — the user asked for these orgs explicitly.
       if (
-        (isFullMode || allCandidates.length < maxResults) &&
+        (isFullMode || viableCandidateCount() < maxResults) &&
         orgsPhaseEnabled
       ) {
         await applyInterPhaseDelay();
         if (isFullMode) {
           await runFullPhase("orgs");
         } else {
-          await runStrategy.orgs(maxResults - allCandidates.length);
+          await runStrategy.orgs(maxResults - viableCandidateCount());
         }
       }
 
       // Phase 1: Starred repos
       if (
-        (isFullMode || allCandidates.length < maxResults) &&
+        (isFullMode || viableCandidateCount() < maxResults) &&
         starredRepos.length > 0 &&
         searchBudget >= CRITICAL_BUDGET_THRESHOLD &&
         enabledStrategies.has("starred")
@@ -1325,7 +1340,7 @@ export class IssueDiscovery {
           if (isFullMode) {
             await runFullPhase("starred");
           } else {
-            await runStrategy.starred(maxResults - allCandidates.length);
+            await runStrategy.starred(maxResults - viableCandidateCount());
           }
         }
       }
@@ -1374,7 +1389,7 @@ export class IssueDiscovery {
           ? 0
           : allCandidates.filter(
               (c) =>
-                c.recommendation !== "skip" &&
+                isViable(c) &&
                 !phase0RepoSet.has(c.issue.repo) &&
                 !starredRepoSet.has(c.issue.repo) &&
                 !preferredOrgSet.has(
@@ -1539,14 +1554,11 @@ export class IssueDiscovery {
     // ranks searchPriority before recommendation, so a skip-recommended
     // phase-0/1 candidate would otherwise displace a viable broad-phase one
     // from the maxResults slice — exactly the candidates the viable-count
-    // gate ran phases 2/3 to find. Stable partition: order within each group
-    // is preserved; skips only occupy leftover slots.
-    const viableFirst = [
-      ...ranked.filter((c) => c.recommendation !== "skip"),
-      ...ranked.filter((c) => c.recommendation === "skip"),
-    ];
-
-    const capped = applyPerRepoCap(viableFirst, 2);
+    // gate ran phases 2/3 to find. Skips only occupy leftover slots.
+    const capped = applyPerRepoCap(
+      viableFirst(ranked),
+      KNOWN_REPO_PER_REPO_CAP,
+    );
 
     // Diversity counterweight (#1244): when `diversityRatio > 0`, reserve
     // a fraction of the final slots for candidates that matched neither

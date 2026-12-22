@@ -38,6 +38,7 @@ vi.mock("./search-phases.js", () => ({
     allVetFailed: false,
     rateLimitHit: false,
   }),
+  KNOWN_REPO_PER_REPO_CAP: 2,
   fetchIssuesFromKnownRepos: vi.fn().mockResolvedValue({
     candidates: [],
     allReposFailed: false,
@@ -497,6 +498,34 @@ describe("orgs strategy", () => {
       (c) => c.issue.repo === "one/starred-repo",
     );
     expect(occurrences).toHaveLength(1);
+  });
+
+  it("only excludes starred repos when the starred phase will search them (#437)", async () => {
+    const stateReader = {
+      ...baseStateReader,
+      getStarredRepos: () => ["one/starred-repo"],
+    };
+    const excludedFor = async (strategies: ("orgs" | "starred")[]) => {
+      (filterVetAndScore as ReturnType<typeof vi.fn>).mockClear();
+      await new IssueDiscovery("token", orgPrefs, stateReader)
+        .searchIssues({ strategies, maxResults: 10 })
+        .catch(() => {});
+      const sets = (filterVetAndScore as ReturnType<typeof vi.fn>).mock
+        .calls[0]![3] as Set<string>[];
+      return sets.some((s) => s.has("one/starred-repo"));
+    };
+
+    expect(await excludedFor(["orgs"])).toBe(false);
+    expect(await excludedFor(["orgs", "starred"])).toBe(true);
+
+    // Enabled but not able to run: the REST search quota is spent.
+    const { checkRateLimit } = await import("./github.js");
+    vi.mocked(checkRateLimit).mockResolvedValueOnce({
+      remaining: 0,
+      limit: 30,
+      resetAt: new Date().toISOString(),
+    });
+    expect(await excludedFor(["orgs", "starred"])).toBe(false);
   });
 
   it("caps org: qualifiers at MAX_QUERY_ORGS and warns about dropped orgs", async () => {

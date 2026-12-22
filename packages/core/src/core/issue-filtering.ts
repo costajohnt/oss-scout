@@ -170,6 +170,21 @@ export function detectLabelFarmingRepos(
   return spamRepos;
 }
 
+/** True for a candidate worth showing: anything the vetter did not mark `skip`. */
+export function isViable(candidate: { recommendation: string }): boolean {
+  return candidate.recommendation !== "skip";
+}
+
+/** Stable partition: viable candidates first, `skip` ones after them. */
+export function viableFirst<T extends { recommendation: string }>(
+  candidates: T[],
+): T[] {
+  return [
+    ...candidates.filter(isViable),
+    ...candidates.filter((c) => !isViable(c)),
+  ];
+}
+
 /**
  * Apply per-repo cap to candidates.
  * Keeps at most `maxPerRepo` issues from any single repo.

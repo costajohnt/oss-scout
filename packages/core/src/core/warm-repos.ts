@@ -16,6 +16,8 @@ import { getHttpCache, versionedCacheKey } from "./http-cache.js";
 import { warn } from "./logger.js";
 import {
   applyPerRepoCap,
+  isViable,
+  viableFirst,
   MAINTAINER_ASSOCIATIONS,
   type GitHubSearchItem,
 } from "./issue-filtering.js";
@@ -424,9 +426,8 @@ export async function fetchWarmRepoCandidates(
   // what was read would most likely hit the same limit.
   if (toVet.length > 0 && !listed.rateLimitHit) {
     try {
-      // Ask for every URL back: the vetter stops at its result cap whatever
-      // the recommendation, so a smaller cap would let early skips crowd out
-      // viable issues further down the ranking.
+      // Ask for every URL back, so the best two of each repo are picked from
+      // the whole ranking and every skip is remembered.
       const vetted = await vetter.vetIssuesParallel(
         toVet,
         toVet.length,
@@ -434,7 +435,7 @@ export async function fetchWarmRepoCandidates(
       );
       rateLimitHit ||= vetted.rateLimitHit;
       for (const c of vetted.candidates) {
-        if (c.recommendation === "skip") {
+        if (!isViable(c)) {
           cache.set(skipMemoryKey(c.issue.url), "", true);
         }
       }
@@ -445,10 +446,7 @@ export async function fetchWarmRepoCandidates(
         (a, b) => (rank.get(a.issue.url) ?? 0) - (rank.get(b.issue.url) ?? 0),
       );
       candidates = applyPerRepoCap(
-        [
-          ...byRank.filter((c) => c.recommendation !== "skip"),
-          ...byRank.filter((c) => c.recommendation === "skip"),
-        ],
+        viableFirst(byRank),
         KNOWN_REPO_PER_REPO_CAP,
       ).slice(0, maxResults);
     } catch (err) {
