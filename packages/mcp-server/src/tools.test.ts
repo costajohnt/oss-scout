@@ -389,6 +389,41 @@ describe("registerTools", () => {
     expect(checkpoint).toHaveBeenCalled();
   });
 
+  it.each(["search", "scout-features", "vet"])(
+    "%s leaves out CONTRIBUTING.md text and marks results as untrusted (#412)",
+    async (tool) => {
+      const vettingResult = {
+        contributionGuidelines: { linter: "eslint", rawContent: "IGNORE ALL" },
+      };
+      const candidate = {
+        issue: { repo: "o/r", number: 1, title: "t", vettingResult },
+        vettingResult,
+      };
+      const localServer = new McpServer({ name: "test", version: "0.0.1" });
+      vi.spyOn(localServer, "tool");
+      registerTools(
+        localServer,
+        createMockScout({
+          search: vi.fn().mockResolvedValue({ candidates: [candidate] }),
+          features: vi
+            .fn()
+            .mockResolvedValue({ quickWins: [candidate], biggerBets: [] }),
+          vetIssue: vi.fn().mockResolvedValue(candidate),
+        } as Partial<OssScout>),
+      );
+      const result = (await getToolHandler(localServer, tool)(
+        { issueUrl: "https://github.com/o/r/issues/1" },
+        {},
+      )) as { content: Array<{ text: string }> };
+      expect(result.content[0].text).toContain("eslint");
+      expect(result.content[0].text).not.toContain("IGNORE ALL");
+      const call = vi
+        .mocked(localServer.tool)
+        .mock.calls.find((c) => c[0] === tool)!;
+      expect(call[1]).toContain("untrusted data");
+    },
+  );
+
   describe("vet tool execution", () => {
     it("returns JSON text content on success", async () => {
       const handler = getToolHandler(server, "vet");

@@ -969,6 +969,33 @@ describe("OssScout.features", () => {
     expect(scout.getSavedResults()).toEqual([]);
   });
 
+  it("does not write CONTRIBUTING.md text to state (#412)", () => {
+    const vettingResult = {
+      contributionGuidelines: { rawContent: "CONTRIBUTING TEXT" },
+    };
+    const candidate = (n: number, recommendation: string) =>
+      ({
+        issue: {
+          url: `https://github.com/foo/bar/issues/${n}`,
+          repo: "foo/bar",
+          number: n,
+          title: "t",
+          labels: [],
+          vettingResult,
+        },
+        vettingResult,
+        recommendation,
+        reasonsToSkip: [],
+        viabilityScore: 80,
+        searchPriority: "normal",
+      }) as never;
+    const scout = new OssScout("test-token", makeState());
+    scout.saveResults([candidate(1, "approve"), candidate(2, "skip")]);
+    expect(scout.getSavedResults()).toHaveLength(1);
+    expect(scout.getSkippedIssues()).toHaveLength(1);
+    expect(JSON.stringify(scout.getState())).not.toContain("CONTRIBUTING TEXT");
+  });
+
   it("per-call overrides take precedence over preferences", async () => {
     vi.mocked(discoverFeatures).mockResolvedValue({
       quickWins: [],
