@@ -67,7 +67,7 @@ GITHUB_TOKEN=$(gh auth token) node "${CLAUDE_PLUGIN_ROOT}/packages/core/dist/cli
 
 1. **Gather Basic Info**
    ```bash
-   gh repo view OWNER/REPO --json name,description,stargazerCount,forkCount,openIssues,watchers,createdAt,pushedAt,updatedAt,isArchived,defaultBranchRef
+   gh repo view OWNER/REPO --json name,description,stargazerCount,forkCount,issues,watchers,createdAt,pushedAt,updatedAt,isArchived,defaultBranchRef
    ```
 
 2. **Analyze Recent Activity**

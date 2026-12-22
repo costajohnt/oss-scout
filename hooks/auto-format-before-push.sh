@@ -5,6 +5,8 @@
 # and commits any formatting changes before the push proceeds.
 # Passes through silently if no formatter is detected or nothing changes.
 # Never blocks a push — all errors fall through with a warning message.
+# Never returns a permissionDecision either: "allow" would skip the user's
+# permission prompt for the whole Bash command, not just the push (#404).
 
 # No set -e: this hook must never abort mid-execution and leave a dirty tree.
 set -uo pipefail
@@ -13,17 +15,12 @@ warn_and_exit() {
   local msg="$1"
   # The message can carry formatter stderr and repo paths — repo-influenced
   # text — so JSON-escape it (same jq pattern as session-start.sh) instead of
-  # splicing it into the decision JSON raw. jq is guaranteed here: every call
+  # splicing it into the hook's JSON output raw. jq is guaranteed here: every call
   # site is after the jq availability check below.
   local escaped
   escaped=$(printf '%s' "Auto-format hook: ${msg}" | jq -Rrs '@json | .[1:-1]')
   cat <<WARN_EOF
 {
-  "hookSpecificOutput": {
-    "hookEventName": "PreToolUse",
-    "permissionDecision": "allow",
-    "permissionDecisionReason": "${escaped}"
-  },
   "systemMessage": "${escaped}"
 }
 WARN_EOF
@@ -41,10 +38,9 @@ if [ -z "$command" ]; then
 fi
 
 # Only trigger on git push (skip force pushes — guard-git-operations.sh handles those)
-if ! echo "$command" | grep -qE 'git\s+push\b'; then
-  exit 0
-fi
-if echo "$command" | grep -qE '(\s--force\b|\s-f\b|\s--force-with-lease)'; then
+# and pushes from another directory, which this hook would not format.
+ops=$(printf '%s\n' "$command" | LC_ALL=C awk -f "$(dirname "${BASH_SOURCE[0]:-$0}")/git-ops.awk" 2>/dev/null)
+if ! grep -qx push <<<"$ops" || grep -qxE 'force|lease' <<<"$ops"; then
   exit 0
 fi
 
@@ -176,11 +172,6 @@ fi
 
 cat <<EOF
 {
-  "hookSpecificOutput": {
-    "hookEventName": "PreToolUse",
-    "permissionDecision": "allow",
-    "permissionDecisionReason": "Auto-formatted changed files (${format_result}) and committed before the push."
-  },
   "systemMessage": "Auto-formatted changed files (${format_result}) and committed as 'style: auto-format before push'. The push will include this formatting commit."
 }
 EOF

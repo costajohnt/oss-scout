@@ -114,7 +114,7 @@ Recommendations are based on vetting checks, not score thresholds:
 
 - **approve**: All vetting checks passed (no existing PR, not claimed, project active, clear requirements)
 - **needs_review**: Some checks inconclusive (e.g., API error during check) — worth looking at but verify manually
-- **skip**: 2+ reasons to skip identified (existing PR, claimed, inactive project, etc.)
+- **skip**: more than two reasons to skip identified (existing PR, claimed, inactive project, etc.)
 
 ## Vetting Checks
 
