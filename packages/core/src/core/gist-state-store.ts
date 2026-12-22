@@ -11,7 +11,7 @@ import { ScoutStateSchema, parseScoutState } from "./schemas.js";
 import type { ScoutState } from "./schemas.js";
 import { getDataDir } from "./utils.js";
 import { writeFileAtomic } from "./local-state.js";
-import { mergeStates } from "./state-merge.js";
+import { mergeGistState } from "./state-merge.js";
 import { debug, warn } from "./logger.js";
 import {
   errorMessage,
@@ -138,7 +138,7 @@ export class GistStateStore {
 
     // Fetch the current gist and merge before writing, so a concurrent push
     // from another machine is not blindly clobbered (#117). The deletion
-    // tombstones in mergeStates keep removals from resurfacing. A fetch
+    // tombstones in the merge keep removals from resurfacing. A fetch
     // failure (not auth/rate-limit, which propagate) degrades to writing the
     // local snapshot, the prior best-effort behavior.
     //
@@ -151,7 +151,7 @@ export class GistStateStore {
     try {
       const remote = await this.fetchGistState(this.gistId);
       if (remote.kind === "ok") {
-        toWrite = mergeStates(state, remote.state);
+        toWrite = mergeGistState(state, remote.state);
       } else if (remote.kind === "invalid") {
         // The remote holds content this binary can't validate — possibly a
         // newer state version or recoverable corruption. Overwriting would
@@ -389,12 +389,12 @@ export class GistStateStore {
    * Merge the local state-cache into a freshly fetched gist state before it
    * overwrites the cache (#117). Without this, a prior failed push left its
    * only copy of the user's changes in state-cache.json, which the next
-   * successful bootstrap silently clobbered. Tombstone-aware mergeStates
+   * successful bootstrap silently clobbered. Tombstone-aware merging
    * keeps both sides' real changes.
    */
   private mergeCacheInto(fetched: ScoutState): ScoutState {
     const cached = this.readCache();
-    return cached ? mergeStates(cached, fetched) : fetched;
+    return cached ? mergeGistState(cached, fetched) : fetched;
   }
 
   private readCache(): ScoutState | null {

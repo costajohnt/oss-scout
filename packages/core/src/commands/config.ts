@@ -5,7 +5,11 @@
 import { loadLocalState, saveLocalState } from "../core/local-state.js";
 import { ScoutPreferencesSchema } from "../core/schemas.js";
 import type { ScoutPreferences } from "../core/schemas.js";
-import { applyPreferenceField } from "../core/preference-fields.js";
+import {
+  applyPreferenceField,
+  PREFERENCE_KEYS,
+} from "../core/preference-fields.js";
+import { applyPreferences } from "../core/state-merge.js";
 
 function formatArray(arr: string[]): string {
   return arr.length > 0 ? arr.join(", ") : "(none)";
@@ -81,21 +85,27 @@ export function getConfigData(): ScoutPreferences {
 export function runConfigSet(key: string, value: string): ScoutPreferences {
   const state = loadLocalState();
   const validated = applyPreferenceField(state.preferences, key, value);
-  state.preferences = validated;
-  state.preferencesUpdatedAt = new Date().toISOString(); // #117 merge recency
+  applyPreferences(state, { [key]: validated[key] });
   saveLocalState(state);
 
   return validated;
 }
 
 /**
- * Reset preferences to defaults.
+ * Reset preferences to defaults. A deliberate choice for every key, so it
+ * also wins over the gist if sync is turned on again.
  */
 export function runConfigReset(): ScoutPreferences {
   const state = loadLocalState();
   const defaults = ScoutPreferencesSchema.parse({});
-  state.preferences = defaults;
-  state.preferencesUpdatedAt = new Date().toISOString(); // #117 merge recency
+  // Also clear keys without a default (scope) or unknown to this binary.
+  const cleared = Object.fromEntries(
+    [...PREFERENCE_KEYS, ...Object.keys(state.preferences)].map((key) => [
+      key,
+      undefined,
+    ]),
+  );
+  applyPreferences(state, { ...cleared, ...defaults });
   saveLocalState(state);
   return defaults;
 }

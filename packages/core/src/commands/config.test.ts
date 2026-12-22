@@ -8,7 +8,8 @@ import {
   runConfigReset,
   getConfigData,
 } from "./config.js";
-import { ScoutPreferencesSchema } from "../core/schemas.js";
+import { ScoutPreferencesSchema, ScoutStateSchema } from "../core/schemas.js";
+import { mergeStates } from "../core/state-merge.js";
 import type { ScoutState } from "../core/schemas.js";
 
 // Mock getDataDir to use a temp directory
@@ -408,6 +409,20 @@ describe("config command", () => {
       });
     });
 
+    it("records only the key it set, so other keys still merge (#405)", () => {
+      runConfigSet("persistence", "gist");
+
+      const { preferences } = mergeStates(
+        ScoutStateSchema.parse(readState()),
+        ScoutStateSchema.parse({
+          ...makeState({ languages: ["go"] }),
+          preferencesUpdatedAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      expect(preferences.languages).toEqual(["go"]);
+      expect(preferences.persistence).toBe("gist");
+    });
+
     describe("validation", () => {
       it("should reject unknown keys", () => {
         writeState(makeState());
@@ -450,6 +465,23 @@ describe("config command", () => {
 
       const saved = readState();
       expect(saved.preferences.minStars).toBe(50); // default
+    });
+
+    it("wins over older values in the gist, key by key (#405)", () => {
+      const gist = ScoutStateSchema.parse({
+        ...makeState({ scope: ["beginner"], minStars: 999, futureKnob: 1 }),
+        preferencesUpdatedAt: "2026-01-01T00:00:00.000Z",
+      });
+      writeState(makeState());
+
+      runConfigReset();
+
+      const { preferences } = mergeStates(
+        ScoutStateSchema.parse(readState()),
+        gist,
+      );
+      expect(preferences.scope).toBeUndefined();
+      expect(preferences.minStars).toBe(50);
     });
 
     it("should preserve non-preference state", () => {

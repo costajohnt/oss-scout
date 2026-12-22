@@ -352,11 +352,24 @@ export const ScoutStateSchema = z.looseObject({
     .default([]),
 
   /**
-   * When preferences were last changed (#117). The gist merge previously
-   * always took the remote preferences, silently reverting a local edit;
-   * the side with the fresher timestamp now wins.
+   * When any preference was last changed (#117). Binaries older than
+   * `preferenceTimestamps` merge the whole preferences object by this, so it
+   * is still written.
    */
   preferencesUpdatedAt: z.string().optional(),
+
+  /**
+   * When each preference key was last set (#405), so a merge can take one key
+   * from each side. `asOf` is the `preferencesUpdatedAt` these cover: a later
+   * `preferencesUpdatedAt` means an older binary changed preferences without
+   * recording which key. Read through `preferenceSetAt` in state-merge.ts.
+   */
+  preferenceTimestamps: z
+    .looseObject({
+      asOf: z.string(),
+      keys: z.record(z.string(), z.string()),
+    })
+    .optional(),
 
   lastSearchAt: z.string().optional(),
   lastRunAt: z.string().default(() => new Date().toISOString()),

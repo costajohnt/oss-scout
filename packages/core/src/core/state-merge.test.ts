@@ -1,5 +1,9 @@
-import { describe, it, expect } from "vitest";
-import { mergeStates } from "./state-merge.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  applyPreferences,
+  mergeGistState,
+  mergeStates,
+} from "./state-merge.js";
 import { ScoutStateSchema } from "./schemas.js";
 import type { ScoutState } from "./schemas.js";
 
@@ -82,5 +86,181 @@ describe("mergeStates sweep cursors and repo score ties (#408)", () => {
     });
     expect(mergeStates(fresh, stale).repoScores["o/r"].score).toBe(7);
     expect(mergeStates(stale, fresh).repoScores["o/r"].score).toBe(7);
+  });
+});
+
+describe("per-key preference merge (#405)", () => {
+  const DAY = "2026-06-0";
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Set preferences on a state as if on the given day of June 2026. */
+  function setOn(
+    day: number,
+    state: ScoutState,
+    updates: Partial<ScoutState["preferences"]>,
+  ): ScoutState {
+    vi.setSystemTime(new Date(`${DAY}${day}T00:00:00.000Z`));
+    applyPreferences(state, updates);
+    return state;
+  }
+
+  /** State as a binary without per-key timestamps would have written it. */
+  function legacy(
+    preferences: Record<string, unknown>,
+    day?: number,
+  ): ScoutState {
+    return makeState({
+      preferences,
+      preferencesUpdatedAt: day ? `${DAY}${day}T00:00:00.000Z` : undefined,
+    });
+  }
+
+  function bothWays(
+    a: ScoutState,
+    b: ScoutState,
+    check: (merged: ScoutState) => void,
+  ): void {
+    check(mergeStates(a, b));
+    check(mergeStates(b, a));
+  }
+
+  const TUNED = {
+    githubUsername: "alice",
+    languages: ["go"],
+    excludeRepos: ["spam/repo"],
+    persistence: "gist" as const,
+  };
+
+  it.each([
+    ["stamped per key", () => setOn(1, makeState(), TUNED)],
+    ["with one legacy timestamp", () => legacy(TUNED, 1)],
+    ["with no timestamp at all", () => legacy(TUNED)],
+  ])(
+    "a fresh machine that only turned on sync keeps a gist tuned %s",
+    (_label, tunedState) => {
+      const fresh = setOn(5, makeState(), { persistence: "gist" });
+      bothWays(tunedState(), fresh, (merged) =>
+        expect(merged.preferences).toMatchObject(TUNED),
+      );
+      // Same when an older binary wrote the fresh machine's state.
+      const freshLegacy = legacy({ persistence: "gist" }, 5);
+      bothWays(tunedState(), freshLegacy, (merged) =>
+        expect(merged.preferences).toMatchObject(TUNED),
+      );
+    },
+  );
+
+  it("keeps edits to different keys from both sides", () => {
+    const base = setOn(1, makeState(), TUNED);
+    const a = setOn(2, structuredClone(base), { languages: ["rust"] });
+    const b = setOn(3, structuredClone(base), { minStars: 100 });
+    bothWays(a, b, (merged) =>
+      expect(merged.preferences).toMatchObject({
+        languages: ["rust"],
+        minStars: 100,
+        excludeRepos: ["spam/repo"],
+      }),
+    );
+  });
+
+  it("keeps the later edit to the same key", () => {
+    const a = setOn(2, makeState(), { minStars: 100 });
+    const b = setOn(3, makeState(), { minStars: 200 });
+    bothWays(a, b, (merged) => expect(merged.preferences.minStars).toBe(200));
+  });
+
+  it("lets a deliberate default beat an older value", () => {
+    const old = setOn(1, makeState(), {
+      minStars: 500,
+      scope: ["beginner"],
+    });
+    const back = setOn(2, makeState(), { minStars: 50, scope: undefined });
+    bothWays(old, back, (merged) => {
+      expect(merged.preferences.minStars).toBe(50);
+      expect(merged.preferences.scope).toBeUndefined();
+    });
+  });
+
+  it("dates older values correctly after the first per-key write", () => {
+    // languages was set on day 1 by an older binary; setting minStars on day
+    // 5 must not make languages look newer or lose its date.
+    const upgraded = setOn(5, legacy(TUNED, 1), { minStars: 100 });
+    const newer = setOn(3, makeState(), { languages: ["rust"] });
+    const older = legacy({ languages: ["zig"] });
+    bothWays(upgraded, newer, (merged) =>
+      expect(merged.preferences.languages).toEqual(["rust"]),
+    );
+    bothWays(upgraded, older, (merged) =>
+      expect(merged.preferences.languages).toEqual(["go"]),
+    );
+  });
+
+  it("credits an older binary's later edit over an earlier per-key one", () => {
+    const stamped = setOn(1, makeState(), TUNED);
+    // The older binary round-trips the per-key timestamps but only updates
+    // preferencesUpdatedAt.
+    const edited = structuredClone(stamped);
+    edited.preferences.languages = ["rust"];
+    edited.preferencesUpdatedAt = `${DAY}4T00:00:00.000Z`;
+    bothWays(stamped, edited, (merged) =>
+      expect(merged.preferences.languages).toEqual(["rust"]),
+    );
+  });
+
+  it("recovers from an older binary that overwrote the gist with defaults", () => {
+    const tuned = setOn(1, makeState(), TUNED);
+    // An older binary on a fresh machine took its own defaults wholesale and
+    // carried the gist's per-key timestamps along.
+    const wiped = makeState({
+      preferences: { persistence: "gist" },
+      preferencesUpdatedAt: `${DAY}4T00:00:00.000Z`,
+      preferenceTimestamps: tuned.preferenceTimestamps,
+    });
+    bothWays(tuned, wiped, (merged) => {
+      expect(merged.preferences).toMatchObject(TUNED);
+      // The older binary compares this field, so it must accept the result.
+      expect(merged.preferencesUpdatedAt).toBe(`${DAY}4T00:00:00.000Z`);
+    });
+  });
+
+  it("is idempotent, and merging again changes nothing", () => {
+    const states = [
+      setOn(5, legacy(TUNED, 1), { minStars: 100 }),
+      legacy({ languages: ["zig"], minStars: 7 }, 3),
+      legacy({ labels: ["bug"] }),
+      setOn(6, makeState(), { persistence: "gist" }),
+    ];
+    for (const a of states) {
+      expect(mergeStates(a, a).preferences).toEqual(a.preferences);
+      for (const b of states) {
+        const once = mergeStates(a, b);
+        expect(mergeStates(once, b)).toEqual(once);
+        expect(mergeStates(a, once)).toEqual(once);
+      }
+    }
+  });
+
+  it("never takes persistence from the gist, but takes everything else", () => {
+    const gist = setOn(5, makeState(), { ...TUNED, persistence: "local" });
+    const local = setOn(1, makeState(), { persistence: "gist" });
+    expect(mergeGistState(local, gist).preferences).toMatchObject(TUNED);
+    // Two processes on one machine do agree on it.
+    bothWays(local, gist, (merged) =>
+      expect(merged.preferences.persistence).toBe("local"),
+    );
+  });
+
+  it("carries preference keys from a newer binary", () => {
+    const a = makeState({ preferences: { futureKnob: 3 } });
+    bothWays(a, setOn(2, makeState(), { minStars: 9 }), (merged) =>
+      expect(merged.preferences).toMatchObject({ futureKnob: 3, minStars: 9 }),
+    );
   });
 });

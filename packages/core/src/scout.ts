@@ -43,7 +43,12 @@ import type {
   VetListEntry,
 } from "./core/types.js";
 import { CONCRETE_STRATEGIES } from "./core/schemas.js";
-import { GistStateStore, mergeStates } from "./core/gist-state-store.js";
+import { GistStateStore } from "./core/gist-state-store.js";
+import {
+  applyPreferences,
+  mergeGistState,
+  mergeStates,
+} from "./core/state-merge.js";
 import type {
   DegradedReason,
   GistOctokitLike,
@@ -172,7 +177,7 @@ export async function createScout(config: ScoutConfig): Promise<OssScout> {
       warn("scout", offlineModeMessage(result.degradedReason));
     }
     const localState = loadLocalState();
-    state = mergeStates(localState, result.state);
+    state = mergeGistState(localState, result.state);
     if (config.gistId) {
       state.gistId = config.gistId;
     } else if (result.gistId) {
@@ -886,13 +891,11 @@ export class OssScout implements ScoutStateReader, ScoutStateWriter {
   }
 
   /**
-   * Update user preferences.
+   * Update user preferences. Pass only the keys being set: each one is
+   * recorded as set now and wins the next merge (#405).
    */
   updatePreferences(updates: Partial<ScoutPreferences>): void {
-    this.state.preferences = { ...this.state.preferences, ...updates };
-    // Stamp so the gist merge keeps the fresher preferences instead of
-    // always taking the remote copy (#117).
-    this.state.preferencesUpdatedAt = new Date().toISOString();
+    applyPreferences(this.state, updates);
     this.dirty = true;
   }
 

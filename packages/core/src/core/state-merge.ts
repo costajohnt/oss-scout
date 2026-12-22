@@ -3,8 +3,10 @@
  * machine against the shared gist.
  */
 
-import { ScoutStateSchema } from "./schemas.js";
+import { isDeepStrictEqual } from "util";
+import { ScoutPreferencesSchema, ScoutStateSchema } from "./schemas.js";
 import type {
+  ScoutPreferences,
   ScoutState,
   RepoScore,
   SavedCandidate,
@@ -56,6 +58,103 @@ function applyTombstones<T>(
   });
 }
 
+// ── Preferences ──────────────────────────────────────────────────────
+
+const DEFAULT_PREFERENCES: Record<string, unknown> =
+  ScoutPreferencesSchema.parse({});
+
+/** True when an older binary changed preferences after the last key stamp. */
+function hasUnstampedEdit(state: ScoutState): boolean {
+  return (
+    state.preferencesUpdatedAt !== undefined &&
+    state.preferencesUpdatedAt > (state.preferenceTimestamps?.asOf ?? "")
+  );
+}
+
+/**
+ * When this state last set a preference, as far as it can tell. State from an
+ * older binary carries one timestamp for the whole object; only values that
+ * differ from the default can be credited to it, otherwise a fresh machine
+ * that set a single key would claim a default for every other one (#405).
+ *
+ * `undefined`: never set. `""`: set, but there is no record of when, which
+ * beats never set and loses to any timestamp.
+ */
+function preferenceSetAt(state: ScoutState, key: string): string | undefined {
+  const known = state.preferenceTimestamps?.keys[key];
+  if (isDeepStrictEqual(state.preferences[key], DEFAULT_PREFERENCES[key])) {
+    return known;
+  }
+  const inferred = hasUnstampedEdit(state) ? state.preferencesUpdatedAt! : "";
+  return known !== undefined && known > inferred ? known : inferred;
+}
+
+/** Every key with a value or a timestamp (a cleared key has only the latter). */
+function preferenceKeys(state: ScoutState): string[] {
+  return [
+    ...Object.keys(state.preferences),
+    ...Object.keys(state.preferenceTimestamps?.keys ?? {}),
+  ];
+}
+
+/**
+ * Set preferences and record when, per key. Every key in `updates` counts as
+ * chosen by the user, even when its value does not change, so pass only the
+ * keys that were set. A key set to `undefined` is cleared.
+ */
+export function applyPreferences(
+  state: ScoutState,
+  updates: Partial<ScoutPreferences>,
+): void {
+  const now = new Date().toISOString();
+  // Write down the inferred timestamps before the newer asOf hides them.
+  const keys: Record<string, string> = {};
+  for (const key of preferenceKeys(state)) {
+    const setAt = preferenceSetAt(state, key);
+    if (setAt) keys[key] = setAt;
+  }
+  for (const key of Object.keys(updates)) keys[key] = now;
+  state.preferences = { ...state.preferences, ...updates };
+  state.preferencesUpdatedAt = now;
+  state.preferenceTimestamps = { asOf: now, keys };
+}
+
+/** Take each preference from the side that set it last (#405). */
+function mergePreferences(
+  local: ScoutState,
+  remote: ScoutState,
+): Pick<ScoutState, "preferences" | "preferenceTimestamps"> {
+  // Equal timestamps with different values mean an older binary overwrote one
+  // side's value and left its timestamp behind; trust the other side.
+  const localWinsTies = hasUnstampedEdit(remote) && !hasUnstampedEdit(local);
+  const preferences: Record<string, unknown> = {};
+  const keys: Record<string, string> = {};
+  for (const key of new Set([
+    ...preferenceKeys(local),
+    ...preferenceKeys(remote),
+  ])) {
+    const localAt = preferenceSetAt(local, key);
+    const remoteAt = preferenceSetAt(remote, key);
+    const localWins =
+      localAt === remoteAt
+        ? localWinsTies
+        : remoteAt === undefined ||
+          (localAt !== undefined && localAt > remoteAt);
+    const value = (localWins ? local : remote).preferences[key];
+    if (value !== undefined) preferences[key] = value;
+    const setAt = localWins ? localAt : remoteAt;
+    if (setAt) keys[key] = setAt;
+  }
+  const asOf = pickFresherTimestamp(
+    local.preferencesUpdatedAt,
+    remote.preferencesUpdatedAt,
+  );
+  return {
+    preferences: preferences as ScoutPreferences,
+    preferenceTimestamps: asOf ? { asOf, keys } : undefined,
+  };
+}
+
 /** Pick one state field's value from two copies of the state. */
 type MergeRule<K extends keyof ScoutState> = (
   local: ScoutState,
@@ -73,15 +172,9 @@ const MERGE_RULES: {
   version: () => 1,
   stateRevision: (local, remote) =>
     Math.max(local.stateRevision, remote.stateRevision),
-  // Preferences: keep the side with the fresher preferencesUpdatedAt instead
-  // of always taking remote, which silently reverted a local edit (#117).
-  preferences: (local, remote) => {
-    const localTs = local.preferencesUpdatedAt;
-    const remoteTs = remote.preferencesUpdatedAt;
-    const localWins =
-      localTs !== undefined && (remoteTs === undefined || localTs > remoteTs);
-    return localWins ? local.preferences : remote.preferences;
-  },
+  preferences: (local, remote) => mergePreferences(local, remote).preferences,
+  preferenceTimestamps: (local, remote) =>
+    mergePreferences(local, remote).preferenceTimestamps,
   preferencesUpdatedAt: (local, remote) =>
     pickFresherTimestamp(
       local.preferencesUpdatedAt,
@@ -152,6 +245,23 @@ export function mergeStates(local: ScoutState, remote: ScoutState): ScoutState {
     merged[key] = rule(local, remote);
   }
   return merged as ScoutState;
+}
+
+/**
+ * Merge this machine's state with the shared gist. `persistence` says how
+ * this machine stores its state, so it is never taken from another one: a
+ * gist written by a host whose preference says "local" must not switch sync
+ * off here (#405).
+ */
+export function mergeGistState(
+  local: ScoutState,
+  gist: ScoutState,
+): ScoutState {
+  const { persistence } = local.preferences;
+  return mergeStates(local, {
+    ...gist,
+    preferences: { ...gist.preferences, persistence },
+  });
 }
 
 /** Keep each repo's later cursor, so a merge never rewinds a sweep (#408). */
