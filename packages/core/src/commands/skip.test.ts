@@ -475,13 +475,21 @@ describe("OssScout skip methods", () => {
         skippedAt: oldDate.toISOString(),
         permanent: true,
       },
+      {
+        url: "https://github.com/old/repo/issues/2",
+        repo: "old/repo",
+        number: 2,
+        title: "Old transient skip",
+        skippedAt: oldDate.toISOString(),
+        permanent: false,
+      },
     ];
-    const cull = vi.spyOn(scout, "cullExpiredSkips");
 
     await scout.search({ maxResults: 1, strategies: ["merged"] });
 
-    expect(cull).toHaveBeenCalledOnce();
-    expect(scout.getSkippedIssues()).toHaveLength(1);
+    expect(scout.getSkippedIssues().map((s) => s.url)).toEqual([
+      "https://github.com/old/repo/issues/1",
+    ]);
   });
 
   it("saveResults routes vetter-skipped candidates to the skip list with the reason (#343)", async () => {
