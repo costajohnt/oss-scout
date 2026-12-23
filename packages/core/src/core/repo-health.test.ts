@@ -111,6 +111,45 @@ describe("checkProjectHealth", () => {
     expect(health.daysSinceLastCommit).toBeGreaterThan(30);
   });
 
+  it("counts an old commit that was rebase-merged recently as activity (#431)", async () => {
+    const oldDate = new Date("2023-01-01").toISOString();
+    const octokit = {
+      repos: {
+        get: vi.fn().mockResolvedValue({
+          data: {
+            open_issues_count: 5,
+            pushed_at: oldDate,
+            stargazers_count: 10,
+            forks_count: 2,
+            language: "JavaScript",
+          },
+          headers: {},
+        }),
+        listCommits: vi.fn().mockResolvedValue({
+          data: [
+            {
+              commit: {
+                author: { date: oldDate },
+                committer: { date: new Date().toISOString() },
+              },
+            },
+          ],
+        }),
+      },
+      graphql: vi.fn().mockResolvedValue({
+        merged: { issueCount: 0 },
+        closedUnmerged: { issueCount: 0 },
+      }),
+    } as unknown as Octokit;
+
+    const health = await checkProjectHealth(
+      octokit,
+      "rebase-org",
+      "rebase-repo",
+    );
+    expect(health.isActive).toBe(true);
+  });
+
   it("propagates a non-fatal merge-stats failure as checkFailed (not a cached success)", async () => {
     // Issue-2 guard: a transient Search API blip must not be baked into the 4h
     // health snapshot as a null merge signal — it fails the whole check so the
@@ -227,6 +266,63 @@ describe("fetchContributionGuidelines", () => {
     expect(guidelines!.rawContent).toContain("Contributing");
     expect(guidelines!.commitMessageFormat).toBe("conventional commits");
     expect(guidelines!.linter).toBe("ESLint");
+  });
+
+  describe("GitHub's own guide lookup (#447)", () => {
+    const octokitWith = (graphql: ReturnType<typeof vi.fn>) => {
+      const getContent = vi
+        .fn()
+        .mockRejectedValue(Object.assign(new Error("x"), { status: 404 }));
+      return {
+        octokit: { graphql, repos: { getContent } } as unknown as Octokit,
+        getContent,
+      };
+    };
+
+    it("uses the guide it returns, without probing paths", async () => {
+      const { octokit, getContent } = octokitWith(
+        vi.fn().mockResolvedValue({
+          repository: { contributingGuidelines: { body: "Use eslint." } },
+        }),
+      );
+      const g = await fetchContributionGuidelines(octokit, "gql", "found");
+      expect(g?.linter).toBe("ESLint");
+      expect(getContent).not.toHaveBeenCalled();
+    });
+
+    it("trusts it when there is no guide, and caches that", async () => {
+      const graphql = vi
+        .fn()
+        .mockResolvedValue({ repository: { contributingGuidelines: null } });
+      const { octokit, getContent } = octokitWith(graphql);
+      for (let i = 0; i < 2; i++) {
+        expect(
+          await fetchContributionGuidelines(octokit, "gql", "absent"),
+        ).toBeUndefined();
+      }
+      expect(graphql).toHaveBeenCalledTimes(1);
+      expect(getContent).not.toHaveBeenCalled();
+    });
+
+    it("probes the common paths when it fails, but not on a dead token", async () => {
+      const failing = octokitWith(vi.fn().mockRejectedValue(new Error("502")));
+      await fetchContributionGuidelines(failing.octokit, "gql", "failing");
+      expect(failing.getContent).toHaveBeenCalledTimes(4);
+      // Four 404s do not rule out an .rst guide, so the miss is not cached.
+      await fetchContributionGuidelines(failing.octokit, "gql", "failing");
+      expect(failing.octokit.graphql).toHaveBeenCalledTimes(2);
+
+      const dead = octokitWith(
+        vi
+          .fn()
+          .mockRejectedValue(
+            Object.assign(new Error("Unauthorized"), { status: 401 }),
+          ),
+      );
+      await expect(
+        fetchContributionGuidelines(dead.octokit, "gql", "dead"),
+      ).rejects.toThrow("Unauthorized");
+    });
   });
 
   it("extracts a branch-naming convention from a quoted pattern", async () => {
@@ -451,6 +547,37 @@ describe("parseContributionGuidelines branches (#162)", () => {
   ] as const)("detects %s as %s=%s", async (keyword, field, expected) => {
     const g = await parse(`# Contributing\n\nWe use ${keyword} here.`, keyword);
     expect(g?.[field as keyof typeof g]).toBe(expected);
+  });
+
+  it.each([
+    ["Try to see it from the user's perspective.", "perspective"],
+    ["No jesting in the issue tracker.", "jesting"],
+  ])("finds no test framework in %j (#440)", async (text, repo) => {
+    expect((await parse(text, repo))?.testFramework).toBeUndefined();
+  });
+
+  it.each([
+    ["Config lives in .eslintrc.json", "eslintrc", "linter", "ESLint"],
+    ["Run `bundle exec rspec`.", "rspec-code", "testFramework", "RSpec"],
+    ["We use ts-jest.", "ts-jest", "testFramework", "Jest"],
+  ] as const)("still reads %j", async (text, repo, field, expected) => {
+    expect((await parse(text, repo))?.[field]).toBe(expected);
+  });
+
+  it.each([
+    ["No CLA is required.", undefined],
+    ["You do not need to sign a CLA.", undefined],
+    ["We don't require a\nContributor License Agreement.", undefined],
+    ["A CLA is not required.", undefined],
+    ["You must sign the CLA.", true],
+    ["We cannot merge without a signed CLA.", true],
+    ["No pull request is merged without a CLA.", true],
+    ["You do not need to sign the CLA again. ", true],
+    ["No CLA is needed for typo fixes.", true],
+    ["Sign the CLA first. You do not need to sign a CLA twice.", true],
+  ])("reads the CLA rule in %j as %s (#440)", async (text, expected) => {
+    const repo = `cla-${text.replace(/\W+/g, "-")}`;
+    expect((await parse(text, repo))?.claRequired).toBe(expected);
   });
 
   it("extracts a quoted non-conventional commit message format", async () => {

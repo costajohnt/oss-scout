@@ -80,9 +80,14 @@ function httpError(
   return err;
 }
 
+const noGuide = () =>
+  vi.fn().mockResolvedValue({ repository: { contributingGuidelines: null } });
+
 /**
  * Build an Octokit mock whose getContent returns base64-encoded text for
- * matching paths and 404s for everything else.
+ * matching paths and 404s for everything else. GitHub's own guide lookup
+ * answers "no guide", or fails when a guide is among the files, so that the
+ * paths get probed.
  */
 function makeMockOctokit(filesByPath: Record<string, string>): Octokit {
   const getContent = vi.fn(({ path }: { path: string }) => {
@@ -97,7 +102,13 @@ function makeMockOctokit(filesByPath: Record<string, string>): Octokit {
     }
     return Promise.reject(httpError(404, "Not Found"));
   });
-  return { repos: { getContent } } as unknown as Octokit;
+  const hasGuide = Object.keys(filesByPath).some((p) =>
+    /contributing/i.test(p),
+  );
+  const graphql = hasGuide
+    ? vi.fn().mockRejectedValue(httpError(502, "Bad Gateway"))
+    : noGuide();
+  return { graphql, repos: { getContent } } as unknown as Octokit;
 }
 
 // ── scanForAntiLLMPolicy (pure) ────────────────────────────────────
@@ -225,6 +236,18 @@ describe("fetchAndScanAntiLLMPolicy", () => {
     expect(result.sourceFile).toBe("README.md");
   });
 
+  it.each([
+    ["AGENTS.md", "AGENTS.md"],
+    ["AI_POLICY.md", "AI_POLICY.md"],
+    [".github/AI_POLICY.md", "AI_POLICY.md"],
+  ])("fetches %s and finds a ban there", async (path, sourceFile) => {
+    const octokit = makeMockOctokit({
+      [path]: "All contributions must be human-authored only.",
+    });
+    const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo");
+    expect(result).toMatchObject({ matched: true, sourceFile });
+  });
+
   it("checks the .github/ variant when root file is missing", async () => {
     const octokit = makeMockOctokit({
       ".github/CONTRIBUTING.md":
@@ -237,6 +260,7 @@ describe("fetchAndScanAntiLLMPolicy", () => {
 
   it("returns no-match when getContent returns a non-content payload", async () => {
     const octokit = {
+      graphql: noGuide(),
       repos: {
         getContent: vi.fn().mockResolvedValue({ data: [] }),
       },
@@ -293,8 +317,23 @@ describe("fetchAndScanAntiLLMPolicy", () => {
       matched: false,
       matchedKeywords: [],
       sourceFile: null,
+      inconclusive: true,
     });
     expect(cacheSet).not.toHaveBeenCalled();
+  });
+
+  it("is inconclusive when a single policy file could not be read", async () => {
+    const octokit = {
+      repos: {
+        getContent: vi.fn(({ path }: { path: string }) =>
+          Promise.reject(httpError(path === "AGENTS.md" ? 503 : 404, "failed")),
+        ),
+      },
+    } as unknown as Octokit;
+    const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo", {
+      contributingText: "Run the tests.",
+    });
+    expect(result).toMatchObject({ matched: false, inconclusive: true });
   });
 
   it("DOES cache a no-match result when all probes returned clean 404s", async () => {
@@ -351,6 +390,35 @@ describe("fetchAndScanAntiLLMPolicy", () => {
     expect(result.matched).toBe(false);
     expect(result.sourceFile).toBeNull();
   });
+
+  it("reads the guide GitHub finds, such as an .rst or organisation default (#447)", async () => {
+    const octokit = makeMockOctokit({});
+    const graphql = vi.fn().mockResolvedValue({
+      repository: {
+        contributingGuidelines: {
+          body: "We accept human-authored only contributions.",
+        },
+      },
+    });
+    Object.assign(octokit, { graphql });
+    const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo");
+    expect(result).toMatchObject({
+      matched: true,
+      sourceFile: "CONTRIBUTING.md",
+    });
+  });
+
+  it.each([502, 403])(
+    "is inconclusive when that lookup fails with %i and the common paths 404 (#416)",
+    async (status) => {
+      const octokit = makeMockOctokit({});
+      Object.assign(octokit, {
+        graphql: vi.fn().mockRejectedValue(httpError(status, "Forbidden")),
+      });
+      const result = await fetchAndScanAntiLLMPolicy(octokit, "owner", "repo");
+      expect(result).toMatchObject({ matched: false, inconclusive: true });
+    },
+  );
 
   // ── Caller-provided contributingText (deduplication) ────────────────
 

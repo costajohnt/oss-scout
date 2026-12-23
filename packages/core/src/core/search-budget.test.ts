@@ -3,6 +3,7 @@ import {
   SearchBudgetTracker,
   getSearchBudgetTracker,
 } from "./search-budget.js";
+import { sleep } from "./utils.js";
 
 vi.mock("./logger.js", () => ({
   debug: vi.fn(),
@@ -65,6 +66,26 @@ describe("SearchBudgetTracker", () => {
     tracker.init(25, new Date(Date.now() + 60000).toISOString());
     expect(tracker.getTotalCalls()).toBe(0);
     expect(tracker.getCallsInWindow()).toBe(0);
+  });
+
+  it("init forgets earlier calls and reservations", async () => {
+    tracker.recordCall();
+    await tracker.waitForBudget(); // reserved, never recorded
+    tracker.init(2, new Date(Date.now() + 60_000).toISOString());
+    expect(tracker.canAfford(2)).toBe(true);
+  });
+
+  it("does not wake at the quota reset when only the local window is full", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    vi.mocked(sleep).mockReset();
+    vi.mocked(sleep).mockImplementation(async (ms: number) => {
+      now += ms;
+    });
+    tracker.init(30, new Date(now + 10_000).toISOString());
+    for (let i = 0; i < 26; i++) tracker.recordCall();
+    await tracker.waitForBudget();
+    expect(vi.mocked(sleep).mock.calls).toEqual([[60_100]]);
   });
 
   it("waitForBudget returns immediately when budget available", async () => {
@@ -153,6 +174,17 @@ describe("SearchBudgetTracker", () => {
     // so construct the unknown-reset path directly via init with epoch 0.
     tracker.init(0, new Date(0).toISOString());
     await tracker.waitForBudget(); // must not hang
+    expect(sleep).not.toHaveBeenCalled();
+
+    // The slot it handed out is reserved: the next caller waits for that call.
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    vi.mocked(sleep).mockImplementationOnce(async () => tracker.recordCall());
+    vi.mocked(sleep).mockImplementation(async (ms: number) => {
+      now += ms;
+    });
+    await tracker.waitForBudget();
+    expect(sleep).toHaveBeenNthCalledWith(1, 250);
   });
 
   describe("reservation (#287)", () => {
@@ -196,7 +228,15 @@ describe("SearchBudgetTracker", () => {
       // The second waiter had to wait (for the in-flight call, then for the
       // quota reset) instead of sharing the first caller's slot.
       expect(sleepCount).toBeGreaterThanOrEqual(2);
+      // The first wait is a short poll, not the 30 s until the quota reset.
+      expect(sleep).toHaveBeenNthCalledWith(1, 250);
       vi.restoreAllMocks();
+    });
+
+    it("counts a reservation against the local window too", async () => {
+      for (let i = 0; i < 25; i++) tracker.recordCall();
+      await tracker.waitForBudget(); // slot 26 of 26; GitHub still has 5 left
+      expect(tracker.canAfford(1)).toBe(false);
     });
   });
 
@@ -211,6 +251,22 @@ describe("SearchBudgetTracker", () => {
       expect(tracker.canAfford(1)).toBe(true); // window reset, replenished
       expect(tracker.getTotalCalls()).toBe(1); // diagnostics untouched
       vi.restoreAllMocks();
+    });
+
+    it("replenishes when init() was never called (#436)", async () => {
+      let now = 1_000_000;
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+      vi.mocked(sleep).mockImplementation(async (ms: number) => {
+        now += ms;
+      });
+      // vet-list paces itself on the tracker alone. The unfixed tracker spent
+      // its starting 30 once and then let one call through per minute.
+      for (let i = 0; i < 45; i++) {
+        await tracker.waitForBudget();
+        tracker.recordCall();
+      }
+      expect(now - 1_000_000).toBeLessThan(65_000);
+      vi.mocked(sleep).mockResolvedValue(undefined);
     });
 
     it("replenishes repeatedly across multiple windows", () => {

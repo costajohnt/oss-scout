@@ -11,7 +11,10 @@
     "labels": ["Type: Bug", "Help Wanted"],
     "state": "closed",
     "createdAt": "2026-04-09T21:13:30Z",
-    "updatedAtObserved": "2026-04-14T01:16:39Z"
+    "updatedAtObserved": "2026-04-14T01:16:39Z",
+    "updatedAtVetTime": "2026-04-12T08:26:41Z",
+    "authorLogin": "cliftonmcintosh",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 373,

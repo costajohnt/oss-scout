@@ -11,7 +11,7 @@
 import { Octokit } from "@octokit/rest";
 import { getHttpStatusCode, isRateLimitError } from "./errors.js";
 import { getHttpCache, versionedCacheKey } from "./http-cache.js";
-import { probeRepoFile } from "./probe-repo-file.js";
+import { probeContributingGuide, probeRepoFile } from "./probe-repo-file.js";
 import type { AntiLLMPolicyResult, AntiLLMPolicySourceFile } from "./types.js";
 
 /** TTL for cached anti-LLM policy scan results (1 hour). Policy docs change rarely. */
@@ -85,12 +85,8 @@ const SOURCE_FILE_FAMILIES: ReadonlyArray<{
 }> = [
   {
     canonical: "CONTRIBUTING.md",
-    paths: [
-      "CONTRIBUTING.md",
-      ".github/CONTRIBUTING.md",
-      "docs/CONTRIBUTING.md",
-      "contributing.md",
-    ],
+    // Found by probeContributingGuide, not by path.
+    paths: [],
   },
   {
     canonical: "CODE_OF_CONDUCT.md",
@@ -190,7 +186,8 @@ export interface AntiLLMPolicyOptions {
  * Fetch CONTRIBUTING/CODE_OF_CONDUCT/README in priority order and return the
  * first family whose text matches an anti-LLM keyword. Returns
  * `{matched: false, matchedKeywords: [], sourceFile: null}` when no source
- * file matches. Cached per-repo for POLICY_SCAN_CACHE_TTL_MS.
+ * file matches, plus `inconclusive: true` when a probe failed transiently.
+ * Conclusive results are cached per-repo for POLICY_SCAN_CACHE_TTL_MS.
  *
  * Sequential by design: if CONTRIBUTING throws auth/rate-limit, we want to
  * short-circuit rather than burn API budget on COC + README probes.
@@ -211,12 +208,15 @@ export async function fetchAndScanAntiLLMPolicy(
     let text: string | null;
     let hadTransientFailure = false;
 
-    if (
-      family.canonical === "CONTRIBUTING.md" &&
-      options?.contributingText !== undefined
-    ) {
-      // Use caller-provided text. null = known absent, string = use directly.
-      text = options.contributingText;
+    if (family.canonical === "CONTRIBUTING.md") {
+      if (options?.contributingText !== undefined) {
+        // Use caller-provided text. null = known absent, string = use directly.
+        text = options.contributingText;
+      } else {
+        const guide = await probeContributingGuide(octokit, owner, repo);
+        text = guide.text;
+        hadTransientFailure = guide.transient;
+      }
     } else {
       ({ text, hadTransientFailure } = await fetchFamilyText(
         octokit,
@@ -247,8 +247,8 @@ export async function fetchAndScanAntiLLMPolicy(
   };
   // Skip the cache write when probes failed transiently — otherwise a
   // single 5xx pin "no policy" for an hour for a repo that may actually have one.
-  if (!anyTransientFailure) {
-    cache.set(cacheKey, "", noMatch);
-  }
+  // The caller must also know the scan proved nothing (#416).
+  if (anyTransientFailure) return { ...noMatch, inconclusive: true };
+  cache.set(cacheKey, "", noMatch);
   return noMatch;
 }

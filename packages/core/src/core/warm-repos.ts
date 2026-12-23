@@ -7,20 +7,27 @@
  * returns the fields needed to decide which issues deserve a vet (assignee,
  * closing PR, author association, comment count), so every warm repo is read
  * on every run and the vet budget goes to the issues most likely to be
- * takeable instead of to whichever four happen to be newest.
+ * takeable instead of to whichever four happen to be newest. The maintained
+ * phase lists its seed and starred repos through the same query.
  */
 
 import type { Octokit } from "@octokit/rest";
 import { errorMessage, getHttpStatusCode, isRateLimitError } from "./errors.js";
 import { getHttpCache, versionedCacheKey } from "./http-cache.js";
-import { warn } from "./logger.js";
+import { info, warn } from "./logger.js";
 import {
   applyPerRepoCap,
+  isViable,
+  viableFirst,
   MAINTAINER_ASSOCIATIONS,
   type GitHubSearchItem,
 } from "./issue-filtering.js";
 import type { IssueVetter } from "./issue-vetting.js";
-import { KNOWN_REPO_PER_REPO_CAP } from "./search-phases.js";
+import {
+  interleaveArrays,
+  KNOWN_REPO_PER_REPO_CAP,
+  MAINTAINED_PUSHED_DAYS,
+} from "./search-phases.js";
 import type { IssueCandidate } from "./types.js";
 import { sleep } from "./utils.js";
 
@@ -109,37 +116,17 @@ interface IssueNode {
 interface RepoNode {
   nameWithOwner: string;
   isArchived: boolean;
+  pushedAt?: string | null;
   stargazerCount?: number;
   issues: { nodes: (IssueNode | null)[] | null } | null;
 }
 
-type BatchResponse = Record<string, RepoNode | null | undefined>;
+type BatchResponse<N> = Record<string, N | null | undefined>;
 
-/**
- * Query one batch. Returns whatever aliases resolved plus the aliases GitHub
- * reported as gone or forbidden (which a retry cannot fix). Throws when
- * nothing resolved or the points bucket is exhausted.
- *
- * `noRetry` turns off octokit's own retries (three, with 1s, 4s and 9s of
- * backoff) for this query.
- */
-async function queryRepos(
-  octokit: Octokit,
-  repos: string[],
-  noRetry = false,
-): Promise<{ data: BatchResponse; permanent: Set<string> }> {
-  const varDefs: string[] = [];
-  const selections: string[] = [];
-  const variables: Record<string, string> = {};
-  repos.forEach((fullName, i) => {
-    const [owner, name] = fullName.split("/") as [string, string];
-    varDefs.push(`$o${i}: String!, $n${i}: String!`);
-    variables[`o${i}`] = owner;
-    variables[`n${i}`] = name;
-    selections.push(
-      `r${i}: repository(owner: $o${i}, name: $n${i}) {
-        nameWithOwner
+/** Fields the warm-repo listing reads from each repository. */
+const WARM_REPO_FIELDS = `nameWithOwner
         isArchived
+        pushedAt
         stargazerCount
         issues(first: ${ISSUES_PER_REPO}, states: OPEN, orderBy: { field: CREATED_AT, direction: DESC }) {
           nodes {
@@ -154,7 +141,34 @@ async function queryRepos(
             labels(first: 10) { nodes { name } }
             closedByPullRequestsReferences(first: 1, includeClosedPrs: false) { totalCount }
           }
-        }
+        }`;
+
+/**
+ * Query `fields` of one batch of repositories, aliased r0, r1 and so on.
+ * Returns whatever aliases resolved plus the error type GitHub reported for
+ * the others (a retry cannot fix PERMANENT_ERROR_TYPES). Throws when
+ * nothing resolved or the points bucket is exhausted.
+ *
+ * `noRetry` turns off octokit's own retries (three, with 1s, 4s and 9s of
+ * backoff) for this query.
+ */
+export async function queryRepos<N>(
+  octokit: Octokit,
+  repos: string[],
+  fields: string,
+  noRetry = false,
+): Promise<{ data: BatchResponse<N>; errorTypes: Map<string, string> }> {
+  const varDefs: string[] = [];
+  const selections: string[] = [];
+  const variables: Record<string, string> = {};
+  repos.forEach((fullName, i) => {
+    const [owner, name] = fullName.split("/") as [string, string];
+    varDefs.push(`$o${i}: String!, $n${i}: String!`);
+    variables[`o${i}`] = owner;
+    variables[`n${i}`] = name;
+    selections.push(
+      `r${i}: repository(owner: $o${i}, name: $n${i}) {
+        ${fields}
       }`,
     );
   });
@@ -162,26 +176,24 @@ async function queryRepos(
 
   try {
     return {
-      data: await octokit.graphql<BatchResponse>(query, {
+      data: await octokit.graphql<BatchResponse<N>>(query, {
         ...variables,
         ...(noRetry ? { request: { retries: 0 } } : {}),
       }),
-      permanent: new Set(),
+      errorTypes: new Map(),
     };
   } catch (err) {
     // octokit attaches the aliases that did resolve to `.data` when only part
     // of the batch errored.
-    const partial = (err as { data?: BatchResponse | null }).data;
+    const partial = (err as { data?: BatchResponse<N> | null }).data;
     if (!partial || isRateLimitError(err)) throw err;
     const gqlErrors =
       (err as { errors?: Array<{ type?: string; path?: unknown[] }> }).errors ??
       [];
     return {
       data: partial,
-      permanent: new Set(
-        gqlErrors
-          .filter((e) => PERMANENT_ERROR_TYPES.has(e.type ?? ""))
-          .map((e) => String(e.path?.[0])),
+      errorTypes: new Map(
+        gqlErrors.map((e) => [String(e.path?.[0]), e.type ?? ""]),
       ),
     };
   }
@@ -192,11 +204,18 @@ function takeableIssues(
   listedAs: string,
   node: RepoNode | null | undefined,
   minStars: number,
+  pushedSince?: number,
 ): WarmIssue[] | null {
   const nodes = node?.issues?.nodes;
   if (!node || !nodes) return null;
   if (node.isArchived) return [];
   if ((node.stargazerCount ?? 0) < minStars) return [];
+  if (
+    pushedSince !== undefined &&
+    !(Date.parse(node.pushedAt ?? "") >= pushedSince)
+  ) {
+    return [];
+  }
   // GraphQL follows renames, so name the repo as GitHub does now: the issue
   // URLs use that name, and so will the vetted candidates.
   const repo = node.nameWithOwner;
@@ -233,13 +252,21 @@ function takeableIssues(
  * A 401 propagates. A rate limit stops the walk and returns what was read,
  * flagged, so the caller can report an incomplete search. Any other failure
  * costs only the repos involved, unless batch after batch yields nothing, in
- * which case the walk stops and the rest count as failed.
+ * which case the walk stops (`stoppedEarly`) and the rest count as failed.
+ *
+ * With `pushedSince` (epoch ms), repos not pushed since then yield nothing.
  */
 export async function listWarmRepoIssues(
   octokit: Octokit,
   repos: string[],
   minStars = 0,
-): Promise<{ items: WarmIssue[]; failedRepos: number; rateLimitHit: boolean }> {
+  pushedSince?: number,
+): Promise<{
+  items: WarmIssue[];
+  failedRepos: number;
+  rateLimitHit: boolean;
+  stoppedEarly?: true;
+}> {
   const valid = repos.filter((r) => {
     const parts = r.split("/");
     return parts.length === 2 && parts.every((p) => GH_NAME_PATTERN.test(p));
@@ -257,14 +284,28 @@ export async function listWarmRepoIssues(
     noRetry = false,
   ): Promise<string[] | null> => {
     try {
-      const { data, permanent } = await queryRepos(octokit, batch, noRetry);
+      const { data, errorTypes } = await queryRepos<RepoNode>(
+        octokit,
+        batch,
+        WARM_REPO_FIELDS,
+        noRetry,
+      );
       const retry: string[] = [];
       batch.forEach((repo, j) => {
-        const found = takeableIssues(repo, data[`r${j}`], minStars);
+        const found = takeableIssues(
+          repo,
+          data[`r${j}`],
+          minStars,
+          pushedSince,
+        );
         if (found) for (const issue of found) byUrl.set(issue.html_url, issue);
         // A repo that did not resolve next to others most likely lost out to
         // the per-query resource limit; alone it fits.
-        else if (batch.length > 1 && !permanent.has(`r${j}`)) retry.push(repo);
+        else if (
+          batch.length > 1 &&
+          !PERMANENT_ERROR_TYPES.has(errorTypes.get(`r${j}`) ?? "")
+        )
+          retry.push(repo);
         else failedRepos++;
       });
       return retry;
@@ -283,6 +324,7 @@ export async function listWarmRepoIssues(
     }
   };
 
+  let stoppedEarly: true | undefined;
   let deadBatches = 0;
   for (let i = 0; i < valid.length && !rateLimitHit; i += BATCH_SIZE) {
     if (i > 0) await sleep(INTER_BATCH_DELAY_MS);
@@ -307,11 +349,17 @@ export async function listWarmRepoIssues(
         `${deadBatches} batches in a row returned nothing; stopping the warm-repo walk`,
       );
       failedRepos += Math.max(0, valid.length - (i + batch.length));
+      stoppedEarly = true;
       break;
     }
   }
 
-  return { items: [...byUrl.values()], failedRepos, rateLimitHit };
+  return {
+    items: [...byUrl.values()],
+    failedRepos,
+    rateLimitHit,
+    stoppedEarly,
+  };
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -355,8 +403,105 @@ export function rankWarmIssues(
     .map((entry) => entry.issue);
 }
 
+/**
+ * The issues the caller's filter keeps. The filter is keyed on repo names from
+ * config and state, which after a rename may be the old name or the new one,
+ * so an issue must pass under both.
+ */
+function applyRepoFilter(
+  items: WarmIssue[],
+  filterFn: (items: GitHubSearchItem[]) => GitHubSearchItem[],
+): WarmIssue[] {
+  const passing = (candidates: GitHubSearchItem[]): Set<string> =>
+    new Set(filterFn(candidates).map((i) => i.html_url));
+  const kept = passing(items);
+  const keptAsListed = passing(
+    items.map((i) => ({
+      ...i,
+      repository_url: `https://api.github.com/repos/${i.listedAs}`,
+    })),
+  );
+  return items.filter(
+    (i) => kept.has(i.html_url) && keptAsListed.has(i.html_url),
+  );
+}
+
+/** The top {@link VET_PER_REPO} issues of each repo, in the order given. */
+function capVetsPerRepo(ranked: WarmIssue[]): WarmIssue[] {
+  return applyPerRepoCap(
+    ranked.map((item) => ({ item, issue: { repo: item.repo } })),
+    VET_PER_REPO,
+  ).map((i) => i.item);
+}
+
+/** Repos the maintained phase reads, by where they came from. */
+export interface RepoSource {
+  name: string;
+  repos: string[];
+}
+
+/**
+ * Untaken issues of recently pushed repos from several sources, ready to vet:
+ * filtered, best issues first within each source, and the sources taking turns
+ * so none of them can use up the vet budget alone (#414).
+ *
+ * Every repo is read, eight per query, instead of stopping at a number of
+ * issues. `complete` is false when a rate limit or outage cut the walk short,
+ * so the caller can offer the same repos again.
+ */
+export async function listMaintainedRepoIssues(
+  octokit: Octokit,
+  sources: RepoSource[],
+  minStars: number,
+  filterFn: (items: GitHubSearchItem[]) => GitHubSearchItem[],
+): Promise<{ items: WarmIssue[]; complete: boolean; rateLimitHit: boolean }> {
+  const seen = new Set<string>();
+  const unique = sources.map(({ name, repos }) => ({
+    name,
+    repos: new Set(repos.filter((r) => !seen.has(r) && seen.add(r))),
+  }));
+  const { items, failedRepos, rateLimitHit, stoppedEarly } =
+    await listWarmRepoIssues(
+      octokit,
+      [...seen],
+      minStars,
+      Date.now() - MAINTAINED_PUSHED_DAYS * DAY_MS,
+    );
+  if (failedRepos > 0) {
+    info(MODULE, `Maintained: ${failedRepos} repo(s) could not be read`);
+  }
+  const eligible = applyRepoFilter(items, filterFn);
+  const perSource = unique.map(({ name, repos }) => {
+    const own = (i: WarmIssue): boolean => repos.has(i.listedAs);
+    const kept = eligible.filter(own);
+    info(
+      MODULE,
+      `Maintained: ${name}: ${repos.size} repos, ` +
+        `${items.filter(own).length} issues listed, ${kept.length} kept`,
+    );
+    return capVetsPerRepo(rankWarmIssues(kept, () => null));
+  });
+  return {
+    items: interleaveArrays(perSource),
+    complete: !rateLimitHit && !stoppedEarly,
+    rateLimitHit,
+  };
+}
+
 const skipMemoryKey = (url: string): string =>
   versionedCacheKey(`warm-skip:${url}`);
+
+/** Keep a vetter skip out of the vets for SKIP_MEMORY_MS. */
+export function rememberSkip(url: string): void {
+  getHttpCache().set(skipMemoryKey(url), "", true);
+}
+
+/** True when rememberSkip was called for the issue within SKIP_MEMORY_MS. */
+export function isSkipRemembered(url: string): boolean {
+  return (
+    getHttpCache().getEntryIfFresh(skipMemoryKey(url), SKIP_MEMORY_MS) !== null
+  );
+}
 
 /**
  * List the untaken open issues of every warm repo, rank them on the listing
@@ -384,38 +529,18 @@ export async function fetchWarmRepoCandidates(
   rateLimitHit: boolean;
   vetError: string | null;
 }> {
-  const cache = getHttpCache();
   const listed = await listWarmRepoIssues(octokit, repos, minStars);
-  // The caller's filter and scores are keyed on repo names from config and
-  // state, which after a rename may be the old name or the new one. An issue
-  // must pass the filter under both, and takes whichever score exists.
-  const passing = (items: GitHubSearchItem[]): Set<string> =>
-    new Set(filterFn(items).map((i) => i.html_url));
-  const kept = passing(listed.items);
-  const keptAsListed = passing(
-    listed.items.map((i) => ({
-      ...i,
-      repository_url: `https://api.github.com/repos/${i.listedAs}`,
-    })),
-  );
   const ranked = rankWarmIssues(
-    listed.items.filter(
-      (i) =>
-        kept.has(i.html_url) &&
-        keptAsListed.has(i.html_url) &&
-        cache.getEntryIfFresh(skipMemoryKey(i.html_url), SKIP_MEMORY_MS) ===
-          null,
+    applyRepoFilter(listed.items, filterFn).filter(
+      (i) => !isSkipRemembered(i.html_url),
     ),
     repoScore,
   );
   // Over-fetch 2x for the vetter's rejects, spread across repos so one busy
   // repo cannot use the whole vet budget.
-  const toVet = applyPerRepoCap(
-    ranked.map((i) => ({ url: i.html_url, issue: { repo: i.repo } })),
-    VET_PER_REPO,
-  )
+  const toVet = capVetsPerRepo(ranked)
     .slice(0, Math.min(maxResults * 2, MAX_VETS))
-    .map((i) => i.url);
+    .map((i) => i.html_url);
 
   let candidates: IssueCandidate[] = [];
   let rateLimitHit = listed.rateLimitHit;
@@ -424,9 +549,8 @@ export async function fetchWarmRepoCandidates(
   // what was read would most likely hit the same limit.
   if (toVet.length > 0 && !listed.rateLimitHit) {
     try {
-      // Ask for every URL back: the vetter stops at its result cap whatever
-      // the recommendation, so a smaller cap would let early skips crowd out
-      // viable issues further down the ranking.
+      // Ask for every URL back, so the best two of each repo are picked from
+      // the whole ranking and every skip is remembered.
       const vetted = await vetter.vetIssuesParallel(
         toVet,
         toVet.length,
@@ -434,9 +558,7 @@ export async function fetchWarmRepoCandidates(
       );
       rateLimitHit ||= vetted.rateLimitHit;
       for (const c of vetted.candidates) {
-        if (c.recommendation === "skip") {
-          cache.set(skipMemoryKey(c.issue.url), "", true);
-        }
+        if (!isViable(c)) rememberSkip(c.issue.url);
       }
       // Vets finish in any order; restore the ranking, viable candidates
       // first, then keep the best two of each repo.
@@ -445,10 +567,7 @@ export async function fetchWarmRepoCandidates(
         (a, b) => (rank.get(a.issue.url) ?? 0) - (rank.get(b.issue.url) ?? 0),
       );
       candidates = applyPerRepoCap(
-        [
-          ...byRank.filter((c) => c.recommendation !== "skip"),
-          ...byRank.filter((c) => c.recommendation === "skip"),
-        ],
+        viableFirst(byRank),
         KNOWN_REPO_PER_REPO_CAP,
       ).slice(0, maxResults);
     } catch (err) {

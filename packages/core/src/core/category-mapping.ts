@@ -64,7 +64,7 @@ export const CATEGORY_TOPICS: Record<ProjectCategory, string[]> = {
 /** Well-known GitHub organizations associated with each project category. */
 export const CATEGORY_ORGS: Record<ProjectCategory, string[]> = {
   nonprofit: [
-    "code-for-america",
+    "codeforamerica",
     "opengovfoundation",
     "ushahidi",
     "hotosm",
@@ -94,7 +94,7 @@ export const CATEGORY_ORGS: Record<ProjectCategory, string[]> = {
     "remix-run",
     "sveltejs",
     "nuxt",
-    "astro",
+    "withastro",
     "redwoodjs",
     "blitz-js",
   ],

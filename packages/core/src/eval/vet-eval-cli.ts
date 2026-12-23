@@ -9,7 +9,9 @@
  *       pre-triage stability (n repeats per fixture); requires a local
  *       Ollama instance with <model> pulled. Runs locally only, never in CI.
  *
- * Writes a dated markdown report to eval/reports/ and prints its path.
+ * Writes a dated markdown report to eval/reports/ and prints its path. Exits 1
+ * when a graded verdict is wrong and not marked knownMiss, or when a knownMiss
+ * is no longer wrong. Needs no network, so CI runs it.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -22,7 +24,12 @@ import {
   quickSubset,
 } from "./fixture-loader.js";
 import { buildReport } from "./report.js";
-import { runFixture, summarize } from "./vet-eval.js";
+import {
+  describeWrongVerdicts,
+  evalFailures,
+  runFixture,
+  summarize,
+} from "./vet-eval.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPORTS_DIR = path.join(__dirname, "..", "..", "eval", "reports");
@@ -131,6 +138,16 @@ async function main(): Promise<void> {
 
   process.stdout.write(report);
   process.stdout.write(`\nReport written to ${outPath}\n`);
+
+  const wrong = describeWrongVerdicts(summary);
+  if (wrong.length > 0) {
+    process.stderr.write(`\nWrong verdicts:\n${wrong.join("\n")}\n`);
+  }
+  const failures = evalFailures(summary);
+  if (failures.length > 0) {
+    process.stderr.write(`\nFailing:\n${failures.join("\n")}\n`);
+    process.exitCode = 1;
+  }
 }
 
 main().catch((err: unknown) => {

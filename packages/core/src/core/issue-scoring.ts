@@ -5,6 +5,7 @@
  */
 
 import { daysBetween } from "./utils.js";
+import type { RepoScore } from "./schemas.js";
 
 /**
  * Calculate a quality bonus based on repo star and fork counts.
@@ -151,4 +152,25 @@ export function calculateViabilityScore(params: ViabilityScoreParams): number {
 
   // Clamp to 0-100
   return Math.max(0, Math.min(100, score));
+}
+
+/**
+ * Calculate repo score from observed data.
+ * base 5, +1 per merged PR (max +3), -1 per closed-without-merge (max -3),
+ * +1 active maintainers, -2 hostile comments, clamped to [1, 10].
+ *
+ * `isResponsive` is intentionally NOT scored (#167): nothing in oss-scout
+ * ever computes it, so awarding +1 for it was dead weight that the
+ * now-computed `hasActiveMaintainers` signal already covers as the activity
+ * proxy. The field is retained on RepoSignals for backward compatibility but
+ * no longer affects the score. With the current signals the reachable range
+ * is [1, 9]; the upper clamp stays as defensive hygiene.
+ */
+export function calculateRepoScore(repoScore: RepoScore): number {
+  let score = 5;
+  score += Math.min(repoScore.mergedPRCount, 3);
+  score -= Math.min(repoScore.closedWithoutMergeCount, 3);
+  if (repoScore.signals.hasActiveMaintainers) score += 1;
+  if (repoScore.signals.hasHostileComments) score -= 2;
+  return Math.max(1, Math.min(10, score));
 }

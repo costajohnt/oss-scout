@@ -15,6 +15,7 @@
  * non-JSON output. Those follow up in separate PRs.
  */
 
+import { isViable } from "./issue-filtering.js";
 import type { IssueCandidate } from "./types.js";
 
 /**
@@ -133,7 +134,7 @@ export function annotateBoost(
  *      top candidates from the input. Personalization-biased candidates
  *      win these slots when present (since the input is already sorted
  *      by the personalization tier).
- *   2. Diversity slots: the highest-ranked candidates that carry NO
+ *   2. Diversity slots: the highest-ranked viable candidates that carry NO
  *      `boostScore` — i.e. they matched neither `preferLanguages` nor
  *      `preferRepos`. Tagged with `diversitySlot: true` for caller
  *      transparency.
@@ -174,6 +175,8 @@ export function applyDiversityRatio(
   for (const c of candidates) {
     if (picks.length >= maxResults) break;
     if (seen.has(c.issue.url)) continue;
+    // A reserved slot is no use to an issue the vetter ruled out (#437).
+    if (!isViable(c)) continue;
     // Diversity slots are for candidates that matched NO personalization bias.
     // Exclude both boosted (>0) and avoided (<0) candidates — resurfacing an
     // avoided repo via a diversity slot would defeat the avoid (#168).

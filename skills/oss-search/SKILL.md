@@ -49,7 +49,7 @@ General search filtered by your preferred languages, labels, and difficulty scop
 
 ### Strategy: `maintained` (Phase 3)
 
-Searches actively maintained repos filtered by project categories (devtools, web-frameworks, etc.) mapped to GitHub topics.
+Reads actively maintained repos near your work first: other repos in orgs that merged your PRs, repos yours depend on, active repos in your languages, and a rotating part of your stars. When those yield nothing, it finds recently pushed repos with repository search, one search per GitHub topic of every project category you chose (devtools, web-frameworks, etc.), and reads their open issues.
 
 **When to use:** When you have specific domain interests beyond just language. Looking for mission-aligned contributions (e.g., nonprofit, education).
 
@@ -95,7 +95,7 @@ Each issue is scored using a base-50 additive/subtractive model. The raw score i
 | Org affinity | +5 | Merged PRs in other repos under same org |
 | Category match | +5 | Matches your preferred project categories |
 | Existing PR | -30 | Someone already submitted a fix |
-| Claimed | -20 | Someone commented they're working on it |
+| Claimed | -20 | Assigned to someone else, or someone commented they're working on it |
 | Closed-without-merge history | -15 | Repo has rejected your PRs before (no merges) |
 
 ### Interpreting Scores
@@ -114,7 +114,7 @@ Recommendations are based on vetting checks, not score thresholds:
 
 - **approve**: All vetting checks passed (no existing PR, not claimed, project active, clear requirements)
 - **needs_review**: Some checks inconclusive (e.g., API error during check) — worth looking at but verify manually
-- **skip**: 2+ reasons to skip identified (existing PR, claimed, inactive project, etc.)
+- **skip**: more than two reasons to skip identified (existing PR, claimed, inactive project, etc.)
 
 ## Vetting Checks
 
@@ -122,11 +122,11 @@ Each issue is checked against 6 signals in parallel:
 
 | Check | What it detects | Method |
 |-------|----------------|--------|
-| Existing PRs | Someone already submitted a fix | Timeline API |
-| Claimed | "I'm working on this" in comments | Comment text scanning |
+| Existing PRs | A PR closes the issue, or an open PR in the repo mentions it | Closing references and issue timeline |
+| Claimed | Assigned to someone else, or "I'm working on this" in comments | Assignees, comment text scanning |
 | Project health | Is the repo active and maintained? | Commit history, stars, forks |
 | Clear requirements | Can you actually implement this? | Body analysis (steps, code blocks, keywords) |
-| Contribution guidelines | Branch naming, test framework, CLA | CONTRIBUTING.md probing |
+| Contribution guidelines | Branch naming, test framework, CLA | GitHub's contribution guide lookup (any extension, organisation default) |
 | Your merge history | Have your PRs been merged here before? | Search API (cached) |
 
 ## Vetting Workflow

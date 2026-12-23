@@ -79,6 +79,28 @@ describe("parseRoadmapIssueRefs", () => {
     );
   });
 
+  it("stays fast on a 65,536-character file of near-misses (#444)", () => {
+    for (const unit of [
+      "a",
+      "a.",
+      "a/",
+      "a-a/",
+      "`",
+      "#",
+      "#1",
+      "https://github.com/",
+    ]) {
+      const text = unit.repeat(65_536).slice(0, 65_536);
+      // CPU time: a busy machine must not fail this.
+      const start = process.cpuUsage();
+      parseRoadmapIssueRefs(text, "owner", "repo");
+      expect(
+        process.cpuUsage(start).user / 1000,
+        `unit ${JSON.stringify(unit)}`,
+      ).toBeLessThan(500);
+    }
+  });
+
   it("dedupes repeated references", () => {
     const md = "#7 #7 #7 https://github.com/a/b/issues/7";
     expect(parseRoadmapIssueRefs(md, "a", "b")).toEqual(new Set([7]));

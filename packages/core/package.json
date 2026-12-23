@@ -1,6 +1,6 @@
 {
   "name": "@oss-scout/core",
-  "version": "1.14.2",
+  "version": "1.15.0",
   "description": "Personalized GitHub issue finder with multi-strategy search, deep vetting, and viability scoring — CLI, library, MCP server, and Claude Code plugin",
   "type": "module",
   "bin": {
@@ -69,11 +69,11 @@
   },
   "devDependencies": {
     "@types/node": "^25.5.0",
-    "@vitest/coverage-v8": "^4.1.11",
+    "@vitest/coverage-v8": "^4.1.12",
     "esbuild": "^0.28.1",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vite": "^8.0.5",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   }
 }

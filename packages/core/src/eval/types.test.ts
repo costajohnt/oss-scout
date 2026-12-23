@@ -18,6 +18,8 @@ describe("VetFixtureSchema", () => {
         state: "open",
         createdAt: "2026-01-01T00:00:00Z",
         updatedAtObserved: "2026-01-01T00:00:00Z",
+        updatedAtVetTime: "2026-01-01T00:00:00Z",
+        authorIsBot: false,
       },
       repoMeta: { stars: 10, forks: 2 },
       vetTimeFacts: {
@@ -54,6 +56,8 @@ describe("VetFixtureSchema", () => {
         state: "open",
         createdAt: "2026-01-01T00:00:00Z",
         updatedAtObserved: "2026-01-01T00:00:00Z",
+        updatedAtVetTime: "2026-01-01T00:00:00Z",
+        authorIsBot: false,
       },
       repoMeta: { stars: 0, forks: 0 },
       vetTimeFacts: {
@@ -90,6 +94,8 @@ describe("VetFixtureSchema", () => {
         state: "open",
         createdAt: "2026-01-01T00:00:00Z",
         updatedAtObserved: "2026-01-01T00:00:00Z",
+        updatedAtVetTime: "2026-01-01T00:00:00Z",
+        authorIsBot: false,
       },
       repoMeta: { stars: 0, forks: 0 },
       vetTimeFacts: {

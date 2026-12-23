@@ -1,5 +1,20 @@
-import { describe, it, expect } from "vitest";
-import { runSetup } from "./setup.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { ScoutPreferencesSchema, ScoutStateSchema } from "../core/schemas.js";
+import { mergeStates } from "../core/state-merge.js";
+
+let tempDir: string;
+
+vi.mock("../core/utils.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../core/utils.js")>()),
+  getDataDir: () => tempDir,
+}));
+
+import { runSetup, runSetupAndSave } from "./setup.js";
+import { runConfigSet } from "./config.js";
+import { loadLocalState } from "../core/local-state.js";
 
 /**
  * Creates a mock readline interface that answers questions in sequence.
@@ -168,5 +183,127 @@ describe("non-interactive safety (#131)", () => {
     await expect(
       runSetup({ rl, detectUsername: async () => "user" }),
     ).rejects.toThrow("preferences were not saved");
+  });
+});
+
+describe("re-running setup (#406)", () => {
+  const TUNED = ScoutPreferencesSchema.parse({
+    githubUsername: "alice",
+    languages: ["go"],
+    labels: ["bug"],
+    scope: ["beginner"],
+    minStars: 200,
+    projectCategories: ["devtools"],
+    excludeRepos: ["spam/repo"],
+    slmTriageModel: "gemma4:e4b",
+    persistence: "gist",
+    preferredOrgs: ["vercel"],
+    excludeOrgs: ["spam"],
+    aiPolicyBlocklist: ["a/b"],
+    boostIssueTypes: ["bug"],
+  });
+  const detectUsername = async () => "someone-else";
+
+  it("keeps every preference when each prompt is answered with Enter", async () => {
+    const prefs = await runSetup({
+      current: TUNED,
+      rl: mockReadline([]),
+      detectUsername,
+    });
+    expect(prefs).toEqual(TUNED);
+  });
+
+  it("shows the current values as the prompt defaults", async () => {
+    const prompts: string[] = [];
+    await runSetup({
+      current: TUNED,
+      rl: {
+        question(query, callback) {
+          prompts.push(query);
+          callback("");
+        },
+        close() {},
+      },
+      detectUsername,
+    });
+    for (const [i, value] of [
+      "alice",
+      "go",
+      "bug",
+      "beginner",
+      "200",
+      "devtools",
+      "spam/repo",
+      "gemma4:e4b",
+    ].entries()) {
+      expect(prompts[i]).toContain(`[${value}]`);
+    }
+  });
+
+  it("changes only what is answered, and can clear a value", async () => {
+    const prefs = await runSetup({
+      current: TUNED,
+      rl: mockReadline(["", "rust", "", "all", "", "none", "none", "none"]),
+      detectUsername,
+    });
+    expect(prefs).toEqual({
+      ...TUNED,
+      languages: ["rust"],
+      scope: ["beginner", "intermediate", "advanced"],
+      projectCategories: [],
+      excludeRepos: [],
+      slmTriageModel: "",
+    });
+  });
+});
+
+describe("runSetupAndSave", () => {
+  const detectUsername = async () => "alice";
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "oss-scout-setup-test-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("keeps a setting another command saves while the prompts are open", async () => {
+    runConfigSet("preferredOrgs", "vercel");
+    const inner = mockReadline(["", "rust"]);
+    const rl = {
+      ...inner,
+      question(query: string, callback: (answer: string) => void) {
+        if (query.startsWith("Minimum")) runConfigSet("excludeOrgs", "spam");
+        inner.question(query, callback);
+      },
+    };
+
+    await runSetupAndSave({ rl, detectUsername });
+
+    expect(loadLocalState().preferences).toMatchObject({
+      githubUsername: "alice",
+      languages: ["rust"],
+      preferredOrgs: ["vercel"],
+      excludeOrgs: ["spam"],
+    });
+  });
+
+  it("on a new machine, Enter does not override synced preferences (#405)", async () => {
+    await runSetupAndSave({ rl: mockReadline([]), detectUsername });
+    const local = loadLocalState();
+    expect(local.preferences.scope).toHaveLength(3);
+
+    const gist = ScoutStateSchema.parse({
+      version: 1,
+      preferences: { languages: ["go"], scope: ["beginner"], minStars: 9 },
+      preferencesUpdatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(mergeStates(local, gist).preferences).toMatchObject({
+      githubUsername: "alice",
+      languages: ["go"],
+      scope: ["beginner"],
+      minStars: 9,
+    });
   });
 });

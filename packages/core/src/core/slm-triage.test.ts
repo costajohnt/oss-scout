@@ -1,5 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
 import { triageWithSLM, buildTriageInput } from "./slm-triage.js";
+import { warn } from "./logger.js";
+
+vi.mock("./logger.js", () => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+}));
 
 const ISSUE = {
   title: "Add a way to escape special characters in repo names",
@@ -184,6 +191,38 @@ describe("triageWithSLM", () => {
     expect((fetchImpl as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe(
       "http://192.168.1.20:11434/api/chat",
     );
+  });
+
+  it.each(["http://127.0.0.1:11434/", "http://127.0.0.1:11434//"])(
+    "drops trailing slashes from the host %s (#440)",
+    async (host) => {
+      const fetchImpl = vi.fn(async () => new Response("{}"));
+      await triageWithSLM(
+        { issue: ISSUE, linkedPRExists: false },
+        { model: "m", host, fetchImpl },
+      );
+      expect(fetchImpl).toHaveBeenCalledWith(
+        "http://127.0.0.1:11434/api/chat",
+        expect.anything(),
+      );
+    },
+  );
+
+  it("warns once per host and model when triage fails (#440)", async () => {
+    vi.mocked(warn).mockClear();
+    const fetchImpl = vi.fn(async () => new Response("", { status: 404 }));
+    for (const model of ["missing-a", "missing-a", "missing-b"]) {
+      await triageWithSLM(
+        { issue: ISSUE, linkedPRExists: false },
+        { model, fetchImpl },
+      );
+    }
+    expect(vi.mocked(warn).mock.calls.map((c) => c[1])).toEqual([
+      expect.stringContaining(
+        '"missing-a" at http://127.0.0.1:11434 failed: HTTP 404',
+      ),
+      expect.stringContaining('"missing-b"'),
+    ]);
   });
 
   it("includes the configured model in the request body", async () => {

@@ -11,9 +11,9 @@
 import type { Octokit } from "@octokit/rest";
 import { errorMessage, getHttpStatusCode, isRateLimitError } from "./errors.js";
 import type { GitHubSearchItem } from "./issue-filtering.js";
-import { warn } from "./logger.js";
+import { info, warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
-import { searchIssuesGraphQLFirst } from "./search-phases.js";
+import { interleaveArrays, searchIssuesGraphQLFirst } from "./search-phases.js";
 import { extractRepoFromUrl } from "./utils.js";
 
 const MODULE = "starred-sweep";
@@ -26,6 +26,20 @@ export const SWEEP_MAX_COMMENTS = 12;
 
 /** First sweep of a repo looks back this far. */
 export const SWEEP_INITIAL_LOOKBACK_DAYS = 30;
+
+/**
+ * Longest a cursor waits for an issue that was not vetted. Not above the
+ * default recently-surfaced TTL (7 days), after which issues already shown
+ * beyond a waiting cursor would come back.
+ */
+export const SWEEP_MAX_HOLD_DAYS = 7;
+
+/**
+ * Unvetted issues kept per repo, newest first; two runs' worth at two vets per
+ * repo. A short burst is worked off, while a repo that always files more than
+ * can be vetted is read near its newest issues instead of a week behind.
+ */
+export const SWEEP_BACKLOG_PER_REPO = 4;
 
 /** Labels that mark an issue as not actionable. */
 export const SWEEP_NOISE_LABELS = new Set([
@@ -50,9 +64,101 @@ export function hasNoiseLabel(item: GitHubSearchItem): boolean {
   );
 }
 
+/** Creation time in ms; NaN when the source omitted it. */
+const createdMs = (item: GitHubSearchItem): number =>
+  Date.parse(String(item.created_at ?? ""));
+
+/** Keep each repo's newest {@link SWEEP_BACKLOG_PER_REPO} issues; log the rest. */
+export function trimBacklog(items: GitHubSearchItem[]): GitHubSearchItem[] {
+  const kept = new Map<string, number>();
+  const newestFirst = [...items].sort(
+    (a, b) => (createdMs(b) || 0) - (createdMs(a) || 0),
+  );
+  const trimmed = newestFirst.filter((item) => {
+    const count = kept.get(item.repository_url) ?? 0;
+    kept.set(item.repository_url, count + 1);
+    return count < SWEEP_BACKLOG_PER_REPO;
+  });
+  if (trimmed.length < items.length) {
+    info(
+      MODULE,
+      `Starred sweep: passing over ${items.length - trimmed.length} older issue(s) in repos with more than ${SWEEP_BACKLOG_PER_REPO} waiting`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Vetting order for swept issues: one issue per repo per round. Within a repo
+ * the oldest comes first, so every settled issue lets the repo's cursor move.
+ * The repo with the fewest waiting issues leads, then the one whose next issue
+ * is oldest, and so on in turn. When there are more repos than vets, a quiet
+ * repo's one new issue is still read at once and no repo waits for ever.
+ */
+export function interleaveByRepo(
+  items: GitHubSearchItem[],
+): GitHubSearchItem[] {
+  const byRepo = new Map<string, GitHubSearchItem[]>();
+  const oldestFirst = [...items].sort(
+    (a, b) => (createdMs(a) || 0) - (createdMs(b) || 0),
+  );
+  for (const item of oldestFirst) {
+    const queue = byRepo.get(item.repository_url);
+    if (queue) queue.push(item);
+    else byRepo.set(item.repository_url, [item]);
+  }
+  // Ordered by each repo's oldest issue, since that is how they were added.
+  const oldestLead = [...byRepo.values()];
+  const quietLead = [...oldestLead].sort((a, b) => a.length - b.length);
+  const lead = interleaveArrays([quietLead, oldestLead]);
+  return interleaveArrays([...new Set(lead)]);
+}
+
+/**
+ * Move cursors back to just before the oldest issue in `unhandled` for each
+ * repo, so the next sweep reads those issues again. A cursor is held for at
+ * most {@link SWEEP_MAX_HOLD_DAYS}; issues older than that are given up
+ * (logged), so a repo whose turn does not come cannot fall behind for ever.
+ */
+export function holdCursors(
+  cursors: Record<string, string>,
+  unhandled: GitHubSearchItem[],
+  now: Date,
+): Record<string, string> {
+  const limit = now.getTime() - SWEEP_MAX_HOLD_DAYS * 86_400_000;
+  const held = { ...cursors };
+  const givenUp = new Map<string, number>();
+  for (const item of unhandled) {
+    const repo = extractRepoFromUrl(item.repository_url);
+    // GitHub timestamps have second precision and the query is `created:>`.
+    const before = createdMs(item) - 1000;
+    if (!repo || !held[repo] || Number.isNaN(before)) continue;
+    if (before < limit) givenUp.set(repo, (givenUp.get(repo) ?? 0) + 1);
+    const target = Math.max(before, limit);
+    if (target < Date.parse(held[repo])) {
+      held[repo] = new Date(target).toISOString();
+    }
+  }
+  if (givenUp.size > 0) {
+    info(
+      MODULE,
+      `Starred sweep: giving up on issues older than ${SWEEP_MAX_HOLD_DAYS} days that were never vetted: ${[
+        ...givenUp,
+      ]
+        .map(([repo, count]) => `${repo} (${count})`)
+        .join(", ")}`,
+    );
+  }
+  return held;
+}
+
 export interface StarredSweepResult {
   items: GitHubSearchItem[];
-  /** Updated per-repo cursors (ISO timestamps); failed batches keep their old value. */
+  /**
+   * Per-repo cursors (ISO timestamps) past every issue read; failed batches
+   * keep their old value. Callers that do not handle every item must pass the
+   * rest to {@link holdCursors} before persisting them.
+   */
   cursors: Record<string, string>;
   rateLimitHit: boolean;
   allFailed: boolean;
@@ -61,9 +167,11 @@ export interface StarredSweepResult {
 /**
  * Search `repos` in batches for open, unassigned, lightly-discussed issues
  * created after each repo's cursor. A batch queries from its oldest cursor
- * and drops items older than their own repo's cursor. Results are sorted
- * oldest first, so a truncated batch advances its cursors only to the newest
- * issue returned and the rest is picked up next run.
+ * and drops items older than their own repo's cursor. When a batch has more
+ * issues than one page, its repos are queried one by one instead, so a repo
+ * with a backlog cannot fill the page and hide its neighbours' new issues.
+ * Results are sorted newest first: when a single repo still overflows its page,
+ * the unread rest is older than the backlog {@link trimBacklog} keeps.
  */
 export async function sweepStarredRepos(
   octokit: Octokit,
@@ -83,8 +191,12 @@ export async function sweepStarredRepos(
   let rateLimitHit = false;
   let batches = 0;
 
+  const queue: string[][] = [];
   for (let i = 0; i < repos.length; i += SWEEP_REPOS_PER_QUERY) {
-    const batch = repos.slice(i, i + SWEEP_REPOS_PER_QUERY);
+    queue.push(repos.slice(i, i + SWEEP_REPOS_PER_QUERY));
+  }
+
+  for (let batch = queue.shift(); batch; batch = queue.shift()) {
     batches++;
     const since = batch.map(sinceOf).sort()[0]!;
     const q = [
@@ -96,26 +208,25 @@ export async function sweepStarredRepos(
     try {
       const res = await search(
         octokit,
-        { q, sort: "created", order: "asc", per_page: 100 },
+        { q, sort: "created", order: "desc", per_page: 100 },
         tracker,
       );
-      let newest = NaN;
+      const truncated = res.total_count > res.items.length;
+      if (truncated && batch.length > 1) {
+        queue.unshift(...batch.map((r) => [r]));
+        continue;
+      }
       for (const item of res.items) {
-        // NaN when the source omitted it: the item is kept, the cursor ignores it.
-        const created = Date.parse(String(item.created_at ?? ""));
-        if (!Number.isNaN(created) && !(created <= newest)) newest = created;
+        // NaN when the source omitted it: the item is kept.
+        const created = createdMs(item);
         const repo = extractRepoFromUrl(item.repository_url);
         if (!repo || created <= Date.parse(sinceOf(repo))) continue;
         if (hasNoiseLabel(item)) continue;
         items.push(item);
       }
-      const truncated = res.total_count > res.items.length;
-      const advanceTo = truncated ? newest : now.getTime();
-      if (!Number.isNaN(advanceTo)) {
-        for (const r of batch) {
-          if (advanceTo > Date.parse(sinceOf(r))) {
-            nextCursors[r] = new Date(advanceTo).toISOString();
-          }
+      for (const r of batch) {
+        if (now.getTime() > Date.parse(sinceOf(r))) {
+          nextCursors[r] = now.toISOString();
         }
       }
     } catch (error) {

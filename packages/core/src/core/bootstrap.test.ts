@@ -139,6 +139,10 @@ describe("bootstrapScout", () => {
     expect(state.closedPRs).toHaveLength(1);
     expect(state.openPRs).toHaveLength(1);
     expect(state.openPRs[0].url).toBe("https://github.com/org/repo-d/pull/4");
+    // GitHub's dates, not the time of the import.
+    expect(state.mergedPRs[0].mergedAt).toBe("2026-01-15T00:00:00Z");
+    expect(state.closedPRs[0].closedAt).toBe("2026-01-15T00:00:00Z");
+    expect(state.openPRs[0].openedAt).toBe("2026-01-01T00:00:00Z");
   });
 
   it("paces every Search API call through the budget tracker", async () => {
@@ -329,50 +333,53 @@ describe("bootstrapScout", () => {
     );
   });
 
-  it("propagates auth errors from open-PR fetch (does not silently degrade)", async () => {
+  it.each([
+    ["merged", 401],
+    ["merged", 429],
+    ["closed", 401],
+    ["closed", 429],
+    ["open", 401],
+    ["open", 429],
+  ])("propagates a %s-PR fetch failure with %i", async (kind, status) => {
     mockRateLimit(30);
     mockOctokitInstance.paginate.iterator = vi.fn().mockReturnValue(
       (async function* () {
         yield { data: [] };
       })(),
     );
-    const authError = Object.assign(new Error("Bad credentials"), {
-      status: 401,
-    });
-    mockOctokitInstance.search.issuesAndPullRequests = vi
-      .fn()
-      .mockResolvedValueOnce({ data: { items: [] } })
-      .mockResolvedValueOnce({ data: { items: [] } })
-      .mockRejectedValueOnce(authError);
+    const search = vi.fn();
+    for (const before of ["merged", "closed", "open"]) {
+      if (before === kind) break;
+      search.mockResolvedValueOnce({ data: { items: [] } });
+    }
+    search.mockRejectedValueOnce(
+      Object.assign(new Error("refused"), { status }),
+    );
+    search.mockResolvedValue({ data: { items: [] } });
+    mockOctokitInstance.search.issuesAndPullRequests = search;
 
     const token = uniqueToken();
     const scout = new OssScout(token, makeState());
-    await expect(bootstrapScout(scout, token)).rejects.toThrow(
-      "Bad credentials",
-    );
+    await expect(bootstrapScout(scout, token)).rejects.toThrow("refused");
   });
 
-  it("propagates rate-limit errors from open-PR fetch (does not silently degrade)", async () => {
+  it("reads at most five pages of starred repos", async () => {
     mockRateLimit(30);
     mockOctokitInstance.paginate.iterator = vi.fn().mockReturnValue(
       (async function* () {
-        yield { data: [] };
+        for (let page = 1; page <= 7; page++) {
+          yield { data: [{ full_name: `org/repo-${page}` }] };
+        }
       })(),
     );
-    const rateLimitError = Object.assign(new Error("API rate limit exceeded"), {
-      status: 429,
-    });
     mockOctokitInstance.search.issuesAndPullRequests = vi
       .fn()
-      .mockResolvedValueOnce({ data: { items: [] } })
-      .mockResolvedValueOnce({ data: { items: [] } })
-      .mockRejectedValueOnce(rateLimitError);
+      .mockResolvedValue({ data: { items: [] } });
 
     const token = uniqueToken();
     const scout = new OssScout(token, makeState());
-    await expect(bootstrapScout(scout, token)).rejects.toThrow(
-      "API rate limit exceeded",
-    );
+    const result = await bootstrapScout(scout, token);
+    expect(result.starredRepoCount).toBe(5);
   });
 
   it("queries open PRs with correct search qualifiers", async () => {

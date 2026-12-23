@@ -229,6 +229,13 @@ describe("resolveErrorCode", () => {
     expect(resolveErrorCode(err)).toBe("RATE_LIMITED");
   });
 
+  it("returns RATE_LIMITED for the GraphQL limit, which carries no HTTP status (#431)", () => {
+    const err = Object.assign(new Error("GraphQL Rate Limit Exceeded"), {
+      data: { errors: [{ type: "RATE_LIMITED" }] },
+    });
+    expect(resolveErrorCode(err)).toBe("RATE_LIMITED");
+  });
+
   it("returns AUTH_REQUIRED for 403 without rate limit message", () => {
     const err = Object.assign(new Error("Resource not accessible"), {
       status: 403,

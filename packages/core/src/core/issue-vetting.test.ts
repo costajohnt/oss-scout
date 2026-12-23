@@ -78,7 +78,7 @@ vi.mock("./issue-eligibility.js", () => ({
   checkNotClaimed: vi.fn().mockResolvedValue({ passed: true }),
   checkUserMergedPRsInRepo: vi.fn().mockResolvedValue(0),
   analyzeRequirements: vi.fn(() => true),
-  commentClaimsIssue: vi.fn(() => false),
+  bodyClaimsIssue: vi.fn(() => false),
   // Imported by issue-graphql's merged-PR prefetch (#182) to build the cache
   // key it writes; keep it consistent with the real implementation's shape.
   mergedPRsCacheKey: (owner: string, repo: string) =>
@@ -260,6 +260,23 @@ describe("IssueVetter", () => {
       const result = await vetter.vetIssue(VALID_ISSUE_URL);
       // The degraded verdict must not be pinned for the cache TTL
       expect(result.recommendation).toBe("needs_review");
+      expect(result.availabilityUnknown).toBe("Network error");
+      expect(cacheSet).not.toHaveBeenCalled();
+    });
+
+    it("neither approves nor caches when the AI-policy probe failed (#416)", async () => {
+      const cacheSet = installCacheSpy();
+      vi.mocked(fetchAndScanAntiLLMPolicy).mockResolvedValue({
+        matched: false,
+        matchedKeywords: [],
+        sourceFile: null,
+        inconclusive: true,
+      });
+      const result = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("needs_review");
+      expect(result.vettingResult.notes).toContain(
+        "Could not verify the repo's AI contribution policy",
+      );
       expect(cacheSet).not.toHaveBeenCalled();
     });
 
@@ -287,8 +304,13 @@ describe("IssueVetter", () => {
         failureReason: "Server error",
       });
       const vetter = makeVetter();
-      await vetter.vetIssue(VALID_ISSUE_URL);
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
       expect(cacheSet).not.toHaveBeenCalled();
+      // An outage says nothing about the project: not a failed check.
+      expect(result.vettingResult.checks.projectActive).toBe(true);
+      expect(result.vettingResult.passedAllChecks).toBe(true);
+      expect(result.reasonsToSkip).not.toContain("Inactive project");
+      expect(result.recommendation).toBe("needs_review");
     });
 
     it("passes the stored closed-without-merge count into scoring (#125)", async () => {
@@ -318,6 +340,7 @@ describe("IssueVetter", () => {
       expect(result.vettingResult.passedAllChecks).toBe(true);
       expect(result.viabilityScore).toBeGreaterThan(0);
       expect(result.issueState).toBe("open");
+      expect(result).not.toHaveProperty("availabilityUnknown");
     });
 
     it("uses a prefetched core instead of calling issues.get (#169)", async () => {
@@ -347,6 +370,59 @@ describe("IssueVetter", () => {
       expect(result.issue.updatedAt).toBe("2026-04-01T00:00:00Z");
     });
 
+    describe("assignees (#424)", () => {
+      const vetAssigned = (assignees: string[], username: string) =>
+        makeVetter({ getGitHubUsername: vi.fn(() => username) }).vetIssue(
+          VALID_ISSUE_URL,
+          { prefetched: assignedCore(assignees) },
+        );
+      const assignedCore = (assignees: string[]): PrefetchedIssueCore => ({
+        id: 7,
+        title: "Fix the bug",
+        body: "1. repro\n2. expected\n```js\ncode\n```",
+        state: "open",
+        labels: [],
+        commentCount: 0,
+        createdAt: "2026-02-01T00:00:00Z",
+        updatedAt: "2026-04-01T00:00:00Z",
+        assignees,
+      });
+
+      it.each([
+        [["alice"], "octocat"],
+        [["OctoCat", "alice"], "octocat"],
+        [["alice"], ""],
+      ])("assigned to %j is a claim for user %j", async (assignees, user) => {
+        const result = await vetAssigned(assignees, user);
+        expect(result.vettingResult.checks.notClaimed).toBe(false);
+        expect(result.recommendation).toBe("needs_review");
+        expect(result.reasonsToSkip).toContain("Already claimed");
+      });
+
+      it.each([[["OctoCat"]], [[]]])(
+        "assigned to %j is free for octocat",
+        async (assignees) => {
+          const result = await vetAssigned(assignees, "octocat");
+          expect(result.vettingResult.checks.notClaimed).toBe(true);
+          expect(result.recommendation).toBe("approve");
+        },
+      );
+
+      it("reads assignees from the REST fetch too", async () => {
+        const octokit = makeMockOctokit();
+        const get = vi.mocked(octokit.issues.get);
+        const { data } = await get();
+        get.mockResolvedValue({
+          data: { ...data, assignees: [{ login: "alice" }] },
+        } as never);
+        const result = await new IssueVetter(
+          octokit,
+          makeStubStateReader(),
+        ).vetIssue(VALID_ISSUE_URL);
+        expect(result.vettingResult.checks.notClaimed).toBe(false);
+      });
+    });
+
     it("hard-skips an issue filed by a bot-typed account", async () => {
       const vetter = makeVetter();
       const result = await vetter.vetIssue(VALID_ISSUE_URL, {
@@ -368,8 +444,8 @@ describe("IssueVetter", () => {
     });
 
     it("does not treat the user's own offer in the body as a reporter claim", async () => {
-      const { commentClaimsIssue } = await import("./issue-eligibility.js");
-      vi.mocked(commentClaimsIssue).mockReturnValueOnce(true);
+      const { bodyClaimsIssue } = await import("./issue-eligibility.js");
+      vi.mocked(bodyClaimsIssue).mockReturnValueOnce(true);
       const vetter = makeVetter({ getGitHubUsername: vi.fn(() => "octocat") });
       const result = await vetter.vetIssue(VALID_ISSUE_URL, {
         prefetched: {
@@ -387,6 +463,13 @@ describe("IssueVetter", () => {
       expect(result.reasonsToSkip).not.toContain(
         "Reporter offered to send the fix",
       );
+    });
+
+    it("tells the claim check who the user is (#426)", async () => {
+      await makeVetter({ getGitHubUsername: vi.fn(() => "octocat") }).vetIssue(
+        VALID_ISSUE_URL,
+      );
+      expect(vi.mocked(checkNotClaimed).mock.lastCall?.[5]).toBe("octocat");
     });
 
     it("treats a prefetched closed core as skip (#169)", async () => {
@@ -489,6 +572,60 @@ describe("IssueVetter", () => {
       );
     });
 
+    it("approves past a lapsed claim with a note, unless a PR is open (#448)", async () => {
+      vi.mocked(checkNotClaimed).mockResolvedValue({
+        passed: true,
+        staleClaimDays: 210,
+      });
+      const lapsed = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(lapsed.recommendation).toBe("approve");
+      expect(lapsed.vettingResult.notes).toContain(
+        "Claimed 7 months ago, no open PR; ask first",
+      );
+
+      vi.mocked(checkNoExistingPR).mockResolvedValue({
+        passed: false,
+        linkedPR: {
+          number: 9,
+          author: "alice",
+          state: "open",
+          merged: false,
+          url: "https://github.com/owner/repo/pull/9",
+        },
+      });
+      const live = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(live.vettingResult.checks.notClaimed).toBe(false);
+    });
+
+    it("approves an issue reopened after a merged PR, with a note", async () => {
+      vi.mocked(checkNoExistingPR).mockResolvedValueOnce({
+        passed: true,
+        linkedPR: null,
+        mergedBeforeReopen: 9,
+      });
+      const result = await makeVetter().vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("approve");
+      expect(result.vettingResult.notes).toContain(
+        "Reopened after PR #9 was merged; check what that fix missed",
+      );
+    });
+
+    it("rejects a pull request given as an issue URL (#439)", async () => {
+      const octokit = makeMockOctokit();
+      const get = vi.mocked(octokit.issues.get);
+      const { data } = await get();
+      get.mockResolvedValue({
+        data: { ...data, pull_request: { url: "u" } },
+      } as never);
+      await expect(
+        new IssueVetter(octokit, makeStubStateReader()).vetIssue(
+          VALID_ISSUE_URL,
+        ),
+      ).rejects.toThrow(
+        "https://github.com/owner/repo/pull/1 is a pull request",
+      );
+    });
+
     it("throws ValidationError for invalid URL", async () => {
       const vetter = makeVetter();
       await expect(vetter.vetIssue("not-a-url")).rejects.toThrow(
@@ -544,6 +681,25 @@ describe("IssueVetter", () => {
       expect(result.reasonsToSkip).not.toContain("Has existing PR");
     });
 
+    it("does not call the user's own closed PR one in flight", async () => {
+      vi.mocked(checkNoExistingPR).mockResolvedValueOnce({
+        passed: false,
+        linkedPR: {
+          number: 99,
+          author: "octocat",
+          state: "closed",
+          merged: false,
+          url: "https://github.com/owner/repo/pull/99",
+        },
+      });
+      const vetter = makeVetter({ getGitHubUsername: () => "octocat" });
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("skip");
+      expect(result.reasonsToSkip).not.toContain(
+        "You already have a PR in flight",
+      );
+    });
+
     it("treats a competing PR (different author) as existing-PR competition", async () => {
       vi.mocked(checkNoExistingPR).mockResolvedValueOnce({
         passed: false,
@@ -588,6 +744,22 @@ describe("IssueVetter", () => {
         matchedKeywords: ["no ai-generated", "human-authored only"],
         sourceFile: "CONTRIBUTING.md",
       });
+      expect(result.recommendation).toBe("needs_review");
+      expect(result.reasonsToSkip).toContain(
+        "AI contribution policy in CONTRIBUTING.md",
+      );
+    });
+
+    it("does not approve an issue whose author looks like a bot", async () => {
+      const octokit = makeMockOctokit();
+      const { data } = await octokit.issues.get();
+      vi.mocked(octokit.issues.get).mockResolvedValue({
+        data: { ...data, user: { login: "triage-bot", type: "User" } },
+      } as never);
+      const vetter = new IssueVetter(octokit, makeStubStateReader());
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.recommendation).toBe("needs_review");
+      expect(result.reasonsToSkip).toContain("Author login looks like a bot");
     });
 
     it("returns cached result within 15min TTL", async () => {
@@ -673,6 +845,26 @@ describe("IssueVetter", () => {
     it("adds org affinity reason when user has merged PRs in same org", async () => {
       const vetter = makeVetter({
         getReposWithMergedPRs: vi.fn(() => ["owner/other-repo"]),
+      });
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.reasonsToApprove).toContainEqual(
+        expect.stringContaining("Org affinity"),
+      );
+    });
+
+    it("gives no org affinity for merged PRs in the same repo", async () => {
+      const vetter = makeVetter({
+        getReposWithMergedPRs: () => ["owner/repo", "Owner/Repo"],
+      });
+      const result = await vetter.vetIssue(VALID_ISSUE_URL);
+      expect(result.reasonsToApprove).not.toContainEqual(
+        expect.stringContaining("Org affinity"),
+      );
+    });
+
+    it("finds org affinity whatever the case of the names", async () => {
+      const vetter = makeVetter({
+        getReposWithMergedPRs: () => ["OWNER/other"],
       });
       const result = await vetter.vetIssue(VALID_ISSUE_URL);
       expect(result.reasonsToApprove).toContainEqual(
@@ -775,32 +967,28 @@ describe("IssueVetter", () => {
         vi.mocked(checkNoExistingPR).mockImplementation(
           actual.checkNoExistingPR,
         );
-        const mentionEvent = {
-          event: "cross-referenced",
-          source: {
-            issue: {
-              number: 99,
-              state: "open",
-              html_url: "https://github.com/owner/repo/pull/99",
-              user: { login: "someone-else" },
-              pull_request: { url: "u", merged_at: null },
-            },
-          },
-        };
         function octokitWithMention(): Octokit {
           const octokit = makeMockOctokit();
-          (
-            octokit as unknown as {
-              issues: { listEventsForTimeline: ReturnType<typeof vi.fn> };
-            }
-          ).issues.listEventsForTimeline = vi
-            .fn()
-            .mockResolvedValue({ data: [mentionEvent] });
           (
             octokit as unknown as { graphql: ReturnType<typeof vi.fn> }
           ).graphql = vi.fn().mockResolvedValue({
             repository: {
-              issue: { closedByPullRequestsReferences: { nodes: [] } },
+              issue: {
+                closedByPullRequestsReferences: { nodes: [] },
+                timelineItems: {
+                  nodes: [
+                    {
+                      source: {
+                        number: 99,
+                        state: "OPEN",
+                        url: "https://github.com/owner/repo/pull/99",
+                        updatedAt: "2020-01-01T00:00:00Z",
+                        author: { login: "someone-else" },
+                      },
+                    },
+                  ],
+                },
+              },
             },
           });
           return octokit;
@@ -1328,7 +1516,6 @@ describe("IssueVetter", () => {
         ["Tracking: Q3 roadmap"],
         ["RFC: new plugin API"],
         ["[Epic] Rewrite the exporter"],
-        ["Question about streaming"],
         ["Blocked on upstream fix"],
       ])("title %j marks the work undecided", async (title) => {
         expect(await clearFor({ title })).toEqual({
@@ -1337,7 +1524,24 @@ describe("IssueVetter", () => {
         });
       });
 
-      it.each([["blocked"], ["needs-design"], ["question"], ["on hold"]])(
+      it.each([
+        ["Add support for Python 3.14"],
+        ["Rename the meta tag helper"],
+        ["Close the discussion panel on Escape"],
+        ["Skip the confirm question with --yes"],
+      ])("title %j does not (#430)", async (title) => {
+        expect(await clearFor({ title })).toEqual({ clear: true, noted: true });
+      });
+
+      it.each([
+        ["blocked"],
+        ["needs-design"],
+        ["question"],
+        ["support"],
+        ["discussion"],
+        ["meta"],
+        ["on hold"],
+      ])(
         "label %j marks the work undecided even next to 'help wanted'",
         async (label) => {
           expect(await clearFor({ labels: ["help wanted", label] })).toEqual({
@@ -1849,6 +2053,79 @@ describe("IssueVetter", () => {
         10,
       );
       expect(result.rateLimitHit).toBe(true);
+    });
+
+    describe("result limit vs attempt limit (#437)", () => {
+      const urls = (n: number) =>
+        Array.from(
+          { length: n },
+          (_, i) => `https://github.com/owner/repo/issues/${i + 1}`,
+        );
+      /** Vetter whose verdict (or error) for issue N is `verdict(N)`. */
+      function verdictVetter(verdict: (n: number) => string | Error) {
+        const vetter = makeVetter();
+        const vet = vi
+          .spyOn(vetter, "vetIssue")
+          .mockImplementation(async (url: string) => {
+            const v = verdict(Number(url.split("/").pop()));
+            if (v instanceof Error) throw v;
+            return { issue: { url }, recommendation: v } as IssueCandidate;
+          });
+        return { vetter, vet };
+      }
+
+      it("does not count skips towards maxResults", async () => {
+        const { vetter } = verdictVetter((n) => (n <= 14 ? "skip" : "approve"));
+        const { candidates } = await vetter.vetIssuesParallel(urls(20), 10);
+        expect(candidates).toHaveLength(10);
+        expect(candidates.slice(0, 6).map((c) => c.recommendation)).toEqual(
+          Array(6).fill("approve"),
+        );
+      });
+
+      it("vets at most twice maxResults, however many issues are skips", async () => {
+        const { vetter, vet } = verdictVetter(() => "skip");
+        await vetter.vetIssuesParallel(urls(100), 10);
+        expect(vet).toHaveBeenCalledTimes(20);
+      });
+
+      it("settles vetted and permanently failed issues, not transient failures or unreached ones", async () => {
+        const failed = (status: number) =>
+          Object.assign(new Error(`HTTP ${status}`), { status });
+        const { vetter } = verdictVetter(
+          (n) =>
+            ({ 1: "skip", 2: failed(404), 3: failed(502) })[n] ?? "approve",
+        );
+        const all = urls(10);
+        const { settledUrls } = await vetter.vetIssuesParallel(all, 2);
+        expect(settledUrls).toEqual(expect.arrayContaining([all[0], all[1]]));
+        expect(settledUrls).not.toContain(all[2]);
+        // Two viable results, each settled; issues past the attempt cap are not.
+        expect(settledUrls).not.toContain(all[9]);
+      });
+
+      it("stops the batch at a 401, though other issues vetted fine", async () => {
+        const { vetter, vet } = verdictVetter((n) =>
+          n === 1
+            ? Object.assign(new Error("Bad credentials"), { status: 401 })
+            : "approve",
+        );
+        await expect(vetter.vetIssuesParallel(urls(10), 10)).rejects.toThrow(
+          "Bad credentials",
+        );
+        // Only what was in flight already (MAX_CONCURRENT_VETTING).
+        expect(vet).toHaveBeenCalledTimes(3);
+      });
+
+      it("does not settle a viable issue that it leaves out", async () => {
+        // Three run at once, so one finishes after both slots are taken.
+        const { vetter } = verdictVetter(() => "approve");
+        const result = await vetter.vetIssuesParallel(urls(4), 2);
+        expect(result.settledUrls).toEqual(
+          result.candidates.map((c) => c.issue.url),
+        );
+        expect(result.candidates).toHaveLength(2);
+      });
     });
   });
 

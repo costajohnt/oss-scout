@@ -48,12 +48,13 @@ $ oss-scout setup
 
 Detecting GitHub username...
 GitHub username [yourname]:
-Preferred languages (or "any" for all) [any]: typescript, rust
+Preferred languages (comma-separated, or "any" for all) [any]: typescript, rust
 Issue labels to search for [good first issue, help wanted]:
-Difficulty scope (beginner, intermediate, advanced) [all]: beginner, intermediate
+Difficulty scope (beginner, intermediate, advanced, or "all") [all]: beginner, intermediate
 Minimum repo stars [50]: 100
-Project categories (nonprofit, devtools, infrastructure, web-frameworks, data-ml, education) [none]: devtools
-Repos to exclude (owner/repo, comma-separated, optional):
+Project categories (nonprofit, devtools, infrastructure, web-frameworks, data-ml, education, or "none") [none]: devtools
+Repos to exclude (owner/repo, comma-separated, or "none") [none]:
+Local SLM triage model for faster pre-filtering (Ollama model id, e.g. gemma4:e4b, or "none") [none]:
 
 ✅ Setup complete! Preferences saved.
 ```
@@ -101,7 +102,7 @@ oss-scout has five search strategies:
 | `orgs` | Orgs phase | Repos in your `preferredOrgs` | Explicit interest |
 | `starred` | Phase 1 | Your GitHub starred repos | Implicit interest |
 | `broad` | Phase 2 | General label/language filtered | Discovery |
-| `maintained` | Phase 3 | Actively maintained repos by topic | Exploration |
+| `maintained` | Phase 3 | Actively maintained repos: first ones near your work (your orgs, dependencies, languages, stars), then repos found by topic | Exploration |
 
 Each search runs **one** strategy, taking turns across runs (round-robin): the next search runs the next strategy in the table. That keeps a search to one strategy's worth of GitHub API calls while consecutive searches still cover every source. If the strategy whose turn it is finds nothing usable, the search moves on to the next one so it doesn't come back empty. Strategies with nothing to search (no `preferredOrgs`, no starred repos) are passed over.
 
@@ -121,8 +122,8 @@ The starred strategy is skipped when your GitHub REST search quota is critically
 | Feature | Label search | oss-scout |
 |---------|-------------|-----------|
 | Personalized to your history | No | Yes — prioritizes repos you've contributed to |
-| Checks if issue is claimed | No | Yes — scans comments for claim phrases |
-| Checks for existing PRs | No | Yes — uses timeline API |
+| Checks if issue is claimed | No | Yes — checks assignees and scans comments for claim phrases |
+| Checks for existing PRs | No | Yes — closing references and open PRs that mention it |
 | Project health check | No | Yes — commit recency, stars, CONTRIBUTING.md |
 | Viability scoring | No | Yes — 0-100 with transparent factors |
 | Rate limit aware | No | Yes — adaptive budget, never wastes quota |
@@ -134,11 +135,11 @@ Every issue candidate goes through 6 parallel checks:
 
 | Check | What it detects | Method |
 |-------|----------------|--------|
-| Existing PRs | Someone already submitted a fix | Timeline API |
-| Claimed | "I'm working on this" in comments | Comment text scanning |
+| Existing PRs | A PR closes the issue, or an open PR in the repo mentions it | Closing references and issue timeline |
+| Claimed | Assigned to someone else, or "I'm working on this" in comments. With no assignee and no open PR, a claim passes with a note once its author has been quiet for 90 days, or 180 days after it was made | Assignees, comment text scanning |
 | Project health | Is the repo active and maintained? | Commit history, stars, forks |
 | Clear requirements | Can you actually implement this? | Body analysis (steps, code blocks) |
-| Contribution guidelines | Branch naming, test framework, CLA | CONTRIBUTING.md probing |
+| Contribution guidelines | Branch naming, test framework, CLA | GitHub's contribution guide lookup (any extension, organisation default) |
 | Your merge history | Have your PRs been merged here before? | Search API (cached) |
 
 **Vet a specific issue:**
@@ -189,7 +190,7 @@ oss-scout vet-list --prune    # re-vet and remove stale issues
 
 ### Skip list
 
-Skip issues you don't want to see again. Skipped issues are excluded from future search results permanently; issues the vetter rejects land here too, with the reason.
+Skip issues you don't want to see again. Skipped issues are excluded from future search results permanently; issues the vetter rejects land here too, with the reason. Those can come back: some expire after 90 days, and one that is vetted again and passes moves to your saved results. `skip add` makes such a skip permanent.
 
 ```bash
 oss-scout skip add https://github.com/owner/repo/issues/123    # skip an issue
@@ -210,15 +211,19 @@ oss-scout config set persistence gist
 
 Your GitHub token needs the `gist` scope: `gh auth refresh -s gist`
 
-State is automatically pushed to the gist after each search, vet-list, or bootstrap. When you run oss-scout on a different machine, it finds the gist and pulls the latest state.
+State is pushed to the gist after each search, features, vet-list, sync, or skip change. `setup`, `bootstrap` and `config` save locally, and the next of those commands pushes them. When you run oss-scout on a different machine, it finds the gist and pulls the latest state.
+
+Each preference is merged on its own, and the value set last wins, so two machines can change different settings and a new machine picks up what is already in the gist. `persistence` itself is never taken from the gist: turn sync on or off on each machine. `config reset` counts as setting every preference, so its defaults replace the gist's values if you turn sync on again.
 
 ## Configuration
 
 ### Interactive setup
 
 ```bash
-oss-scout setup    # first-run interactive configuration
+oss-scout setup    # interactive configuration
 ```
+
+Safe to run again: each prompt shows the current value, Enter keeps it, and preferences that setup does not ask about stay as they are.
 
 ### View and update individual settings
 
@@ -249,7 +254,7 @@ oss-scout config reset                               # reset to defaults
 | `excludeOrgs` | string[] | [] | Orgs to never search |
 | `preferredOrgs` | string[] | [] | Orgs the `orgs` strategy searches (max 8 per query) |
 | `aiPolicyBlocklist` | string[] | matplotlib/matplotlib | Repos with anti-AI policies |
-| `projectCategories` | enum[] | [] | Topic filter: devtools, web-frameworks, etc. |
+| `projectCategories` | enum[] | [] | Topics the `maintained` strategy searches repos by when the repos near your work yield nothing: devtools, web-frameworks, etc. |
 | `defaultStrategy` | enum[] | all | Default search strategies: merged, orgs, starred, broad, maintained |
 | `interPhaseDelayMs` | number | 0 | Fixed pause before a search moves on to the next strategy. Off by default: the search budget tracker already paces calls against the 30/min limit |
 | `broadPhaseDelayMs` | number | 0 | Extra delay before the broad phase. Not used by `oss-scout search` since round-robin; applies only to library callers of `IssueDiscovery` that run every phase |
@@ -322,7 +327,7 @@ jobs:
   digest:
     runs-on: ubuntu-latest
     steps:
-      - uses: costajohnt/oss-scout@core-v1.14.2 # x-release-please-version
+      - uses: costajohnt/oss-scout@core-v1.15.0 # x-release-please-version
         with:
           github-username: your-github-login
           search-token: ${{ secrets.OSS_SCOUT_TOKEN }} # PAT for personalization (optional)
@@ -386,7 +391,7 @@ await scout.checkpoint();
 | Org affinity | +5 | Merged PRs in other repos under same org |
 | Category match | +5 | Matches your preferred project categories |
 | Existing PR | -30 | Someone already submitted a fix |
-| Claimed | -20 | Someone commented they're working on it |
+| Claimed | -20 | Assigned to someone else, or someone commented they're working on it |
 | Closed-without-merge history | -15 | Repo has rejected your PRs before (no merges) |
 
 Score is clamped to 0-100. Results sorted by: search priority > recommendation > score.
@@ -400,7 +405,7 @@ Note: --debug is program-level; --json is a per-subcommand flag (it goes after
 the command, e.g. `oss-scout search --json`, not `oss-scout --json search`).
 
 Setup:
-  setup                         Interactive first-run configuration
+  setup                         Interactive configuration (safe to re-run)
   bootstrap                     Import starred repos and PR history from GitHub
   sync                          Reconcile tracked open PRs (mark merged/closed)
 
@@ -408,6 +413,7 @@ Search:
   search [count]                Search for issues (default: 10)
     --strategy <s>              Strategies: merged,orgs,starred,broad,maintained,all
     --full                      Run every strategy this search (not one in rotation)
+    --starred-sweep             Read new unlabeled issues across your starred repos
     --prefer-languages <list>   Soft-boost ranking for matching repo languages
     --prefer-repos <list>       Soft-boost ranking for these owner/repo slugs
     --avoid-repos <list>        Soft-penalize ranking for these owner/repo slugs
@@ -450,6 +456,7 @@ Global:
 
 Automatically filtered out:
 - **Label farming** — repos with 5+ beginner labels per issue
+- **Questions and placeholders** — question, discussion and support labels, question titles ("How do I ..."), one-word titles, dependency dashboards. A label that invites contributors (`good first issue`, `help wanted`, ...) keeps an issue with a short title or one ending in `?`. The search log shows how many issues each filter dropped
 - **Templated titles** — mass-created issues ("Add Question #42", "Add Question #43")
 - **Anti-AI policies** — repos in the `aiPolicyBlocklist` (configurable)
 
@@ -469,12 +476,13 @@ Automatically filtered out:
 ├── linked-pr / roadmap     Stalled-PR detection, ROADMAP.md scraping
 ├── slm-triage              Optional local Ollama SLM pre-triage
 ├── search-phases           GitHub Search API helpers, caching, batching
-├── warm-repos              Merged phase: list, rank, vet across all contributed repos
+├── warm-repos              Merged and maintained phases: list and rank issues across known repos
 ├── search-budget           Rate limit tracking (30 req/min sliding window)
 ├── repo-health             Project health checks, CONTRIBUTING.md parsing
 ├── category-mapping        Project categories to GitHub topic mapping
 ├── http-cache              ETag response caching, in-flight deduplication
 ├── gist-state-store        Gist-backed persistence with conflict resolution
+├── state-merge             Merge rules for each state field and preference
 └── ScoutState (Zod)        Preferences, repo scores, PR history, saved results
 ```
 

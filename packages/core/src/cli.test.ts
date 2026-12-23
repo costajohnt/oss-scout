@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import * as fs from "fs";
 import * as path from "path";
@@ -77,6 +77,48 @@ describe("oss-scout CLI", () => {
     expect(parsed.data).toBeDefined();
   }, 30000);
 
+  it.each([
+    ["config set, flag last", ["config", "set", "minStars", "7", "--json"], 0],
+    ["config set, bad key", ["config", "set", "nope", "1", "--json"], 1],
+    ["config reset", ["config", "reset", "--json"], 0],
+  ])(
+    "%s honors --json (#439)",
+    (_name, args, exitCode) => {
+      const { status, stdout } = runCli(args);
+      expect(status).toBe(exitCode);
+      expect(JSON.parse(stdout).success).toBe(exitCode === 0);
+    },
+    30000,
+  );
+
+  it("skip list strips terminal escape codes from titles (#439)", () => {
+    const dir = path.join(homeDir, ".oss-scout");
+    const file = path.join(dir, "state.json");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        skippedIssues: [
+          {
+            url: "https://github.com/o/r/issues/1",
+            repo: "o/r",
+            number: 1,
+            title: "\u001b[2Jevil",
+            skippedAt: "2026-06-01T00:00:00Z",
+          },
+        ],
+      }),
+    );
+    try {
+      const { stdout } = runCli(["skip", "list"]);
+      expect(stdout).toContain("[2Jevil");
+      expect(stdout).not.toContain("\u001b");
+    } finally {
+      fs.rmSync(file);
+    }
+  }, 30000);
+
   it("surfaces a ValidationError as a --json error envelope with exit 1", () => {
     const { status, stdout } = runCli(["search", "abc", "--json"]);
     expect(status).toBe(1);
@@ -97,4 +139,60 @@ describe("oss-scout CLI", () => {
     expect(status).not.toBe(0);
     expect(stderr.toLowerCase()).toContain("unknown command");
   }, 30000);
+});
+
+describe("commands running at the same time (#409)", () => {
+  /** Exit code of `skip add` run as a separate process. */
+  const addSkip = (home: string, n: number) =>
+    new Promise<number | null>((resolve, reject) => {
+      const args = ["skip", "add", `https://github.com/o/r/issues/${n}`];
+      spawn(tsxBin, [cliPath, ...args], {
+        stdio: "ignore",
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          GITHUB_TOKEN: "",
+        },
+      })
+        .on("error", reject)
+        .on("close", resolve);
+    });
+
+  it.each([
+    ["with no lock file", false],
+    ["with a lock left by a crashed process", true],
+  ])(
+    "stores every change, starting %s",
+    async (_label, crashed) => {
+      const home = fs.mkdtempSync(
+        path.join(os.tmpdir(), "oss-scout-parallel-"),
+      );
+      const dir = path.join(home, ".oss-scout");
+      fs.mkdirSync(dir, { mode: 0o700 });
+      if (crashed) {
+        const { pid } = spawnSync(process.execPath, ["-e", ""]);
+        fs.writeFileSync(
+          path.join(dir, "state.json.lock"),
+          `${pid} ${os.hostname()} x`,
+        );
+      }
+
+      const numbers = Array.from({ length: 16 }, (_, i) => i + 1);
+      const codes = await Promise.all(numbers.map((n) => addSkip(home, n)));
+
+      expect(codes).toEqual(numbers.map(() => 0));
+      const saved = JSON.parse(
+        fs.readFileSync(path.join(dir, "state.json"), "utf-8"),
+      ) as { skippedIssues: { number: number }[] };
+      expect(
+        saved.skippedIssues.map((s) => s.number).sort((a, b) => a - b),
+      ).toEqual(numbers);
+      expect(
+        fs.readdirSync(dir).filter((f) => f.startsWith("state.json")),
+      ).toEqual(["state.json"]);
+      fs.rmSync(home, { recursive: true, force: true });
+    },
+    120000,
+  );
 });

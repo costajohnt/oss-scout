@@ -107,16 +107,21 @@ function parseBoolean(value: string): boolean {
 }
 
 function parseIntValue(value: string, key: string): number {
-  const num = parseInt(value, 10);
-  if (isNaN(num)) {
+  // Reject anything that isn't a plain non-negative integer: no trailing chars
+  // (50O), no scientific notation (1e3), no decimals, no negatives. All
+  // preference integer fields have a natural minimum of 0, and negative values
+  // are rejected here rather than relying on schema coercion.
+  if (!/^\d+$/.test(value.trim())) {
     throw new ValidationError(`Invalid number for "${key}": "${value}"`);
   }
-  return num;
+  return Number(value.trim());
 }
 
 function parseFloatValue(value: string, key: string): number {
-  const num = Number.parseFloat(value);
-  if (isNaN(num)) {
+  // Number() is stricter than parseFloat: "0,5" and "0.5x" both return NaN
+  // rather than 0 or 0.5 respectively. An empty string also becomes NaN.
+  const num = Number(value.trim());
+  if (isNaN(num) || value.trim() === "") {
     throw new ValidationError(`Invalid number for "${key}": "${value}"`);
   }
   return num;
@@ -164,7 +169,10 @@ export function applyPreferenceField(
   key: string,
   value: string,
 ): ScoutPreferences {
-  const field = FIELD_CONFIGS[key];
+  // hasOwn: "__proto__" and "toString" are not preferences (#453).
+  const field = Object.hasOwn(FIELD_CONFIGS, key)
+    ? FIELD_CONFIGS[key]
+    : undefined;
   if (!field) {
     throw new ValidationError(
       `Unknown config key: "${key}". Valid keys: ${SORTED_PREFERENCE_KEYS.join(", ")}`,

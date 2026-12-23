@@ -3,6 +3,7 @@ import type { Octokit } from "@octokit/rest";
 import {
   prefetchIssueCores,
   graphqlSearchIssues,
+  graphqlSearchRepos,
   issueCoreKey,
   looksLikeBotLogin,
   type IssueRef,
@@ -74,6 +75,7 @@ describe("prefetchIssueCores", () => {
       authorIsBot: false,
       authorLooksLikeBot: false,
       authorIsMaintainer: false,
+      assignees: [],
     });
 
     const c2 = result.get(issueCoreKey("owner", "repo", 2));
@@ -114,6 +116,19 @@ describe("prefetchIssueCores", () => {
     await prefetchIssueCores(makeOctokit(graphql), ISSUES);
     const [query] = graphql.mock.calls[0];
     expect(query).toContain("authorAssociation");
+  });
+
+  it("asks for assignees and returns their logins (#424)", async () => {
+    const graphql = vi.fn().mockResolvedValue({
+      i0: {
+        issue: graphqlNode({ assignees: { nodes: [{ login: "alice" }] } }),
+      },
+    });
+    const result = await prefetchIssueCores(makeOctokit(graphql), [ISSUES[0]!]);
+    expect(graphql.mock.calls[0][0]).toMatch(/assignees\(first: \d+\)/);
+    expect(result.get(issueCoreKey("owner", "repo", 1))?.assignees).toEqual([
+      "alice",
+    ]);
   });
 
   it("passes owner/name/number as GraphQL variables, not interpolated text", async () => {
@@ -367,6 +382,37 @@ describe("graphqlSearchIssues", () => {
     await expect(
       graphqlSearchIssues(makeOctokit(graphql), "q", 10),
     ).rejects.toThrow("rate limit");
+  });
+});
+
+describe("graphqlSearchRepos (#435)", () => {
+  const run = (graphql: ReturnType<typeof vi.fn>) =>
+    graphqlSearchRepos(
+      { graphql } as unknown as Octokit,
+      ["topic:cli", "topic:sdk"],
+      10,
+    );
+
+  it("returns the repos of each query and passes the texts as variables", async () => {
+    const graphql = vi.fn().mockResolvedValue({
+      r0: { nodes: [{ nameWithOwner: "a/b" }, null, {}] },
+      r1: { nodes: [{ nameWithOwner: "c/d" }] },
+    });
+    expect(await run(graphql)).toEqual([["a/b"], ["c/d"]]);
+    const [document, variables] = graphql.mock.calls[0]!;
+    expect(document).not.toContain("topic:");
+    expect(variables).toEqual({ first: 10, q0: "topic:cli", q1: "topic:sdk" });
+  });
+
+  it("keeps what resolved, and throws when nothing did or on a rate limit", async () => {
+    const failing = (extra: object) =>
+      vi.fn().mockRejectedValue(Object.assign(new Error("boom"), extra));
+    const data = { r0: null, r1: { nodes: [{ nameWithOwner: "c/d" }] } };
+    expect(await run(failing({ data }))).toEqual([[], ["c/d"]]);
+    await expect(
+      run(failing({ data: { r0: null, r1: null } })),
+    ).rejects.toThrow("boom");
+    await expect(run(failing({ data, status: 429 }))).rejects.toThrow("boom");
   });
 });
 

@@ -33,21 +33,16 @@ vi.mock("./http-cache.js", () => ({
   ),
 }));
 
-vi.mock("./pagination.js", () => ({
-  paginateAll: vi.fn(),
-}));
-
 import {
   checkNoExistingPR,
   checkNotClaimed,
   checkUserMergedPRsInRepo,
   analyzeRequirements,
+  bodyClaimsIssue,
   commentClaimsIssue,
 } from "./issue-eligibility.js";
-import { paginateAll } from "./pagination.js";
+import type { SearchBudgetTracker } from "./search-budget.js";
 import type { Octokit } from "@octokit/rest";
-
-const mockPaginateAll = vi.mocked(paginateAll);
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -79,256 +74,192 @@ function makeMockOctokit(overrides: Record<string, unknown> = {}): Octokit {
 // ── checkNoExistingPR ─────────────────────────────────────────────
 
 describe("checkNoExistingPR", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  const pr = (
+    number: number,
+    state: "OPEN" | "CLOSED" | "MERGED",
+    over: {
+      author?: string;
+      repo?: string;
+      updatedAt?: string;
+      closedAt?: string;
+    } = {},
+  ) => ({
+    number,
+    state,
+    url: `https://github.com/${over.repo ?? "owner/repo"}/pull/${number}`,
+    updatedAt: over.updatedAt ?? new Date().toISOString(),
+    closedAt: over.closedAt,
+    author: { login: over.author ?? `user${number}` },
   });
+  type PR = ReturnType<typeof pr>;
 
-  it("returns passed:true and linkedPR:null when no PRs are linked", async () => {
-    mockPaginateAll.mockResolvedValue([]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 1);
-    expect(result.passed).toBe(true);
-    expect(result.inconclusive).toBeUndefined();
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("returns passed:false and surfaces linkedPR metadata for an open linked PR", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 99,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/99",
-            user: { login: "alice" },
-            pull_request: { url: "some-url", merged_at: null },
-          },
-        },
+  const response = (closing: PR[], mentions: PR[], nameWithOwner?: string) => ({
+    repository: {
+      nameWithOwner,
+      issue: {
+        closedByPullRequestsReferences: { nodes: closing },
+        timelineItems: { nodes: mentions.map((source) => ({ source })) },
       },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 42);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toEqual({
-      number: 99,
-      author: "alice",
-      state: "open",
-      merged: false,
-      url: "https://github.com/owner/repo/pull/99",
+    },
+  });
+  const check = (graphql: ReturnType<typeof vi.fn>, username?: string) =>
+    checkNoExistingPR(makeMockOctokit({ graphql }), "owner", "repo", 1, {
+      username,
+    });
+  const checkWith = (closing: PR[], mentions: PR[], username?: string) =>
+    check(vi.fn().mockResolvedValue(response(closing, mentions)), username);
+
+  it("passes when nothing links to the issue", async () => {
+    expect(await checkWith([], [])).toEqual({ passed: true, linkedPR: null });
+  });
+
+  it.each([
+    ["OPEN", "open", false],
+    ["MERGED", "closed", true],
+    ["CLOSED", "closed", false],
+  ] as const)("reports a %s closing PR", async (state, expected, merged) => {
+    expect(await checkWith([pr(9, state)], [])).toMatchObject({
+      passed: false,
+      linkedPR: { number: 9, author: "user9", state: expected, merged },
     });
   });
 
-  it("returns passed:false and marks linkedPR.merged when a merged PR is found", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 12,
-            state: "closed",
-            html_url: "https://github.com/owner/repo/pull/12",
-            user: { login: "bob" },
-            pull_request: { url: "some-url", merged_at: "2026-01-01" },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 10);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toEqual({
-      number: 12,
-      author: "bob",
-      state: "closed",
-      merged: true,
-      url: "https://github.com/owner/repo/pull/12",
-    });
-  });
-
-  it("classifies a closed-but-unmerged linked PR as state:closed merged:false", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 7,
-            state: "closed",
-            html_url: "https://github.com/owner/repo/pull/7",
-            user: { login: "carol" },
-            pull_request: { url: "some-url", merged_at: null },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 7);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toMatchObject({
-      number: 7,
-      author: "carol",
-      state: "closed",
-      merged: false,
-    });
-  });
-
-  it("returns the first linked PR when multiple exist", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 1,
-            state: "closed",
-            html_url: "https://github.com/owner/repo/pull/1",
-            user: { login: "first" },
-            pull_request: { url: "u1", merged_at: null },
-          },
-        },
-      },
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 2,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/2",
-            user: { login: "second" },
-            pull_request: { url: "u2", merged_at: null },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.linkedPR).toMatchObject({ number: 1, author: "first" });
-  });
-
-  it("returns linkedPR:null when timeline event is missing user.login", async () => {
-    // pull_request present (so the count still flips passed:false) but
-    // user.login is missing — defensive fallback should yield null metadata.
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 99,
-            html_url: "https://github.com/owner/repo/pull/99",
-            pull_request: { url: "some-url" },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 8);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("returns linkedPR:null when timeline event is missing html_url", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 99,
-            user: { login: "alice" },
-            pull_request: { url: "some-url" },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 8);
-    expect(result.passed).toBe(false);
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("returns passed:true and inconclusive:true on API error", async () => {
-    mockPaginateAll.mockRejectedValue(new Error("API timeout"));
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.passed).toBe(true);
-    expect(result.inconclusive).toBe(true);
-    expect(result.reason).toContain("API timeout");
-    expect(result.linkedPR).toBeNull();
-  });
-
-  it("propagates 401 auth errors instead of swallowing", async () => {
-    mockPaginateAll.mockRejectedValue(httpError(401, "Unauthorized"));
-    const octokit = makeMockOctokit();
-    await expect(
-      checkNoExistingPR(octokit, "owner", "repo", 1),
-    ).rejects.toThrow("Unauthorized");
-  });
-
-  it("propagates 429 rate-limit errors instead of swallowing", async () => {
-    mockPaginateAll.mockRejectedValue(
-      httpError(429, "API rate limit exceeded"),
+  it("names the open closing PR, not an older merged or mentioning one (#417)", async () => {
+    const result = await checkWith(
+      [pr(2, "CLOSED"), pr(3, "MERGED"), pr(4, "OPEN")],
+      [pr(1, "OPEN"), pr(4, "OPEN")],
     );
-    const octokit = makeMockOctokit();
-    await expect(
-      checkNoExistingPR(octokit, "owner", "repo", 1),
-    ).rejects.toThrow("rate limit");
+    expect(result.linkedPR?.number).toBe(4);
   });
 
-  it("returns passed:true when timeline is empty", async () => {
-    mockPaginateAll.mockResolvedValue([]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 99);
-    expect(result.passed).toBe(true);
-    expect(result.linkedPR).toBeNull();
+  it.each(["MERGED", "CLOSED"] as const)(
+    "ignores a %s PR that only mentions the issue (#417)",
+    async (state) => {
+      expect((await checkWith([], [pr(5, state)])).passed).toBe(true);
+    },
+  );
+
+  it("reports an open PR in this repo that only mentions the issue", async () => {
+    expect(await checkWith([], [pr(5, "OPEN")])).toMatchObject({
+      passed: false,
+      linkedPR: { number: 5, state: "open" },
+    });
   });
 
-  it("populates linkedPR.updatedAt from source.issue.updated_at", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 50,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/50",
-            updated_at: "2026-04-01T12:00:00Z",
-            user: { login: "alice" },
-            pull_request: { url: "u", merged_at: null },
+  it("prefers the user's own open mention, then an active one", async () => {
+    const stalled = pr(5, "OPEN", { updatedAt: "2020-01-01T00:00:00Z" });
+    const mentions = [stalled, pr(6, "OPEN"), pr(7, "OPEN", { author: "Me" })];
+    expect((await checkWith([], mentions, "me")).linkedPR?.number).toBe(7);
+    expect((await checkWith([], mentions)).linkedPR?.number).toBe(6);
+    expect((await checkWith([], [stalled])).linkedPR?.number).toBe(5);
+    // Closing PRs go in the same order.
+    expect((await checkWith(mentions, [], "me")).linkedPR?.number).toBe(7);
+    expect((await checkWith(mentions, [])).linkedPR?.number).toBe(6);
+  });
+
+  describe("on a reopened issue", () => {
+    const REOPENED = "2026-06-01T00:00:00Z";
+    const before = { closedAt: "2026-05-01T00:00:00Z" };
+    const after = { closedAt: "2026-07-01T00:00:00Z" };
+    const checkReopened = (...closing: PR[]) => {
+      const reply = response(closing, []);
+      return check(
+        vi.fn().mockResolvedValue({
+          repository: {
+            issue: {
+              ...reply.repository.issue,
+              reopened: { nodes: [{ createdAt: REOPENED }] },
+            },
           },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.linkedPR?.updatedAt).toBe("2026-04-01T12:00:00Z");
+        }),
+      );
+    };
+
+    it("ignores closing PRs from before a reopen that followed a merge", async () => {
+      expect(
+        await checkReopened(pr(2, "CLOSED", before), pr(3, "MERGED", before)),
+      ).toEqual({ passed: true, linkedPR: null, mergedBeforeReopen: 3 });
+    });
+
+    it("still reports a PR merged or closed after the reopen", async () => {
+      const old = pr(3, "MERGED", before);
+      expect(
+        (await checkReopened(old, pr(4, "MERGED", after))).linkedPR?.number,
+      ).toBe(4);
+      expect(
+        (await checkReopened(old, pr(5, "CLOSED", after))).linkedPR?.number,
+      ).toBe(5);
+    });
+
+    it("still reports a rejected PR when none was merged", async () => {
+      expect(
+        (await checkReopened(pr(2, "CLOSED", before))).linkedPR?.number,
+      ).toBe(2);
+    });
   });
 
-  it("leaves linkedPR.updatedAt undefined when source data lacks updated_at", async () => {
-    mockPaginateAll.mockResolvedValue([
-      {
-        event: "cross-referenced",
-        source: {
-          issue: {
-            number: 51,
-            state: "open",
-            html_url: "https://github.com/owner/repo/pull/51",
-            user: { login: "alice" },
-            pull_request: { url: "u", merged_at: null },
-          },
-        },
-      },
-    ]);
-    const octokit = makeMockOctokit();
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 5);
-    expect(result.linkedPR).not.toBeNull();
-    expect(result.linkedPR?.updatedAt).toBeUndefined();
+  it("ignores PRs from other repos (#417)", async () => {
+    const downstream = { repo: "someone/downstream" };
+    const sibling = { repo: "owner/other" };
+    expect(
+      (
+        await checkWith(
+          [pr(1, "MERGED", downstream)],
+          [pr(2, "OPEN", downstream), pr(3, "OPEN", sibling)],
+        )
+      ).passed,
+    ).toBe(true);
+    // A closing PR in a sibling repo of the same owner is real work.
+    expect((await checkWith([pr(4, "OPEN", sibling)], [])).passed).toBe(false);
+  });
+
+  it("recognises same-repo PRs after a rename", async () => {
+    const renamed = pr(5, "OPEN", { repo: "New-Owner/new-name" });
+    const result = await check(
+      vi.fn().mockResolvedValue(response([], [renamed], "new-owner/New-Name")),
+    );
+    expect(result.passed).toBe(false);
+  });
+
+  it("uses partial data when one source could not be read", async () => {
+    const result = await check(
+      vi.fn().mockRejectedValue(
+        Object.assign(new Error("Resource protected by SAML"), {
+          data: response([pr(9, "MERGED")], []),
+        }),
+      ),
+    );
+    expect(result.linkedPR?.number).toBe(9);
+  });
+
+  it.each(["closedByPullRequestsReferences", "timelineItems"])(
+    "is inconclusive, not a pass, when partial data lacks %s",
+    async (connection) => {
+      const data = response([], []);
+      const issue = { ...data.repository.issue, [connection]: null };
+      const result = await check(
+        vi.fn().mockRejectedValue(
+          Object.assign(new Error("Something went wrong"), {
+            data: { repository: { issue } },
+          }),
+        ),
+      );
+      expect(result).toMatchObject({ passed: true, inconclusive: true });
+    },
+  );
+
+  it("propagates a rate limit even when it carries partial data", async () => {
+    const error = Object.assign(new Error("API rate limit exceeded"), {
+      errors: [{ type: "RATE_LIMITED" }],
+      data: response([pr(9, "MERGED")], []),
+    });
+    await expect(check(vi.fn().mockRejectedValue(error))).rejects.toBe(error);
   });
 });
-
-// ── checkNoExistingPR: closingOnly (complexIssues) ────────────────
 
 describe("checkNoExistingPR with closingOnly", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockPaginateAll.mockResolvedValue([]);
   });
 
   type Node = {
@@ -356,7 +287,10 @@ describe("checkNoExistingPR with closingOnly", () => {
           issue:
             nodes === undefined
               ? null
-              : { closedByPullRequestsReferences: { nodes } },
+              : {
+                  closedByPullRequestsReferences: { nodes },
+                  timelineItems: { nodes: [] },
+                },
         },
       }),
     });
@@ -367,30 +301,11 @@ describe("checkNoExistingPR with closingOnly", () => {
       .graphql;
   }
 
-  it("walks the timeline and never queries closing PRs by default", async () => {
-    const octokit = octokitWithClosingPRs([closingNode({ number: 1 })]);
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 1);
-    expect(mockPaginateAll).toHaveBeenCalledTimes(1);
-    expect(graphqlOf(octokit)).not.toHaveBeenCalled();
-    // The closing PR above is invisible to the timeline path
-    expect(result.passed).toBe(true);
-  });
-
-  it("walks the timeline when closingOnly is explicitly false", async () => {
-    const octokit = octokitWithClosingPRs([closingNode({ number: 1 })]);
-    await checkNoExistingPR(octokit, "owner", "repo", 1, {
-      closingOnly: false,
-    });
-    expect(mockPaginateAll).toHaveBeenCalledTimes(1);
-    expect(graphqlOf(octokit)).not.toHaveBeenCalled();
-  });
-
-  it("queries closedByPullRequestsReferences and skips the timeline when closingOnly", async () => {
+  it("queries closing PRs with one GraphQL call", async () => {
     const octokit = octokitWithClosingPRs([]);
     await checkNoExistingPR(octokit, "owner", "repo", 42, {
       closingOnly: true,
     });
-    expect(mockPaginateAll).not.toHaveBeenCalled();
     const graphql = graphqlOf(octokit);
     expect(graphql).toHaveBeenCalledTimes(1);
     const [query, variables] = graphql.mock.calls[0];
@@ -442,24 +357,6 @@ describe("checkNoExistingPR with closingOnly", () => {
     });
   });
 
-  it("lets a MERGED closing PR decide over an OPEN one, whatever the order", async () => {
-    const octokit = octokitWithClosingPRs([
-      closingNode({ number: 8, state: "OPEN" }),
-      closingNode({ number: 3, state: "MERGED", author: { login: "bob" } }),
-    ]);
-    const result = await checkNoExistingPR(octokit, "owner", "repo", 1, {
-      closingOnly: true,
-    });
-    expect(result.passed).toBe(false);
-    // state "closed" + merged true is how a merged PR is encoded
-    expect(result.linkedPR).toMatchObject({
-      number: 3,
-      author: "bob",
-      state: "closed",
-      merged: true,
-    });
-  });
-
   it("lets an OPEN closing PR decide over a CLOSED one", async () => {
     const octokit = octokitWithClosingPRs([
       closingNode({ number: 2, state: "CLOSED" }),
@@ -491,13 +388,13 @@ describe("checkNoExistingPR with closingOnly", () => {
     });
   });
 
-  it("ignores null nodes", async () => {
+  it("is inconclusive when a closing node is null, unless another one blocks", async () => {
     const onlyNull = octokitWithClosingPRs([null]);
     expect(
       await checkNoExistingPR(onlyNull, "owner", "repo", 1, {
         closingOnly: true,
       }),
-    ).toEqual({ passed: true, linkedPR: null });
+    ).toMatchObject({ passed: true, inconclusive: true, linkedPR: null });
 
     const mixed = octokitWithClosingPRs([null, closingNode({ number: 4 })]);
     const result = await checkNoExistingPR(mixed, "owner", "repo", 1, {
@@ -541,7 +438,6 @@ describe("checkNoExistingPR with closingOnly", () => {
     expect(result.inconclusive).toBe(true);
     expect(result.reason).toContain("GraphQL timeout");
     expect(result.linkedPR).toBeNull();
-    expect(mockPaginateAll).not.toHaveBeenCalled();
   });
 
   it("propagates a 401 from the GraphQL call", async () => {
@@ -570,7 +466,6 @@ describe("checkNoExistingPR with closingOnly", () => {
 describe("checkNoExistingPR with closingOnly: open mentions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockPaginateAll.mockResolvedValue([]);
   });
 
   type PRNode = {
@@ -643,7 +538,7 @@ describe("checkNoExistingPR with closingOnly: open mentions", () => {
     await closingOnly(octokit);
     const [query] = graphqlOf(octokit).mock.calls[0];
     expect(query).toContain(
-      "timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 30)",
+      "timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 100)",
     );
     expect(query).toContain("... on CrossReferencedEvent");
     expect(query).toContain(
@@ -925,6 +820,279 @@ describe("commentClaimsIssue", () => {
   });
 });
 
+// Every text from the tables in #425 and #426.
+describe("commentClaimsIssue: false and missed claims (#425, #426)", () => {
+  it.each([
+    "The extension stopped working on this page after the last update.",
+    "Autocomplete isn't working on this version.",
+    "Autocomplete isn’t working on this version.",
+    "The shortcut is no longer working on this screen.",
+    'Filter "only assigned to me" is ignored',
+    "Thanks for working on this!",
+    "Please comment here before working on this.",
+    "I stopped working on this",
+    "If you're working on this, please leave a comment",
+    "Let me know if Bob is working on this.",
+    "I don't think Bob is working on this.",
+    "It's working on this page again.",
+    "Working on this page is slow.",
+    "I'll take this opportunity to thank everyone.",
+    "I'll take it up with the team.",
+    "I won't work on this.",
+    "I don't want to work on this.",
+    "If you want to work on this, go ahead.",
+    "Please don't assign me.",
+    "Assign me button does nothing.",
+    "/unassign",
+    "Please check that no other contributor is working on this issue.",
+    "I can work on two monitors at once.",
+    "I can take a look.",
+  ])("does not claim: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(false);
+  });
+
+  it.each([
+    "I'll take this",
+    "I’ll take this",
+    "I want to work on this issue. Please assign it to me.",
+    "Please assign me this issue",
+    "I will work on this",
+    "I'd like to take this",
+    "/assign",
+    "Hi!\n/assign @alice",
+    "Could you please assign this issue to me?",
+    "Can I be assigned to this?",
+    "Assign me please",
+    "I'm going to fix this over the weekend",
+    "Working on this now",
+    "Hi all, currently working on this",
+    "I've started working on this",
+    "I'm working on this, thanks for the pointers",
+    "I'm working on this, not sure how long it will take",
+    "@bob is already working on this",
+    "Bob's working on it",
+    "This issue is already assigned to me",
+    "I'd like to pick this up",
+    "Claiming this",
+    "I'm claiming this issue.",
+    "may I please work on this",
+    "can I take up this issue",
+    "Can I pick this issue up?",
+    "I can pick this up,",
+  ])("claims: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(true);
+  });
+});
+
+describe("commentClaimsIssue: negation, questions and bot commands", () => {
+  it.each([
+    "I don't think I will work on this",
+    "I'm not sure I can take this on",
+    "I doubt I'll fix this soon",
+    "I never said I'd like to work on this",
+    "I was working on this. Feel free to take it.",
+    "I'll fix the title of this issue.",
+    "I'll fix the issue template",
+    "I can take the screenshots if you need them",
+    "I was working on this but gave up, feel free to take it",
+    "This was assigned to me but I won't get to it",
+    "Just write `I'll take this` and we will assign you",
+    'Comments like "I want to work on this" are not needed',
+    "Comments like “please assign me” are not needed",
+    "~~~\nI'll take this\n~~~",
+    "+ [ ] I'll take this",
+    "Is anyone working on this??",
+    "Please assign me the correct role when I log in through SSO.",
+  ])("does not claim: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(false);
+  });
+
+  it.each([
+    "I'll be working on this",
+    "I will be working on this issue this week",
+    "I'm interested in working on this",
+    "I'd be interested in working on this issue",
+    "I'd like to take this up",
+    "I'll start working on this tonight",
+    "I am planning on working on this",
+    "I'd like to start working on this",
+    "We are working on this internally",
+    "I'd like to work on this issue, is it available?",
+    "I'd like to work on this. Is that ok??",
+    "If you're not on it, I'll take this",
+    "If not I'll take this",
+    "If it's not already assigned I'd like to work on this",
+    "Since this isn't assigned I'd like to work on this",
+    "Hi, if this issue is not being worked on I would like to work on this",
+    "I don't see anyone working on this and I'd like to take it",
+    "I'm not a maintainer and I'd like to work on this",
+    "I'll take this. If I go quiet, feel free to take it over.",
+    "I'm not a maintainer but I can take this",
+    "Please assign me to this issue",
+    "/take",
+    "@zulipbot claim",
+  ])("claims: %s", (comment) => {
+    expect(commentClaimsIssue(comment)).toBe(true);
+  });
+});
+
+// GitHub allows 65,536 characters in a body or comment, written by anyone.
+describe("text matchers stay fast on hostile input (#444)", () => {
+  const units = [
+    "\n",
+    " ",
+    " \n",
+    "a.",
+    "a-",
+    "a/",
+    "/",
+    "1",
+    "1. ",
+    "\n at ",
+    "`",
+    "<!--",
+    "```",
+    "> \t",
+    ", ",
+    "i ",
+    "i'll a and ",
+    "working on a ",
+    "please assign ",
+    "happy to open a ",
+    '"',
+    "“",
+    "~~~",
+    "+ [ ",
+    "?",
+    "?!",
+    ": ",
+    "i'll fix the a b ",
+    "i don't , i'll fix ",
+    "i'll take this a",
+    "not ",
+    "i'm currently working on a pr for ",
+  ];
+  it.each([
+    ["commentClaimsIssue", commentClaimsIssue],
+    ["bodyClaimsIssue", bodyClaimsIssue],
+    ["analyzeRequirements", analyzeRequirements],
+  ])("%s", (_name, matcher) => {
+    for (const unit of units) {
+      const run = unit.repeat(65_536);
+      // The second text puts a claim behind the longest run that is read.
+      for (const text of [
+        run.slice(0, 65_536),
+        run.slice(0, 19_900) + " i'll take this",
+      ]) {
+        // CPU time: a busy machine must not fail this.
+        const start = process.cpuUsage();
+        matcher(text);
+        expect(
+          process.cpuUsage(start).user / 1000,
+          `unit ${JSON.stringify(unit)}`,
+        ).toBeLessThan(500);
+      }
+    }
+  });
+
+  it.each([
+    "@a ",
+    "@a\n",
+    "@a,",
+    "@",
+    "@a \t",
+    "/unassign @a\n",
+    "gave up",
+    "don't have time to ",
+  ])("checkNotClaimed on a run of %j", async (unit) => {
+    const body = unit.repeat(65_536).slice(0, 65_536);
+    const octokit = makeMockOctokit({
+      issues: {
+        listComments: vi
+          .fn()
+          .mockResolvedValue({ data: [{ body, user: { login: "x" } }] }),
+      },
+    });
+    // CPU time: a busy machine must not fail this.
+    const start = process.cpuUsage();
+    await checkNotClaimed(octokit, "owner", "repo", 1, 1);
+    expect(process.cpuUsage(start).user / 1000).toBeLessThan(500);
+  });
+});
+
+describe("bodyClaimsIssue", () => {
+  // Sentences of the kind found in ordinary bug reports and feature requests.
+  it.each([
+    "The extension stopped working on this page after the last update.",
+    "Autocomplete isn't working on this version.",
+    "The shortcut is no longer working on this screen.",
+    'Filter "only assigned to me" is ignored',
+    'Or a simpler implementation by just hardcoding the filter? As the current selection "only assigned to me" etc. allows?',
+    "Tickets assigned to me don't show up in the sidebar.",
+    "Dark mode is working on this device but not on my phone.",
+    "The plugin was working on it until 2.3.",
+    "Our team is working on a fix in our fork.",
+    "Copy and paste is not working on this input.",
+    "I was working on this file when the editor crashed.",
+    "I'd like to fix the column width in my table.",
+    "I would like to implement the login flow with this library.",
+    "I want to implement this in my app and the docs are unclear.",
+    "I will take a screenshot tomorrow.",
+    "I'd like to work on this file offline.",
+    "I'd like to fix this but I have no idea where to start.",
+    "Click 'Assign to me' and nothing happens.",
+    "Assign me button does nothing.",
+    "/assign",
+    "When I pick up the call, the ringtone keeps playing.",
+    "Can I take the output of one step and feed it to the next?",
+    "Can I work on two branches at once?",
+    "The server will take this value and ignore it.",
+    "Thanks for working on this project!",
+    "If someone is working on this, I can test.",
+    "PRs welcome.",
+    "- [ ] I'm willing to submit a PR",
+    "1. [ ] I'm willing to submit a PR",
+    "+ [ ] I'm willing to submit a PR",
+    "<!-- I plan to send a PR -->",
+    "```\nI plan to send a PR\n```",
+    "I'm happy to open a PR, but it will take a few weeks.",
+    "I'm happy to open a PR unless someone else has one already.",
+    "~~~\nI'd like to work on this.\n~~~",
+    "For now I'll fix it by pinning lodash to 4.17.20.",
+    "I will fix it locally with a patch in the meantime.",
+    "I would like to handle this in my middleware.",
+    "Please assign me the correct role when I log in through SSO.",
+    "Can I be assigned a role that sees this page?",
+    "As a user, I'd like to pick it up from the queue.",
+    "I am willing to submit a PR: No",
+    "I can open a PR in the UI and the page 404s",
+    "Could you assign it to me automatically when I create a ticket?",
+    "The editor freezes when I'm working on this.",
+  ])("does not claim: %s", (body) => {
+    expect(bodyClaimsIssue(body)).toBe(false);
+  });
+
+  it.each([
+    "I'd like to work on this.",
+    "I’ll take this one if that's ok.",
+    "I will fix this myself.",
+    "I'm happy to open a PR.",
+    "I’d be happy to submit a fix.",
+    "### Are you willing to submit PR?\n\nYes I am willing to submit a PR!",
+    "- [x] I'm willing to submit a PR",
+    "Can I work on this?",
+    "Please assign this to me.",
+    "Please assign me this issue.",
+    "Could you please assign this issue to me so I can open the PR?",
+    "I'm working on this.",
+    "I'll be working on this.",
+    "I am currently working on a PR for this.",
+    "I'd like to work on this, is that ok?",
+  ])("claims: %s", (body) => {
+    expect(bodyClaimsIssue(body)).toBe(true);
+  });
+});
+
 // ── checkNotClaimed ───────────────────────────────────────────────
 
 describe("checkNotClaimed", () => {
@@ -965,6 +1133,195 @@ describe("checkNotClaimed", () => {
     );
     const result = await checkNotClaimed(octokit, "owner", "repo", 1, 2);
     expect(result.passed).toBe(false);
+  });
+
+  it("ignores claims by the configured user, whatever the casing (#426)", async () => {
+    const claimBy = (login: string) =>
+      makeCommentsOctokit(
+        vi.fn().mockResolvedValue({
+          data: [{ body: "I'll take this", user: { login } }],
+        }),
+      );
+    const check = (login: string, username?: string) =>
+      checkNotClaimed(claimBy(login), "owner", "repo", 1, 1, username);
+    expect((await check("OctoCat", "octocat")).passed).toBe(true);
+    expect((await check("alice", "octocat")).passed).toBe(false);
+    expect((await check("OctoCat")).passed).toBe(false);
+  });
+
+  it.each([{ login: "welcome", type: "Bot" }, { login: "welcome[bot]" }])(
+    "ignores comments by the bot %j (#425)",
+    async (user) => {
+      const octokit = makeCommentsOctokit(
+        vi.fn().mockResolvedValue({
+          data: [{ body: "Bob is working on this issue.", user }],
+        }),
+      );
+      const result = await checkNotClaimed(octokit, "owner", "repo", 1, 1);
+      expect(result.passed).toBe(true);
+    },
+  );
+
+  it("lets an old claim lapse, judged by the newest one (#448)", async () => {
+    const check = (...ages: number[]) =>
+      checkNotClaimed(
+        makeCommentsOctokit(
+          vi.fn().mockResolvedValue({
+            data: ages.map((days) => ({
+              body: "I'll take this",
+              created_at: new Date(
+                Date.now() - days * 86_400_000,
+              ).toISOString(),
+            })),
+          }),
+        ),
+        "owner",
+        "repo",
+        1,
+        ages.length,
+      );
+    expect(await check(400, 200)).toEqual({
+      passed: true,
+      staleClaimDays: 200,
+    });
+    expect(await check(400, 10)).toEqual({ passed: false });
+    expect(await check(90)).toEqual({ passed: false });
+    expect(await check(91)).toEqual({ passed: true, staleClaimDays: 91 });
+  });
+
+  describe("dates a claim by later activity", () => {
+    let username = "";
+    beforeEach(() => {
+      username = "";
+    });
+    const check = (
+      ...comments: [login: string, days: number, body: string][]
+    ) =>
+      checkNotClaimed(
+        makeCommentsOctokit(
+          vi.fn().mockResolvedValue({
+            data: comments.map(([login, days, body]) => ({
+              body,
+              user: { login },
+              created_at: new Date(
+                Date.now() - days * 86_400_000,
+              ).toISOString(),
+            })),
+          }),
+        ),
+        "owner",
+        "repo",
+        1,
+        comments.length,
+        username,
+      );
+    type Row = [login: string, days: number, body: string];
+    const old: Row = ["Alice", 150, "I'll take this"];
+    const fresh: Row = ["Alice", 20, "I'll take this"];
+    const lapsed = { passed: true, staleClaimDays: 150 };
+
+    it.each<Row>([
+      ["Alice", 20, "Tests pass locally now."],
+      ["bob", 20, "This is reserved for @alice."],
+      ["bob", 20, "Hi @alice!\nThis stays assigned to you."],
+      ["bob", 20, "As you can see it is assigned to @alice."],
+      ["bob", 20, "@alice is working on this."],
+    ])("%s, %i days ago, keeps it alive: %s", async (...later) => {
+      expect(await check(old, later)).toEqual({ passed: false });
+    });
+
+    it.each<Row>([
+      ["bob", 20, "@alice that approach looks right."],
+      ["bob", 20, "@alice are you still working on this?"],
+      ["bob", 20, "Hi @alice,\n\nare you still working on this?"],
+      ["bob", 20, "@carol this also breaks on Windows."],
+      ["stale[bot]", 20, "@alice this issue is stale."],
+    ])("%s, %i days ago, does not renew it: %s", async (...later) => {
+      expect(await check(old, later)).toEqual(lapsed);
+    });
+
+    it("never outlives 180 days from the last claim", async () => {
+      const news: Row = ["Alice", 1, "Still polishing the tests."];
+      const madeAt = (days: number): Row => ["Alice", days, "I'll take this"];
+      expect(await check(madeAt(180), news)).toEqual({ passed: false });
+      expect(await check(madeAt(181), news)).toEqual({
+        passed: true,
+        staleClaimDays: 181,
+      });
+      expect(await check(madeAt(400), madeAt(100), news)).toEqual({
+        passed: false,
+      });
+    });
+
+    it.each<Row>([
+      ["Alice", 10, "/unassign"],
+      ["Alice", 10, "@zulipbot abandon"],
+      ["Alice", 10, "I gave up on this, sorry."],
+      ["Alice", 10, "I'm no longer working on this"],
+      ["Alice", 10, "I don't have time for this anymore"],
+      ["Alice", 10, "Busy month, someone else can take this"],
+      ["Alice", 10, "Feel free to take over."],
+      ["bob", 10, "/unassign @alice"],
+      ["bob", 10, "@alice unassigning you, no update in a month."],
+      ["bob", 10, "Hi @alice!\nThis is up for grabs again."],
+      ["bob", 10, "@alice anyone can take this now."],
+      ["bob", 10, "@alice I freed this due to inactivity."],
+      [
+        "zulipbot",
+        10,
+        "@alice You have been unassigned from this issue because you have not made any updates for over 14 days. To pick it up again, comment on this issue with the command `@zulipbot claim`. Thanks!",
+      ],
+    ])("%s, %i days ago, ends it: %s", async (...later) => {
+      expect(await check(fresh, later)).toEqual({ passed: true });
+    });
+
+    it.each<Row>([
+      ["Alice", 10, "Draft is up on my branch, feel free to take a look."],
+      [
+        "Alice",
+        10,
+        "I can't work on this until Monday, but it is almost done.",
+      ],
+      ["Alice", 10, "I can't continue until the parser change lands."],
+      ["Alice", 10, "I won't have time this week, will push on the weekend."],
+      [
+        "Alice",
+        10,
+        "@al feel free to work on the docs in parallel, the code is mine.",
+      ],
+      ["Alice", 10, "I gave up on the first approach, the second one works."],
+      ["bob", 10, "/unassign @carol"],
+      ["bob", 10, "@alice no update yet?"],
+      [
+        "zulipbot",
+        10,
+        "@alice If we don't hear back, you will be automatically unassigned in 4 days.",
+      ],
+    ])("%s, %i days ago, does not end it: %s", async (...later) => {
+      expect(await check(fresh, later)).toEqual({ passed: false });
+    });
+
+    it.each(["/assign @alice", "@alice is working on this"])(
+      "counts %j as alice's claim, whoever wrote it",
+      async (body) => {
+        const claim: Row = ["bob", 20, body];
+        expect(await check(claim)).toEqual({ passed: false });
+        expect(await check(claim, ["Alice", 10, "/unassign"])).toEqual({
+          passed: true,
+        });
+        expect(await check(claim, ["bob", 10, "/unassign"])).toEqual({
+          passed: false,
+        });
+        username = "Alice";
+        expect(await check(claim)).toEqual({ passed: true });
+      },
+    );
+
+    it("keeps `/assign @me` the commenter's own claim", async () => {
+      expect(
+        await check(["bob", 20, "/assign @me"], ["bob", 10, "/unassign"]),
+      ).toEqual({ passed: true });
+    });
   });
 
   it("returns passed:true when comments are normal discussion", async () => {
@@ -1177,6 +1534,28 @@ describe("checkUserMergedPRsInRepo", () => {
     expect(result).toBeNull();
   });
 
+  it.each([
+    ["succeeds", () => Promise.resolve({ data: { total_count: 1 } })],
+    ["fails", () => Promise.reject(new Error("Search failed"))],
+  ])("waits for budget and records the call when it %s", async (_n, reply) => {
+    const steps: string[] = [];
+    const tracker = {
+      waitForBudget: async () => void steps.push("wait"),
+      recordCall: () => void steps.push("record"),
+    } as unknown as SearchBudgetTracker;
+    const search = vi.fn(() => {
+      steps.push("search");
+      return reply();
+    });
+    await checkUserMergedPRsInRepo(
+      makeMockOctokit({ search: { issuesAndPullRequests: search } }),
+      "owner",
+      "repo",
+      tracker,
+    );
+    expect(steps).toEqual(["wait", "search", "record"]);
+  });
+
   it("propagates 401 auth errors instead of returning 0", async () => {
     const octokit = makeMockOctokit({
       search: {
@@ -1245,8 +1624,33 @@ describe("analyzeRequirements", () => {
     expect(analyzeRequirements(body)).toBe(true);
   });
 
-  it("returns false for short vague body", () => {
-    const body = "This is broken. Please fix it.";
+  it.each([
+    ["Node.js", false],
+    ["Next.js/Nuxt.js", false],
+    ["Vue.js or Express.js", false],
+    ["src/index.js", true],
+    ["lib/chart.js/helpers.js and test/run.js", true],
+    ["utils.ts", true],
+  ])("naming %s as a code reference: %s (#430)", (name, expected) => {
+    expect(
+      analyzeRequirements(
+        `It would be nice if this library could run on ${name} some day, please consider it.`,
+      ),
+    ).toBe(expected);
+  });
+
+  it.each([
+    ["short", "This is broken. Please fix it."],
+    ["short, though it names a file", "Please fix utils.ts, it is broken."],
+    [
+      "steps without expected-vs-actual",
+      "1. Open the settings page\n2. Click on the save button\n3. It crashes",
+    ],
+    [
+      "expected-vs-actual without steps",
+      "The settings page should keep my changes but it loses them every time.",
+    ],
+  ])("returns false for a vague body: %s", (_name, body) => {
     expect(analyzeRequirements(body)).toBe(false);
   });
 

@@ -56,8 +56,9 @@ packages/core/src/
 │   ├── slm-triage.ts     # Optional Ollama SLM pre-triage during vetting
 │   ├── preference-fields.ts # Shared config-set field map (CLI + MCP)
 │   ├── search-phases.ts  # Search helpers, caching, batched search
-│   ├── warm-repos.ts     # Merged phase: list, rank, vet issues across all warm repos
+│   ├── warm-repos.ts     # List and rank issues across the repos of the merged and maintained phases
 │   ├── maintained-seeds.ts # Maintained phase seeds from merged-PR orgs, health-gated (7d cache)
+│   ├── rotating-window.ts # Next slice of a capped list per run
 │   ├── search-budget.ts  # Rate limit management (30 req/min sliding window)
 │   ├── issue-graphql.ts  # GraphQL broad search + batched merged-PR prefetch
 │   ├── repo-health.ts    # Project health checks, CONTRIBUTING.md parsing
@@ -66,12 +67,12 @@ packages/core/src/
 │   ├── github.ts         # Throttled Octokit client
 │   ├── http-cache.ts     # ETag response caching, in-flight deduplication
 │   ├── gist-state-store.ts # Gist-backed persistence with conflict resolution
+│   ├── state-merge.ts    # Per-field merge rules, per-key preference timestamps
 │   ├── local-state.ts    # Local file persistence (~/.oss-scout/state.json)
 │   ├── bootstrap.ts      # First-run: fetch starred repos + PR history
 │   ├── utils.ts          # URL parsing, token detection, extractRepoFromUrl
 │   ├── logger.ts         # Debug/info/warn logger (stderr)
-│   ├── errors.ts         # Error hierarchy + strategy documentation
-│   └── pagination.ts     # Auto-pagination helper
+│   └── errors.ts         # Error hierarchy + strategy documentation
 ├── formatters/
 │   ├── json.ts           # JSON output formatter (--json envelope)
 │   ├── human.ts          # Human-readable terminal output
@@ -121,7 +122,7 @@ Branch naming: `feature/description`, `fix/description`, `chore/description`.
 
 ## CI/CD
 
-- **CI:** GitHub Actions on Node 20, 22, 24. Runs: audit, lint, format, typecheck, test, bundle.
+- **CI:** GitHub Actions on Node 20, 22, 24. Runs: audit, lint, format, typecheck, test, vet eval, bundle.
 - **Release:** release-please auto-creates version bump PRs from conventional commits.
 - **Version coupling (deliberate):** `.claude-plugin/plugin.json` version tracks the **core** component, and the MCP server's announced version (`packages/mcp-server/src/index.ts`, `x-release-please-version` annotation) tracks **mcp-server** — both via `extra-files` in `release-please-config.json`. Don't hand-edit these versions; release PRs bump them.
 - **Publish:** Merging a release-please PR auto-publishes to npm via trusted publishing (OIDC, no token secret).

@@ -100,6 +100,11 @@ export interface AntiLLMPolicyResult {
   matched: boolean;
   matchedKeywords: string[];
   sourceFile: AntiLLMPolicySourceFile | null;
+  /**
+   * No match was found, but a probe failed transiently (5xx, network), so a
+   * policy may exist unseen. Only ever set alongside `matched: false`.
+   */
+  inconclusive?: true;
 }
 
 /**
@@ -125,6 +130,12 @@ export interface IssueCandidate {
    * lack it and read as open.
    */
   issueState?: "open" | "closed";
+  /**
+   * Why the existing-PR or claim check could not be completed, e.g. an API
+   * error (#450). Those checks then report a pass in `vettingResult`, which
+   * must not be read as "nobody is working on it". Absent when both completed.
+   */
+  availabilityUnknown?: string;
   vettingResult: IssueVettingResult;
   projectHealth: ProjectHealth;
   antiLLMPolicy: AntiLLMPolicyResult;
@@ -255,6 +266,8 @@ export interface SyncResult {
   stillOpen: number;
   /** Could not be checked (parse failure or transient API error). */
   errors: number;
+  /** Set only when the changes above could not be saved (#439). */
+  persistFailed?: true;
 }
 
 /** A saved result whose availability status changed since the last vet-list (#165). */

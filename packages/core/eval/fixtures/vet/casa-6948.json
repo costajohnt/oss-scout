@@ -11,7 +11,10 @@
     "labels": [],
     "state": "closed",
     "createdAt": "2026-05-13T00:43:42Z",
-    "updatedAtObserved": "2026-06-10T05:47:18Z"
+    "updatedAtObserved": "2026-06-10T05:47:18Z",
+    "updatedAtVetTime": "2026-06-09T18:42:02Z",
+    "authorLogin": "FireLemons",
+    "authorIsBot": false
   },
   "repoMeta": {
     "stars": 373,

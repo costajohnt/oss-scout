@@ -92,5 +92,59 @@ describe("preference-fields", () => {
       applyPreferenceField(input, "minStars", "999");
       expect(input.minStars).toBe(50);
     });
+
+    it.each(["__proto__", "constructor", "toString"])(
+      "rejects the inherited property %s as a key (#453)",
+      (key) => {
+        expect(() => applyPreferenceField(defaults, key, "foo")).toThrow(
+          "Unknown config key",
+        );
+      },
+    );
+
+    describe("strict number parsing (issue #421)", () => {
+      it("rejects a trailing non-digit in an integer field (50O)", () => {
+        expect(() => applyPreferenceField(defaults, "minStars", "50O")).toThrow(
+          'Invalid number for "minStars"',
+        );
+      });
+
+      it("rejects scientific notation in an integer field (1e3)", () => {
+        expect(() => applyPreferenceField(defaults, "minStars", "1e3")).toThrow(
+          'Invalid number for "minStars"',
+        );
+      });
+
+      it("rejects a negative minStars", () => {
+        expect(() =>
+          applyPreferenceField(defaults, "minStars", "-1"),
+        ).toThrow();
+      });
+
+      it("rejects a comma-decimal in a float field (0,5)", () => {
+        expect(() =>
+          applyPreferenceField(defaults, "diversityRatio", "0,5"),
+        ).toThrow('Invalid number for "diversityRatio"');
+      });
+
+      it("rejects a trailing non-digit in a float field (0.5x)", () => {
+        expect(() =>
+          applyPreferenceField(defaults, "diversityRatio", "0.5x"),
+        ).toThrow('Invalid number for "diversityRatio"');
+      });
+
+      it("accepts a valid integer", () => {
+        expect(applyPreferenceField(defaults, "minStars", "100").minStars).toBe(
+          100,
+        );
+      });
+
+      it("accepts a valid float", () => {
+        expect(
+          applyPreferenceField(defaults, "diversityRatio", "0.75")
+            .diversityRatio,
+        ).toBe(0.75);
+      });
+    });
   });
 });

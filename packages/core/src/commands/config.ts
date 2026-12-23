@@ -2,68 +2,57 @@
  * Config command — view and update oss-scout preferences.
  */
 
-import { loadLocalState, saveLocalState } from "../core/local-state.js";
+import {
+  loadLocalState,
+  saveLocalState,
+  withStateLock,
+} from "../core/local-state.js";
 import { ScoutPreferencesSchema } from "../core/schemas.js";
 import type { ScoutPreferences } from "../core/schemas.js";
-import { applyPreferenceField } from "../core/preference-fields.js";
+import {
+  applyPreferenceField,
+  PREFERENCE_KEYS,
+} from "../core/preference-fields.js";
+import { applyPreferences } from "../core/state-merge.js";
 
-function formatArray(arr: string[]): string {
-  return arr.length > 0 ? arr.join(", ") : "(none)";
+/** What an unset value means, where "(none)" / "(not set)" would mislead. */
+const UNSET_LABELS: Record<string, string> = {
+  languages: "(any)",
+  scope: "(all)",
+  defaultStrategy: "(all)",
+  slmTriageModel: "(disabled)",
+  slmTriageHost: "(default 127.0.0.1:11434)",
+};
+
+function formatPreference(key: string, value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.length > 0
+      ? value.join(", ")
+      : (UNSET_LABELS[key] ?? "(none)");
+  }
+  if (value === undefined || value === "") {
+    return UNSET_LABELS[key] ?? "(not set)";
+  }
+  if (key.endsWith("Ms") && typeof value === "number") {
+    return `${value}ms (${(value / 1000).toFixed(0)}s)`;
+  }
+  return String(value);
 }
 
 /**
- * Display current preferences in human-readable format.
+ * Display current preferences in human-readable format. Driven by
+ * PREFERENCE_KEYS so a new preference shows up by itself (#422).
  */
 export function runConfigShow(): void {
-  const state = loadLocalState();
-  const prefs = state.preferences;
+  const prefs = loadLocalState().preferences as Record<string, unknown>;
+  const width = Math.max(...PREFERENCE_KEYS.map((k) => k.length)) + 2;
 
   console.log("\n⚙️  oss-scout preferences\n");
-  console.log(
-    `  githubUsername:        ${prefs.githubUsername || "(not set)"}`,
-  );
-  console.log(`  languages:            ${formatArray(prefs.languages)}`);
-  console.log(`  labels:               ${formatArray(prefs.labels)}`);
-  console.log(
-    `  scope:                ${prefs.scope ? formatArray(prefs.scope) : "(all)"}`,
-  );
-  console.log(`  minStars:             ${prefs.minStars}`);
-  console.log(`  maxIssueAgeDays:      ${prefs.maxIssueAgeDays}`);
-  console.log(`  minRepoScoreThreshold: ${prefs.minRepoScoreThreshold}`);
-  console.log(
-    `  interPhaseDelayMs:    ${prefs.interPhaseDelayMs}ms (${(prefs.interPhaseDelayMs / 1000).toFixed(0)}s)`,
-  );
-  console.log(`  includeDocIssues:     ${prefs.includeDocIssues}`);
-  console.log(
-    `  projectCategories:    ${formatArray(prefs.projectCategories)}`,
-  );
-  console.log(`  excludeRepos:         ${formatArray(prefs.excludeRepos)}`);
-  console.log(`  excludeOrgs:          ${formatArray(prefs.excludeOrgs)}`);
-  console.log(`  preferredOrgs:        ${formatArray(prefs.preferredOrgs)}`);
-  console.log(
-    `  aiPolicyBlocklist:    ${formatArray(prefs.aiPolicyBlocklist)}`,
-  );
-  console.log(
-    `  defaultStrategy:      ${prefs.defaultStrategy ? formatArray(prefs.defaultStrategy) : "(all)"}`,
-  );
-  console.log(`  persistence:          ${prefs.persistence}`);
-  console.log(`  preferLanguages:      ${formatArray(prefs.preferLanguages)}`);
-  console.log(`  preferRepos:          ${formatArray(prefs.preferRepos)}`);
-  console.log(`  diversityRatio:       ${prefs.diversityRatio}`);
-  console.log(
-    `  broadPhaseDelayMs:    ${prefs.broadPhaseDelayMs}ms (${(prefs.broadPhaseDelayMs / 1000).toFixed(0)}s)`,
-  );
-  console.log(
-    `  skipBroadWhenSufficientResults: ${prefs.skipBroadWhenSufficientResults}`,
-  );
-  console.log(
-    `  slmTriageModel:       ${prefs.slmTriageModel || "(disabled)"}`,
-  );
-  console.log(
-    `  slmTriageHost:        ${prefs.slmTriageHost || "(default 127.0.0.1:11434)"}`,
-  );
-  console.log(`  featuresAnchorThreshold: ${prefs.featuresAnchorThreshold}`);
-  console.log(`  featuresSplitRatio:    ${prefs.featuresSplitRatio}`);
+  for (const key of PREFERENCE_KEYS) {
+    console.log(
+      `  ${`${key}:`.padEnd(width)}${formatPreference(key, prefs[key])}`,
+    );
+  }
   console.log();
 }
 
@@ -79,23 +68,32 @@ export function getConfigData(): ScoutPreferences {
  * Update a single preference by key.
  */
 export function runConfigSet(key: string, value: string): ScoutPreferences {
-  const state = loadLocalState();
-  const validated = applyPreferenceField(state.preferences, key, value);
-  state.preferences = validated;
-  state.preferencesUpdatedAt = new Date().toISOString(); // #117 merge recency
-  saveLocalState(state);
-
-  return validated;
+  return withStateLock(() => {
+    const state = loadLocalState();
+    const validated = applyPreferenceField(state.preferences, key, value);
+    applyPreferences(state, { [key]: validated[key] });
+    saveLocalState(state);
+    return validated;
+  });
 }
 
 /**
- * Reset preferences to defaults.
+ * Reset preferences to defaults. A deliberate choice for every key, so it
+ * also wins over the gist if sync is turned on again.
  */
 export function runConfigReset(): ScoutPreferences {
-  const state = loadLocalState();
-  const defaults = ScoutPreferencesSchema.parse({});
-  state.preferences = defaults;
-  state.preferencesUpdatedAt = new Date().toISOString(); // #117 merge recency
-  saveLocalState(state);
-  return defaults;
+  return withStateLock(() => {
+    const state = loadLocalState();
+    const defaults = ScoutPreferencesSchema.parse({});
+    // Also clear keys without a default (scope) or unknown to this binary.
+    const cleared = Object.fromEntries(
+      [...PREFERENCE_KEYS, ...Object.keys(state.preferences)].map((key) => [
+        key,
+        undefined,
+      ]),
+    );
+    applyPreferences(state, { ...cleared, ...defaults });
+    saveLocalState(state);
+    return defaults;
+  });
 }

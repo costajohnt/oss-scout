@@ -159,8 +159,14 @@ export const SkippedIssueSchema = z.looseObject({
   number: z.number(),
   title: z.string(),
   skippedAt: z.string(),
-  /** Why it was skipped: the vetter's reasons, or absent for a manual skip (#343). */
+  /** Why it was skipped: the vetter's reasons, or what a host passed (#343). */
   reason: z.string().optional(),
+  /**
+   * Who skipped it: "vetter", or "user" for a manual skip or a host's. Absent
+   * in older entries; read it through isManualSkip in state-merge.ts. A plain
+   * string, so a value from a newer binary still loads.
+   */
+  source: z.string().optional(),
   /**
    * Whether this entry is permanent. Manual skips are permanent (true); vetter-
    * derived skips for transient conditions (linked PR closed, own PR in flight,
@@ -199,6 +205,8 @@ export const SavedCandidateSchema = z.looseObject({
   lastStatus: z
     .enum(["still_available", "claimed", "closed", "has_pr"])
     .optional(),
+  /** When lastStatus was recorded. Absent in older state. */
+  lastStatusAt: z.string().optional(),
 });
 
 // ── Scout preferences schema ────────────────────────────────────────
@@ -220,7 +228,7 @@ export const ScoutPreferencesSchema = z.looseObject({
   preferredOrgs: z.array(z.string()).default([]),
   aiPolicyBlocklist: z.array(z.string()).default(["matplotlib/matplotlib"]),
   projectCategories: z.array(ProjectCategorySchema).default([]),
-  minStars: z.number().default(50),
+  minStars: z.number().min(0).default(50),
   maxIssueAgeDays: z.number().default(90),
   includeDocIssues: z.boolean().default(true),
   minRepoScoreThreshold: z.number().default(4),
@@ -302,7 +310,7 @@ export const ScoutPreferencesSchema = z.looseObject({
  * Fresh state is born at this revision; persisted state below it is
  * migrated on load.
  */
-export const CURRENT_STATE_REVISION = 1;
+export const CURRENT_STATE_REVISION = 2;
 
 // Persisted schemas are loose (unknown keys round-trip) so an older binary
 // loading state written by a newer one cannot silently strip and then
@@ -347,16 +355,38 @@ export const ScoutStateSchema = z.looseObject({
       z.looseObject({
         url: z.string(),
         removedAt: z.string(),
+        /**
+         * Which list the deletion is for (#445): "saved", "skipped", "closed"
+         * (a closed PR that was reopened),
+         * "expired-skips" (only temporary skips) or "vetter-skips" (any skip
+         * the vetter recorded, never a manual one). Absent in older state and
+         * read as "saved". A plain string, so a value from a newer binary
+         * still loads.
+         */
+        list: z.string().optional(),
       }),
     )
     .default([]),
 
   /**
-   * When preferences were last changed (#117). The gist merge previously
-   * always took the remote preferences, silently reverting a local edit;
-   * the side with the fresher timestamp now wins.
+   * When any preference was last changed (#117). Binaries older than
+   * `preferenceTimestamps` merge the whole preferences object by this, so it
+   * is still written.
    */
   preferencesUpdatedAt: z.string().optional(),
+
+  /**
+   * When each preference key was last set (#405), so a merge can take one key
+   * from each side. `asOf` is the `preferencesUpdatedAt` these cover: a later
+   * `preferencesUpdatedAt` means an older binary changed preferences without
+   * recording which key. Read through `preferenceSetAt` in state-merge.ts.
+   */
+  preferenceTimestamps: z
+    .looseObject({
+      asOf: z.string(),
+      keys: z.record(z.string(), z.string()),
+    })
+    .optional(),
 
   lastSearchAt: z.string().optional(),
   lastRunAt: z.string().default(() => new Date().toISOString()),
@@ -378,6 +408,10 @@ export const ScoutStateSchema = z.looseObject({
    * searched within a few runs. `phase0Offset` is still advanced but no
    * longer read: the merged phase reads every contributed repo each run.
    *
+   * `seedOrgOffset` does the same for the orgs the maintained phase takes seed
+   * repos from (#414). Both it and `maintainedOffset` stay put when a rate
+   * limit kept the phase from reading its window.
+   *
    * `strategyOffset` is the round-robin cursor (#336): a position in
    * CONCRETE_STRATEGIES. A search runs the first usable strategy from there,
    * and the cursor moves to just after the strategy that led.
@@ -388,6 +422,7 @@ export const ScoutStateSchema = z.looseObject({
       phase0Offset: z.number().int().min(0).default(0),
       starredOffset: z.number().int().min(0).default(0),
       maintainedOffset: z.number().int().min(0).default(0),
+      seedOrgOffset: z.number().int().min(0).optional(),
       strategyOffset: z.number().int().min(0).default(0),
       lastRotatedAt: z.string().optional(),
     })
@@ -439,6 +474,7 @@ function migrateScoutState(raw: unknown): unknown {
 
   let migrated = state;
   if (revision < 1) migrated = dropInheritedInterPhaseDelay(migrated);
+  if (revision < 2) migrated = clampNegativeMinStars(migrated);
   return { ...migrated, stateRevision: CURRENT_STATE_REVISION };
 }
 
@@ -460,6 +496,25 @@ function dropInheritedInterPhaseDelay(
     return state;
   }
   return { ...state, preferences: { ...preferences, interPhaseDelayMs: 0 } };
+}
+
+/**
+ * Revision 2: a stored negative `minStars` could exist in states written
+ * before strict non-negative validation was added (#421). Reset to the
+ * default of 50 so the state loads cleanly.
+ */
+function clampNegativeMinStars(
+  state: Record<string, unknown>,
+): Record<string, unknown> {
+  const prefs = state.preferences;
+  if (typeof prefs !== "object" || prefs === null || Array.isArray(prefs)) {
+    return state;
+  }
+  const preferences = prefs as Record<string, unknown>;
+  if (typeof preferences.minStars !== "number" || preferences.minStars >= 0) {
+    return state;
+  }
+  return { ...state, preferences: { ...preferences, minStars: 50 } };
 }
 
 // ── Inferred types ──────────────────────────────────────────────────

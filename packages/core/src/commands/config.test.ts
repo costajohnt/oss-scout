@@ -8,7 +8,9 @@ import {
   runConfigReset,
   getConfigData,
 } from "./config.js";
-import { ScoutPreferencesSchema } from "../core/schemas.js";
+import { PREFERENCE_KEYS } from "../core/preference-fields.js";
+import { ScoutPreferencesSchema, ScoutStateSchema } from "../core/schemas.js";
+import { mergeStates } from "../core/state-merge.js";
 import type { ScoutState } from "../core/schemas.js";
 
 // Mock getDataDir to use a temp directory
@@ -66,6 +68,22 @@ describe("config command", () => {
       expect(output).toContain("testuser");
       expect(output).toContain("100");
       consoleSpy.mockRestore();
+    });
+
+    it("lists every preference, including ones it has no label for (#422)", () => {
+      const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      writeState(
+        makeState({ avoidRepos: ["a/b", "c/d"], complexIssues: "warm" }),
+      );
+
+      runConfigShow();
+
+      const output = consoleSpy.mock.calls.map((c) => c[0]).join("\n");
+      consoleSpy.mockRestore();
+      for (const key of PREFERENCE_KEYS) expect(output).toContain(`${key}:`);
+      expect(output).toMatch(/avoidRepos: +a\/b, c\/d/);
+      expect(output).toMatch(/complexIssues: +warm/);
+      expect(output).toMatch(/scope: +\(all\)/);
     });
   });
 
@@ -408,6 +426,31 @@ describe("config command", () => {
       });
     });
 
+    it("records only the key it set, so other keys still merge (#405)", () => {
+      runConfigSet("persistence", "gist");
+
+      const { preferences } = mergeStates(
+        ScoutStateSchema.parse(readState()),
+        ScoutStateSchema.parse({
+          ...makeState({ languages: ["go"] }),
+          preferencesUpdatedAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      expect(preferences.languages).toEqual(["go"]);
+      expect(preferences.persistence).toBe("gist");
+    });
+
+    it("fails without touching a state file it cannot read (#438)", () => {
+      writeState(makeState({ languages: ["go"] }));
+      const file = path.join(tempDir, "state.json");
+      fs.chmodSync(file, 0o000);
+
+      expect(() => runConfigSet("minStars", "7")).toThrow("Cannot read");
+
+      fs.chmodSync(file, 0o600);
+      expect(readState().preferences.languages).toEqual(["go"]);
+    });
+
     describe("validation", () => {
       it("should reject unknown keys", () => {
         writeState(makeState());
@@ -450,6 +493,23 @@ describe("config command", () => {
 
       const saved = readState();
       expect(saved.preferences.minStars).toBe(50); // default
+    });
+
+    it("wins over older values in the gist, key by key (#405)", () => {
+      const gist = ScoutStateSchema.parse({
+        ...makeState({ scope: ["beginner"], minStars: 999, futureKnob: 1 }),
+        preferencesUpdatedAt: "2026-01-01T00:00:00.000Z",
+      });
+      writeState(makeState());
+
+      runConfigReset();
+
+      const { preferences } = mergeStates(
+        ScoutStateSchema.parse(readState()),
+        gist,
+      );
+      expect(preferences.scope).toBeUndefined();
+      expect(preferences.minStars).toBe(50);
     });
 
     it("should preserve non-preference state", () => {

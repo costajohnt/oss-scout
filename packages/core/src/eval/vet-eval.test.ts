@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { VetFixture } from "./types.js";
 import {
+  describeWrongVerdicts,
+  evalFailures,
   gradeVerdict,
   runFixture,
   summarize,
@@ -25,6 +27,8 @@ function makeFixture(overrides: Partial<VetFixture> = {}): VetFixture {
       state: "open",
       createdAt: "2026-01-01T00:00:00Z",
       updatedAtObserved: "2026-01-01T00:00:00Z",
+      updatedAtVetTime: "2026-01-01T00:00:00Z",
+      authorIsBot: false,
     },
     repoMeta: { stars: 100, forks: 10 },
     vetTimeFacts: {
@@ -163,6 +167,33 @@ describe("runFixture", () => {
     expect(result.verdictGrade).toBe("correct");
   });
 
+  it("applies the takeability rules vetIssue applies (#428)", () => {
+    const { issue } = makeFixture();
+    const offered = runFixture(
+      makeFixture({
+        issue: { ...issue, body: `${issue.body}\n\nI'm happy to open a PR.` },
+      }),
+    );
+    expect(offered.recommendation).toBe("skip");
+    expect(describeWrongVerdicts(summarize([offered]))).toEqual([
+      "synthetic-1: skip, expected pursue (Reporter offered to send the fix)",
+    ]);
+    const bot = runFixture(
+      makeFixture({ issue: { ...issue, authorIsBot: true } }),
+    );
+    expect(bot.recommendation).toBe("skip");
+  });
+
+  it("scores freshness as of the vet date (#428)", () => {
+    const { issue } = makeFixture();
+    const scoreAt = (updatedAtVetTime: string) =>
+      runFixture(makeFixture({ issue: { ...issue, updatedAtVetTime } }))
+        .viabilityScore;
+    expect(scoreAt("2026-01-01T00:00:00Z")).toBe(
+      scoreAt("2025-11-01T00:00:00Z") + 15,
+    );
+  });
+
   it("marks unmeasurable fixtures as cautious regardless of recommendation", () => {
     const result = runFixture(makeFixture({ measurable: false }));
     expect(result.verdictGrade).toBe("cautious");
@@ -173,6 +204,53 @@ describe("runFixture", () => {
       makeFixture({ issue: { ...makeFixture().issue, body: "short" } }),
     );
     expect(result.clearRequirements).toBe(false);
+  });
+});
+
+describe("describeWrongVerdicts", () => {
+  it("is empty when every graded verdict is right or cautious", () => {
+    expect(
+      describeWrongVerdicts(summarize([runFixture(makeFixture())])),
+    ).toEqual([]);
+  });
+});
+
+describe("evalFailures", () => {
+  const { issue, vetTimeFacts } = makeFixture();
+  const closedPR = {
+    number: 9,
+    author: "alice",
+    url: "https://github.com/o/r/pull/9",
+  };
+  // A closed closing PR is a skip, so "pursue" is a miss.
+  const miss = {
+    issue,
+    vetTimeFacts: { ...vetTimeFacts, hasExistingPR: true, closedPR },
+  };
+  const knownMiss = "kept on purpose";
+  const failures = (overrides: Partial<VetFixture>) =>
+    evalFailures(summarize([runFixture(makeFixture(overrides))]));
+
+  it("fails on a wrong verdict, but not on a known miss", () => {
+    expect(failures({})).toEqual([]);
+    expect(failures(miss)).toEqual(["synthetic-1: wrong verdict"]);
+    expect(failures({ ...miss, knownMiss })).toEqual([]);
+  });
+
+  it("still counts and prints a known miss as wrong", () => {
+    const summary = summarize([
+      runFixture(makeFixture({ ...miss, knownMiss })),
+    ]);
+    expect(summary.accuracy.wrong).toBe(1);
+    expect(describeWrongVerdicts(summary)).toEqual([
+      expect.stringContaining("[known miss: kept on purpose]"),
+    ]);
+  });
+
+  it("fails once a known miss is no longer wrong", () => {
+    expect(failures({ knownMiss })).toEqual([
+      "synthetic-1: no longer a miss, remove its knownMiss",
+    ]);
   });
 });
 

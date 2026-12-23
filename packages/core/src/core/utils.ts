@@ -22,6 +22,13 @@ export function getDataDir(): string {
   const dir = path.join(os.homedir(), ".oss-scout");
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } else if ((fs.statSync(dir).mode & 0o077) !== 0) {
+    // Folders made by older versions or a plain mkdir are world-readable (#434).
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Owned by someone else, or a filesystem without modes: still usable.
+    }
   }
   return dir;
 }

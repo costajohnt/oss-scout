@@ -132,6 +132,19 @@ const { fakeOctokit } = vi.hoisted(() => {
           }
           return res;
         }
+        if (typeof query === "string" && query.includes("linkedPRs")) {
+          return {
+            repository: {
+              issue: {
+                closedByPullRequestsReferences: { nodes: [] },
+                timelineItems: { nodes: [] },
+              },
+            },
+          };
+        }
+        if (typeof query === "string" && query.includes("contributingGuide")) {
+          return { repository: { contributingGuidelines: null } };
+        }
         if (typeof query === "string" && query.includes("repoMergeStats")) {
           return {
             merged: { issueCount: 8 },
@@ -178,7 +191,6 @@ const { fakeOctokit } = vi.hoisted(() => {
           html_url: "https://github.com/test-org/test-repo/issues/7",
         },
       }),
-      listEventsForTimeline: vi.fn().mockResolvedValue({ data: [] }),
       listComments: vi.fn().mockResolvedValue({ data: [] }),
       listForRepo: vi.fn().mockResolvedValue({ data: [] }),
     },
@@ -374,6 +386,19 @@ describe("search pipeline e2e (#161)", () => {
     expect(saved.some((r) => r.issueUrl.includes("test-repo/issues/7"))).toBe(
       true,
     );
+  });
+
+  it("does not return an issue skipped with different URL casing (#440)", async () => {
+    const scout = freshScout();
+    scout.skipIssue("https://github.com/Test-Org/Test-Repo/issues/7");
+    await expect(
+      scout.search({
+        maxResults: 5,
+        strategies: ["broad"],
+        interPhaseDelayMs: 0,
+        broadPhaseDelayMs: 0,
+      }),
+    ).rejects.toThrow("No issue candidates found");
   });
 
   it("advances the persisted language-rotation offset across consecutive runs (#249 follow-up)", async () => {

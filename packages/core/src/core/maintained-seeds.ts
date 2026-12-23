@@ -16,7 +16,12 @@
  */
 
 import type { Octokit } from "@octokit/rest";
-import { errorMessage, getHttpStatusCode, isRateLimitError } from "./errors.js";
+import {
+  errorMessage,
+  getHttpStatusCode,
+  isRateLimitError,
+  rethrowIfFatal,
+} from "./errors.js";
 import {
   getHttpCache,
   versionedCacheKey,
@@ -24,13 +29,15 @@ import {
 } from "./http-cache.js";
 import { debug, warn } from "./logger.js";
 import type { SearchBudgetTracker } from "./search-budget.js";
+import { rotatingWindow } from "./rotating-window.js";
+import { languageQualifier } from "./search-phases.js";
 import { sleep } from "./utils.js";
 
 const MODULE = "maintained-seeds";
 
 /** Health verdicts are cached this long per repo. */
 export const SEED_HEALTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** Orgs read per run, and seed repos kept per org. */
+/** Orgs read per run (a rotating window), and seed repos kept per org. */
 export const SEED_MAX_ORGS = 5;
 export const SEED_REPOS_PER_ORG = 5;
 /** Repos younger than this are mostly owner-seeded issues; skip them. */
@@ -72,6 +79,12 @@ export interface SeedPR {
   author_association?: string;
   user?: SeedUser;
   labels?: { name?: string }[];
+}
+
+/** Seed repos from one source; `rateLimitHit` when a rate limit cut it short. */
+export interface SeedRepos {
+  repos: string[];
+  rateLimitHit: boolean;
 }
 
 export interface SeedHealth {
@@ -206,7 +219,11 @@ async function medianFirstResponseDays(
   return days.length % 2 ? days[mid]! : (days[mid - 1]! + days[mid]!) / 2;
 }
 
-/** Health gate for one seed repo, cached for {@link SEED_HEALTH_TTL_MS}. */
+/**
+ * Health gate for one seed repo, cached for {@link SEED_HEALTH_TTL_MS}. When
+ * the first-response check fails the repo passes on the cheap checks, but that
+ * verdict is not cached. Auth errors and rate limits propagate.
+ */
 export async function passesSeedHealthGate(
   octokit: Octokit,
   fullName: string,
@@ -228,6 +245,7 @@ export async function passesSeedHealthGate(
   });
   const prs = data as SeedPR[];
   let verdict = evaluateSeedHealth(createdAt, prs);
+  let conclusive = true;
   if (verdict.passes) {
     try {
       const median = await medianFirstResponseDays(octokit, owner!, repo!, prs);
@@ -238,9 +256,9 @@ export async function passesSeedHealthGate(
         };
       }
     } catch (error) {
-      // Only auth errors propagate; a rate limit, 404 or other failure here
-      // skips this signal rather than dropping a repo the cheap checks passed.
-      if (getHttpStatusCode(error) === 401) throw error;
+      // Skip this signal rather than drop a repo the cheap checks passed.
+      rethrowIfFatal(error);
+      conclusive = false;
       debug(
         MODULE,
         `${fullName}: first-response skipped: ${errorMessage(error)}`,
@@ -251,27 +269,32 @@ export async function passesSeedHealthGate(
     MODULE,
     `${fullName}: ${verdict.passes ? "pass" : "drop"} (${verdict.reason})`,
   );
-  cache.set(key, "", verdict.passes);
+  if (conclusive) cache.set(key, "", verdict.passes, SEED_HEALTH_TTL_MS);
   return verdict.passes;
 }
 
 /**
  * Healthy, recently pushed repos in the orgs behind `mergedPRRepos`, minus
- * `exclude` (lowercased full names). Accounts that aren't orgs 404 on the
- * org listing and are skipped. Auth errors propagate; a rate limit stops the
- * walk and returns what was found.
+ * `exclude` (lowercased full names). Reads {@link SEED_MAX_ORGS} orgs per run;
+ * `orgOffset` picks the window, so consecutive runs reach all of them.
+ * Accounts that aren't orgs 404 on the org listing and are skipped. Auth
+ * errors propagate; a rate limit stops the walk and returns what was found.
  */
 export async function fetchOrgSeedRepos(
   octokit: Octokit,
   mergedPRRepos: string[],
   exclude: Set<string>,
   minStars: number,
+  orgOffset = 0,
   cache?: HttpCache,
-): Promise<string[]> {
-  const owners = [
-    ...new Set(mergedPRRepos.map((r) => r.split("/")[0]).filter(Boolean)),
-  ].slice(0, SEED_MAX_ORGS) as string[];
+): Promise<SeedRepos> {
+  const owners = rotatingWindow(
+    [...new Set(mergedPRRepos.map((r) => r.split("/")[0]!).filter(Boolean))],
+    SEED_MAX_ORGS,
+    orgOffset,
+  );
   const seeds: string[] = [];
+  let rateLimitHit = false;
 
   for (const org of owners) {
     try {
@@ -306,12 +329,13 @@ export async function fetchOrgSeedRepos(
           `Rate limit hit seeding from ${org}:`,
           errorMessage(error),
         );
+        rateLimitHit = true;
         break;
       }
       debug(MODULE, `Skipping seed org ${org}: ${errorMessage(error)}`);
     }
   }
-  return seeds;
+  return { repos: seeds, rateLimitHit };
 }
 
 /** The subset of an SPDX SBOM package the dependency seeds read. */
@@ -409,7 +433,7 @@ async function npmPackageRepo(
       { signal: AbortSignal.timeout(10_000) },
     );
     if (res.status === 404) {
-      cache.set(key, "", null);
+      cache.set(key, "", null, SEED_HEALTH_TTL_MS);
       return null;
     }
     if (!res.ok) {
@@ -418,7 +442,7 @@ async function npmPackageRepo(
     }
     const manifest = (await res.json()) as { repository?: unknown };
     const repo = githubRepoFromNpmRepository(manifest.repository);
-    cache.set(key, "", repo);
+    cache.set(key, "", repo, SEED_HEALTH_TTL_MS);
     return repo;
   } catch (error) {
     debug(MODULE, `npm registry lookup ${name}: ${errorMessage(error)}`);
@@ -440,17 +464,23 @@ function stopsSeedWalk(error: unknown, what: string): boolean {
 /** Polls of a generated SBOM report before giving up for this run, and the wait between them. */
 export const SBOM_REPORT_ATTEMPTS = 4;
 const SBOM_REPORT_RETRY_MS = 2000;
+/**
+ * A report requested this recently may still be generating, so a "not ready"
+ * answer is no reason to request another one.
+ */
+const SBOM_REPORT_PENDING_MS = 60 * 60 * 1000;
 
 /**
  * The bare SPDX document from a generated SBOM report, or null when the report
- * is still not ready (202 or 404) after {@link SBOM_REPORT_ATTEMPTS} polls.
+ * is still not ready (202 or 404) after `attempts` polls.
  */
 async function fetchSbomReport(
   octokit: Octokit,
   sbomUrl: string,
   wait: (ms: number) => Promise<void>,
+  attempts = SBOM_REPORT_ATTEMPTS,
 ): Promise<{ packages?: SbomPackage[] } | null> {
-  for (let attempt = 0; attempt < SBOM_REPORT_ATTEMPTS; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await wait(SBOM_REPORT_RETRY_MS);
     try {
       const res = await octokit.request(`GET ${sbomUrl}`);
@@ -472,7 +502,8 @@ async function fetchSbomReport(
 /**
  * GitHub repos one repo's SBOM depends on, plus `npm:<name>` entries for npm
  * packages still to resolve, cached for {@link SEED_HEALTH_TTL_MS}. A report
- * that never becomes ready yields nothing and is not cached.
+ * that is not ready in time yields nothing, and its URL is kept so the next
+ * run picks it up instead of requesting a new one.
  */
 async function sbomDependencyRepos(
   octokit: Octokit,
@@ -485,35 +516,74 @@ async function sbomDependencyRepos(
   if (cached && Array.isArray(cached.body)) return cached.body as string[];
 
   const [owner, repo] = fullName.split("/");
-  let deps: string[] = [];
-  try {
-    const { data } = await octokit.request(
-      "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report",
-      { owner: owner!, repo: repo! },
-    );
-    const sbomUrl = (data as { sbom_url?: string }).sbom_url;
-    const doc = sbomUrl ? await fetchSbomReport(octokit, sbomUrl, wait) : null;
+  const pendingKey = versionedCacheKey(
+    `seed-sbom-url:${fullName.toLowerCase()}`,
+  );
+  const pendingUrl = cache.getEntryIfFresh(
+    pendingKey,
+    SEED_HEALTH_TTL_MS,
+  )?.body;
+  let doc: { packages?: SbomPackage[] } | null = null;
+  if (typeof pendingUrl === "string") {
+    const recent =
+      cache.getEntryIfFresh(pendingKey, SBOM_REPORT_PENDING_MS) !== null;
+    try {
+      doc = await fetchSbomReport(
+        octokit,
+        pendingUrl,
+        wait,
+        recent ? SBOM_REPORT_ATTEMPTS : 1,
+      );
+      if (!doc && recent) return [];
+    } catch (error) {
+      rethrowIfFatal(error);
+      // An outage says nothing about the report; try its URL again next run.
+      const status = getHttpStatusCode(error);
+      if (status === undefined || status >= 500) throw error;
+      debug(
+        MODULE,
+        `Pending SBOM report for ${fullName} is gone: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  if (!doc) {
+    let sbomUrl: string | undefined;
+    try {
+      const { data } = await octokit.request(
+        "GET /repos/{owner}/{repo}/dependency-graph/sbom/generate-report",
+        { owner: owner!, repo: repo! },
+      );
+      sbomUrl = (data as { sbom_url?: string }).sbom_url;
+    } catch (error) {
+      const status = getHttpStatusCode(error);
+      // Dependency graph disabled (403) or unavailable (404): remember "none".
+      // Only this call says so; the same status from the download does not.
+      if ((status !== 403 && status !== 404) || isRateLimitError(error)) {
+        throw error;
+      }
+      debug(MODULE, `No SBOM for ${fullName}: ${errorMessage(error)}`);
+      cache.set(key, "", [], SEED_HEALTH_TTL_MS);
+      return [];
+    }
+    if (sbomUrl) {
+      cache.set(pendingKey, "", sbomUrl, SEED_HEALTH_TTL_MS);
+      doc = await fetchSbomReport(octokit, sbomUrl, wait);
+    }
     if (!doc) {
       debug(MODULE, `SBOM report for ${fullName} not ready; skipping`);
       return [];
     }
-    const packages = doc.packages ?? [];
-    const refs = packages.map((pkg) => {
-      const repo = githubRepoFromSbomPackage(pkg);
-      if (repo) return repo;
-      const npm = npmNameFromSbomPackage(pkg);
-      return npm ? `${NPM_DEP_PREFIX}${npm}` : null;
-    });
-    deps = [...new Set(refs.filter((r): r is string => r !== null))];
-  } catch (error) {
-    const status = getHttpStatusCode(error);
-    // Dependency graph disabled (403) or unavailable (404): remember "none".
-    if ((status !== 403 && status !== 404) || isRateLimitError(error)) {
-      throw error;
-    }
-    debug(MODULE, `No SBOM for ${fullName}: ${errorMessage(error)}`);
   }
-  cache.set(key, "", deps);
+
+  const refs = (doc.packages ?? []).map((pkg) => {
+    const repo = githubRepoFromSbomPackage(pkg);
+    if (repo) return repo;
+    const npm = npmNameFromSbomPackage(pkg);
+    return npm ? `${NPM_DEP_PREFIX}${npm}` : null;
+  });
+  const deps = [...new Set(refs.filter((r): r is string => r !== null))];
+  cache.set(key, "", deps, SEED_HEALTH_TTL_MS);
   return deps;
 }
 
@@ -530,7 +600,7 @@ export async function fetchDependencySeedRepos(
   minStars: number,
   cache?: HttpCache,
   wait: (ms: number) => Promise<void> = sleep,
-): Promise<string[]> {
+): Promise<SeedRepos> {
   let sources: string[];
   try {
     const { data } = await octokit.repos.listForAuthenticatedUser({
@@ -541,8 +611,13 @@ export async function fetchDependencySeedRepos(
     });
     sources = data.filter((r) => !r.archived).map((r) => r.full_name);
   } catch (error) {
-    stopsSeedWalk(error, "listing own repos for dependency seeds");
-    return [];
+    return {
+      repos: [],
+      rateLimitHit: stopsSeedWalk(
+        error,
+        "listing own repos for dependency seeds",
+      ),
+    };
   }
 
   const skip = new Set([...exclude, ...sources.map((s) => s.toLowerCase())]);
@@ -571,11 +646,14 @@ export async function fetchDependencySeedRepos(
         }
       }
     } catch (error) {
-      if (stopsSeedWalk(error, `reading SBOM of ${source}`)) return [];
+      if (stopsSeedWalk(error, `reading SBOM of ${source}`)) {
+        return { repos: [], rateLimitHit: true };
+      }
     }
   }
 
   const seeds: string[] = [];
+  let rateLimitHit = false;
   // Bound repo lookups too: most dependencies fail the gate or star floor.
   for (const dep of [...candidates.values()].slice(0, SEED_MAX_DEP_SEEDS * 3)) {
     if (seeds.length >= SEED_MAX_DEP_SEEDS) break;
@@ -599,10 +677,13 @@ export async function fetchDependencySeedRepos(
       }
       seeds.push(r.full_name);
     } catch (error) {
-      if (stopsSeedWalk(error, `dependency seed ${dep}`)) break;
+      if (stopsSeedWalk(error, `dependency seed ${dep}`)) {
+        rateLimitHit = true;
+        break;
+      }
     }
   }
-  return seeds;
+  return { repos: seeds, rateLimitHit };
 }
 
 interface ActivityRepo {
@@ -624,8 +705,9 @@ export async function fetchActivitySeedRepos(
   minStars: number,
   tracker: SearchBudgetTracker,
   cache: HttpCache = getHttpCache(),
-): Promise<string[]> {
+): Promise<SeedRepos> {
   const seeds: string[] = [];
+  let rateLimitHit = false;
   const seen = new Set(exclude);
   const langs = [...new Set(languages.map((l) => l.toLowerCase()))].filter(
     (l) => l && l !== "any",
@@ -650,7 +732,7 @@ export async function fetchActivitySeedRepos(
         await tracker.waitForBudget();
         try {
           const { data } = await octokit.search.repos({
-            q: `language:"${lang}" stars:>=${minStars} pushed:>=${pushed} archived:false fork:false is:public`,
+            q: `${languageQualifier(lang)} stars:>=${minStars} pushed:>=${pushed} archived:false fork:false is:public`,
             sort: "updated",
             order: "desc",
             per_page: 20,
@@ -662,7 +744,10 @@ export async function fetchActivitySeedRepos(
           tracker.recordCall();
         }
       } catch (error) {
-        if (stopsSeedWalk(error, `activity search for ${lang}`)) break;
+        if (stopsSeedWalk(error, `activity search for ${lang}`)) {
+          rateLimitHit = true;
+          break;
+        }
         continue;
       }
       cache.set(key, "", repos);
@@ -688,7 +773,7 @@ export async function fetchActivitySeedRepos(
         }
       } catch (error) {
         if (stopsSeedWalk(error, `activity seed ${r.full_name}`)) {
-          return seeds;
+          return { repos: seeds, rateLimitHit: true };
         }
         continue;
       }
@@ -696,5 +781,5 @@ export async function fetchActivitySeedRepos(
       kept++;
     }
   }
-  return seeds;
+  return { repos: seeds, rateLimitHit };
 }

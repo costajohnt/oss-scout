@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createScout, OssScout, toGistOctokit } from "./scout.js";
 import { GistStateStore, mergeStates } from "./core/gist-state-store.js";
 import type { BootstrapResult } from "./core/gist-state-store.js";
@@ -29,9 +29,11 @@ vi.mock("./core/local-state.js", async (importOriginal) => {
   return {
     ...actual,
     loadLocalState: vi.fn(() => localStateStore.current),
+    readLocalState: vi.fn(() => localStateStore.current),
     saveLocalState: vi.fn((s: unknown) => {
       localStateStore.current = s;
     }),
+    withStateLock: vi.fn((fn: () => unknown) => fn()),
   };
 });
 
@@ -39,12 +41,16 @@ vi.mock("./core/local-state.js", async (importOriginal) => {
 // (search/features/vetList) never touch the real ~/.oss-scout/cache in tests.
 vi.mock("./core/http-cache.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./core/http-cache.js")>();
+  const setAt = new Map<string, number>();
   return {
     ...actual,
     getHttpCache: () =>
-      ({ evictStale: () => 0 }) as unknown as ReturnType<
-        typeof actual.getHttpCache
-      >,
+      ({
+        evictStale: () => 0,
+        set: (key: string) => setAt.set(key, Date.now()),
+        getEntryIfFresh: (key: string, maxAgeMs: number) =>
+          Date.now() - (setAt.get(key) ?? -Infinity) <= maxAgeMs ? {} : null,
+      }) as unknown as ReturnType<typeof actual.getHttpCache>,
   };
 });
 
@@ -146,6 +152,79 @@ describe("createScout", () => {
     const saved = localStateStore.current as ScoutState;
     expect(saved.openPRs.find((p) => p.url === url)).toBeUndefined();
     expect(saved.mergedPRs.find((p) => p.url === url)).toBeDefined();
+  });
+
+  describe("reloadLocal (#440)", () => {
+    const fromCli = () =>
+      ScoutStateSchema.parse({
+        version: 1,
+        preferences: { minStars: 777 },
+        preferencesUpdatedAt: "2026-06-02T00:00:00.000Z",
+      });
+
+    it("picks up a setting another process saved", async () => {
+      const scout = await createScout({ githubToken: "t" });
+      localStateStore.current = fromCli();
+      scout.reloadLocal();
+      expect(scout.getPreferences().minStars).toBe(777);
+      expect(scout.isDirty()).toBe(false);
+    });
+
+    it("keeps changes that are not saved yet", async () => {
+      const scout = await createScout({ githubToken: "t" });
+      scout.updatePreferences({ languages: ["go"] });
+      scout.skipIssue("https://github.com/o/r/issues/1");
+      localStateStore.current = fromCli();
+
+      scout.reloadLocal();
+
+      expect(scout.getPreferences()).toMatchObject({
+        minStars: 777,
+        languages: ["go"],
+      });
+      expect(scout.getSkippedIssues()).toHaveLength(1);
+      expect(scout.isDirty()).toBe(true);
+    });
+
+    it("keeps the loaded state when the file is gone or unreadable", async () => {
+      localStateStore.current = fromCli();
+      const scout = await createScout({ githubToken: "t" });
+      const { readLocalState } = await import("./core/local-state.js");
+      vi.mocked(readLocalState).mockReturnValueOnce(null);
+      scout.reloadLocal();
+      vi.mocked(readLocalState).mockImplementationOnce(() => {
+        throw new Error("EACCES");
+      });
+      scout.reloadLocal();
+      expect(scout.getPreferences().minStars).toBe(777);
+    });
+
+    it("leaves a caller-owned state alone", async () => {
+      const scout = await createScout({
+        githubToken: "t",
+        persistence: "provided",
+        initialState: makeState(),
+      });
+      localStateStore.current = fromCli();
+      scout.reloadLocal();
+      expect(scout.getPreferences().minStars).toBe(50);
+    });
+  });
+
+  it("withLocalLock locks state.json only in local mode", async () => {
+    const { withStateLock } = await import("./core/local-state.js");
+    vi.mocked(withStateLock).mockClear();
+    const provided = await createScout({
+      githubToken: "t",
+      persistence: "provided",
+      initialState: makeState(),
+    });
+    expect(provided.withLocalLock(() => 1)).toBe(1);
+    expect(withStateLock).not.toHaveBeenCalled();
+
+    const local = await createScout({ githubToken: "t" });
+    expect(local.withLocalLock(() => 2)).toBe(2);
+    expect(withStateLock).toHaveBeenCalledOnce();
   });
 
   it("creates instance with provided state", async () => {
@@ -710,6 +789,386 @@ describe("OssScout", () => {
     });
   });
 
+  describe("a vetter skip meets a later decision (#407)", () => {
+    const url = "https://github.com/o/r/issues/1";
+
+    function candidate(recommendation: "approve" | "skip"): IssueCandidate {
+      return {
+        issue: { url, repo: "o/r", number: 1, title: "t", labels: [] },
+        recommendation,
+        reasonsToSkip: [],
+        reasonsToApprove: [],
+        viabilityScore: 70,
+        searchPriority: "normal",
+      } as unknown as IssueCandidate;
+    }
+
+    function vetterSkip(overrides: Record<string, unknown> = {}) {
+      return {
+        url,
+        repo: "o/r",
+        number: 1,
+        title: "t",
+        skippedAt: "2026-06-01T00:00:00.000Z",
+        permanent: false,
+        reason: "Has existing PR",
+        ...overrides,
+      };
+    }
+
+    it.each([
+      ["temporary", {}],
+      [
+        "permanent, let through again under complexIssues warm",
+        { permanent: true, reason: "Linked PR already merged" },
+      ],
+    ])(
+      "a result vetted as good replaces its %s skip, also after a merge",
+      (_label, overrides) => {
+        const before = makeState({ skippedIssues: [vetterSkip(overrides)] });
+        const scout = new OssScout("t", structuredClone(before));
+
+        scout.saveResults([candidate("approve")]);
+
+        for (const state of [
+          scout.getState(),
+          mergeStates(scout.getState(), before),
+          mergeStates(before, scout.getState()),
+        ]) {
+          expect(state.skippedIssues).toEqual([]);
+          expect(state.savedResults.map((r) => r.issueUrl)).toEqual([url]);
+        }
+      },
+    );
+
+    it("does not save a manually skipped issue", () => {
+      const scout = new OssScout("t", makeState());
+      scout.skipIssue(url);
+      scout.saveResults([candidate("approve")]);
+      expect(scout.getSavedResults()).toEqual([]);
+      expect(scout.getSkippedIssues()).toHaveLength(1);
+    });
+
+    it("a manual skip made while the search ran survives its result", () => {
+      vi.useFakeTimers();
+      try {
+        const before = makeState({ skippedIssues: [vetterSkip()] });
+        const user = new OssScout("t", structuredClone(before));
+        const search = new OssScout("t", structuredClone(before));
+        vi.setSystemTime(new Date("2026-06-02T00:00:00Z"));
+        user.skipIssue(url);
+        vi.setSystemTime(new Date("2026-06-03T00:00:00Z"));
+        search.saveResults([candidate("approve")]);
+
+        for (const merged of [
+          mergeStates(search.getState(), user.getState()),
+          mergeStates(user.getState(), search.getState()),
+        ]) {
+          expect(merged.skippedIssues).toMatchObject([
+            { url, permanent: true },
+          ]);
+          expect(merged.savedResults).toEqual([]);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ["temporary", {}],
+      ["permanent", { permanent: true, reason: "Linked PR already merged" }],
+    ])("skipping by hand takes over a %s vetter skip", (_label, overrides) => {
+      const before = makeState({ skippedIssues: [vetterSkip(overrides)] });
+      const scout = new OssScout("t", structuredClone(before));
+
+      expect(scout.skipIssue(url, { title: "t" })).toBe(true);
+      expect(scout.skipIssue(url)).toBe(false);
+
+      // A reason would let complexIssues "warm" search it again.
+      for (const state of [
+        scout.getState(),
+        mergeStates(before, scout.getState()),
+      ]) {
+        expect(state.skippedIssues).toHaveLength(1);
+        expect(state.skippedIssues[0].permanent).toBe(true);
+        expect(state.skippedIssues[0].reason).toBeUndefined();
+      }
+    });
+  });
+
+  describe("smaller state bugs (#440)", () => {
+    const url = "https://github.com/o/r/issues/1";
+
+    it("saving a result again keeps lastStatus and unknown fields", () => {
+      const saved = {
+        issueUrl: url,
+        repo: "o/r",
+        number: 1,
+        title: "old",
+        labels: [],
+        recommendation: "approve" as const,
+        viabilityScore: 80,
+        searchPriority: "normal" as const,
+        firstSeenAt: "2026-06-01T00:00:00.000Z",
+        lastSeenAt: "2026-06-01T00:00:00.000Z",
+        lastScore: 80,
+        horizon: "quick-win" as const,
+        lastStatus: "still_available" as const,
+        futureField: 1,
+      };
+      const before = makeState({ savedResults: [saved] });
+      const scout = new OssScout("t", structuredClone(before));
+
+      scout.saveResults([
+        {
+          issue: { url, repo: "o/r", number: 1, title: "new", labels: [] },
+          recommendation: "approve",
+          reasonsToSkip: [],
+          viabilityScore: 90,
+          searchPriority: "normal",
+        } as unknown as IssueCandidate,
+      ]);
+
+      expect(scout.getSavedResults()).toMatchObject([
+        {
+          title: "new",
+          viabilityScore: 90,
+          firstSeenAt: saved.firstSeenAt,
+          horizon: "quick-win",
+          lastStatus: "still_available",
+          futureField: 1,
+        },
+      ]);
+    });
+
+    it("treats differently-cased URLs as the same skip", () => {
+      const other = "https://github.com/O/R/issues/1";
+      const scout = new OssScout("t", makeState());
+      expect(scout.skipIssue(other)).toBe(true);
+      expect(scout.skipIssue(url)).toBe(false);
+      expect(scout.getSkippedIssues()).toHaveLength(1);
+
+      scout.unskipIssue(url);
+      expect(scout.getSkippedIssues()).toEqual([]);
+      const merged = mergeStates(
+        scout.getState(),
+        makeState({
+          skippedIssues: [
+            {
+              url: other,
+              repo: "O/R",
+              number: 1,
+              title: "",
+              skippedAt: "2026-06-01T00:00:00.000Z",
+              permanent: true,
+            },
+          ],
+        }),
+      );
+      expect(merged.skippedIssues).toEqual([]);
+    });
+
+    it("counts a PR that was closed, reopened and merged only as merged", () => {
+      const pr = {
+        url: "https://github.com/o/r/pull/1",
+        title: "t",
+        repo: "o/r",
+      };
+      const scout = new OssScout("t", makeState());
+      scout.recordClosedPR({ ...pr, closedAt: "2026-06-01T00:00:00Z" });
+      const whileClosed = structuredClone(scout.getState());
+      scout.recordOpenPR({ ...pr, openedAt: "2026-06-02T00:00:00Z" });
+      scout.recordMergedPR({ ...pr, mergedAt: "2026-06-03T00:00:00Z" });
+
+      for (const state of [
+        scout.getState(),
+        mergeStates(scout.getState(), whileClosed),
+        mergeStates(whileClosed, scout.getState()),
+      ]) {
+        expect(state.mergedPRs).toHaveLength(1);
+        expect(state.closedPRs).toEqual([]);
+        expect(state.openPRs).toEqual([]);
+        expect(state.repoScores["o/r"]).toMatchObject({
+          score: 6,
+          mergedPRCount: 1,
+          closedWithoutMergeCount: 0,
+        });
+      }
+    });
+  });
+
+  describe("merging with other machines", () => {
+    const url = "https://github.com/o/r/issues/1";
+    const vetterEntry = {
+      url,
+      repo: "o/r",
+      number: 1,
+      title: "t",
+      skippedAt: "2026-06-01T00:00:00.000Z",
+      permanent: false,
+      reason: "Has existing PR",
+    };
+    const approved = {
+      issue: { url, repo: "o/r", number: 1, title: "t", labels: [] },
+      recommendation: "approve",
+      reasonsToSkip: [],
+      viabilityScore: 70,
+      searchPriority: "normal",
+    } as unknown as IssueCandidate;
+
+    /** The two merge directions. */
+    const both = (a: OssScout, b: OssScout) => [
+      mergeStates(a.getState(), b.getState()),
+      mergeStates(b.getState(), a.getState()),
+    ];
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-06-10T00:00:00.000Z"));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("keeps tracking a PR that was reopened, and notices when it closes again", () => {
+      const pr = {
+        url: "https://github.com/o/r/pull/1",
+        title: "t",
+        repo: "o/r",
+      };
+      const before = makeScout();
+      before.recordClosedPR({ ...pr, closedAt: "2026-06-01T00:00:00Z" });
+      expect(before.getRepoScore("o/r")).toBe(4);
+
+      const scout = new OssScout("t", structuredClone(before.getState()));
+      scout.recordOpenPR({ ...pr, openedAt: "2026-05-01T00:00:00Z" });
+      for (const state of [scout.getState(), ...both(scout, before)]) {
+        expect(state.openPRs.map((p) => p.url)).toEqual([pr.url]);
+        expect(state.closedPRs).toEqual([]);
+        expect(state.repoScores["o/r"]).toMatchObject({
+          score: 5,
+          closedWithoutMergeCount: 0,
+        });
+      }
+
+      // GitHub's clock can be behind ours.
+      const later = new OssScout("t", structuredClone(scout.getState()));
+      later.recordClosedPR({ ...pr, closedAt: "2026-06-09T23:59:00Z" });
+      for (const merged of both(later, scout)) {
+        expect(merged.openPRs).toEqual([]);
+        expect(merged.closedPRs).toHaveLength(1);
+        expect(merged.repoScores["o/r"].closedWithoutMergeCount).toBe(1);
+      }
+    });
+
+    it("dates a result after the deletion of the skip it replaces", () => {
+      // Older binaries apply that deletion to saved results as well.
+      const scout = makeScout({ skippedIssues: [{ ...vetterEntry }] });
+      scout.saveResults([approved]);
+      const { savedResults, tombstones } = scout.getState();
+      expect(tombstones).toMatchObject([{ url, list: "vetter-skips" }]);
+      expect(savedResults[0].lastSeenAt > tombstones[0].removedAt).toBe(true);
+    });
+
+    it("deletes and adds again on a machine whose clock is behind", () => {
+      const ahead = makeScout();
+      ahead.skipIssue(url);
+      vi.setSystemTime(new Date("2026-06-09T00:00:00.000Z"));
+
+      const behind = new OssScout("t", structuredClone(ahead.getState()));
+      behind.unskipIssue(url);
+      for (const merged of both(ahead, behind)) {
+        expect(merged.skippedIssues).toEqual([]);
+      }
+
+      const again = new OssScout("t", structuredClone(behind.getState()));
+      again.skipIssue(url);
+      for (const merged of both(again, behind)) {
+        expect(merged.skippedIssues).toHaveLength(1);
+      }
+
+      again.unskipIssue(url);
+      again.saveResults([approved]);
+      const cleared = new OssScout("t", structuredClone(again.getState()));
+      cleared.clearResults();
+      for (const merged of both(again, cleared)) {
+        expect(merged.savedResults).toEqual([]);
+      }
+    });
+
+    it("skipping by hand again outlives an unskip made in between", () => {
+      const first = makeScout();
+      first.skipIssue(url);
+      const other = new OssScout("t", structuredClone(first.getState()));
+      vi.setSystemTime(new Date("2026-06-11T00:00:00.000Z"));
+      other.unskipIssue(url);
+      vi.setSystemTime(new Date("2026-06-12T00:00:00.000Z"));
+      const saved = new OssScout("t", structuredClone(first.getState()));
+      expect(saved.skipIssue(url)).toBe(false);
+      expect(saved.isDirty()).toBe(true);
+      for (const merged of both(saved, other)) {
+        expect(merged.skippedIssues).toHaveLength(1);
+      }
+    });
+
+    it("a host's skip with a reason is not taken for the vetter's", () => {
+      const scout = makeScout();
+      scout.skipIssue(url, { reason: "not for me" });
+      scout.saveResults([approved]);
+      expect(scout.getSavedResults()).toEqual([]);
+      expect(scout.getSkippedIssues()).toMatchObject([
+        { reason: "not for me", source: "user" },
+      ]);
+
+      const vetted = makeScout();
+      vetted.saveResults([
+        {
+          ...approved,
+          recommendation: "skip",
+          reasonsToSkip: ["Issue is closed"],
+        },
+      ]);
+      expect(vetted.getSkippedIssues()).toMatchObject([
+        { permanent: true, source: "vetter" },
+      ]);
+      vetted.saveResults([approved]);
+      expect(vetted.getSkippedIssues()).toEqual([]);
+      expect(vetted.getSavedResults()).toHaveLength(1);
+    });
+
+    it("an expired temporary skip leaves another machine's permanent one", () => {
+      const here = makeScout({
+        skippedIssues: [
+          { ...vetterEntry, skippedAt: "2026-01-02T00:00:00.000Z" },
+        ],
+      });
+      const there = makeScout({
+        skippedIssues: [
+          {
+            ...vetterEntry,
+            permanent: true,
+            skippedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      });
+      expect(here.cullExpiredSkips()).toBe(1);
+      for (const merged of both(here, there)) {
+        expect(merged.skippedIssues).toMatchObject([{ permanent: true }]);
+      }
+    });
+
+    it("drops expired tombstones without a merge", () => {
+      const scout = makeScout({
+        tombstones: [
+          { url: "old", removedAt: "2026-01-01T00:00:00.000Z", list: "saved" },
+        ],
+      });
+      scout.skipIssue(url);
+      scout.unskipIssue(url);
+      expect(scout.getState().tombstones.map((t) => t.url)).toEqual([url]);
+    });
+  });
+
   describe("setStarredRepos", () => {
     it("updates starred repos with timestamp", () => {
       const scout = makeScout();
@@ -733,6 +1192,19 @@ describe("OssScout", () => {
       const result = await scout.checkpoint();
       expect(result).toBe(true);
     });
+  });
+
+  it("getReposWithClosedPRs lists each rejecting repo once (#431)", () => {
+    const closed = (n: number) => ({
+      url: `https://github.com/org/repo/pull/${n}`,
+      title: "t",
+      closedAt: "2026-01-01T00:00:00Z",
+    });
+    const scout = new OssScout(
+      "test-token",
+      makeState({ closedPRs: [closed(1), closed(2)] }),
+    );
+    expect(scout.getReposWithClosedPRs()).toEqual(["org/repo"]);
   });
 
   describe("getReposWithMergedPRs", () => {
@@ -885,6 +1357,196 @@ describe("OssScout.features", () => {
     );
   });
 
+  it("passes the skip list to feature discovery (#419)", async () => {
+    vi.mocked(discoverFeatures).mockResolvedValue({
+      quickWins: [],
+      biggerBets: [],
+      anchorRepos: [],
+      message: null,
+    });
+    const scout = new OssScout("test-token", makeState());
+    const url = "https://github.com/foo/bar/issues/9";
+    scout.skipIssue(url);
+    await scout.features();
+    expect(vi.mocked(discoverFeatures).mock.lastCall![0].skippedUrls).toEqual(
+      new Set([url]),
+    );
+  });
+
+  it("records when a run started, also when it fails (#419)", async () => {
+    const started = "2026-06-01T10:00:00.000Z";
+    vi.useFakeTimers({ now: new Date(started) });
+    const failLater = async () => {
+      vi.setSystemTime(new Date("2026-06-01T10:05:00Z"));
+      throw new ValidationError("nothing found");
+    };
+    try {
+      vi.mocked(discoverFeatures).mockImplementationOnce(failLater);
+      const features = new OssScout("test-token", makeState());
+      await expect(features.features()).rejects.toThrow("nothing found");
+      expect(features.getState().lastSearchAt).toBe(started);
+      expect(features.isDirty()).toBe(true);
+
+      vi.setSystemTime(new Date(started));
+      const spy = vi
+        .spyOn(IssueDiscovery.prototype, "searchIssues")
+        .mockImplementationOnce(failLater);
+      const search = new OssScout("test-token", makeState());
+      await expect(search.search()).rejects.toThrow("nothing found");
+      expect(search.getState().lastSearchAt).toBe(started);
+      expect(search.isDirty()).toBe(true);
+      spy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("puts issues the vetter ruled out on the skip list (#429)", async () => {
+    vi.mocked(discoverFeatures).mockImplementation(async (opts) => {
+      opts.onSkipped?.({
+        issue: {
+          url: "https://github.com/foo/bar/issues/3",
+          repo: "foo/bar",
+          number: 3,
+          title: "done",
+        },
+        recommendation: "skip",
+        reasonsToSkip: ["Linked PR already merged"],
+      } as never);
+      return {
+        quickWins: [],
+        biggerBets: [],
+        anchorRepos: [],
+        message: null,
+      };
+    });
+    const scout = new OssScout("test-token", makeState());
+    await scout.features();
+    expect(scout.getSkippedIssues()).toMatchObject([
+      { url: "https://github.com/foo/bar/issues/3", permanent: true },
+    ]);
+    expect(scout.getSavedResults()).toEqual([]);
+  });
+
+  it("dates a run and its results after a run from a faster clock", async () => {
+    const ahead = new Date(Date.now() + 3_600_000).toISOString();
+    vi.mocked(discoverFeatures).mockRejectedValueOnce(new Error("x"));
+    const scout = new OssScout(
+      "test-token",
+      makeState({ lastSearchAt: ahead }),
+    );
+    await expect(scout.features()).rejects.toThrow("x");
+    scout.saveResults([
+      {
+        issue: {
+          url: "https://github.com/foo/bar/issues/1",
+          repo: "foo/bar",
+          number: 1,
+          title: "t",
+          labels: [],
+        },
+        recommendation: "approve",
+        viabilityScore: 1,
+        searchPriority: "normal",
+      } as never,
+    ]);
+    // `results --new-only` shows results first seen since the last run.
+    const { lastSearchAt } = scout.getState();
+    expect(lastSearchAt! > ahead).toBe(true);
+    expect(scout.getSavedResults()[0].firstSeenAt >= lastSearchAt!).toBe(true);
+  });
+
+  it("complexIssues warm: retries only transient vetter skips, once a day", async () => {
+    const TRANSIENT = "https://github.com/foo/bar/issues/41";
+    const PERMANENT = "https://github.com/foo/bar/issues/42";
+    const BY_HOST = "https://github.com/foo/bar/issues/43";
+    const skip = (url: string, reason: string, permanent: boolean) => ({
+      url,
+      repo: "foo/bar",
+      number: 1,
+      title: "t",
+      skippedAt: new Date().toISOString(),
+      reason,
+      permanent,
+    });
+    const seen: ReadonlySet<string>[] = [];
+    vi.mocked(discoverFeatures).mockImplementation(async (opts) => {
+      seen.push(opts.skippedUrls!);
+      if (!opts.skippedUrls!.has(TRANSIENT)) {
+        opts.onSkipped?.({
+          issue: { url: TRANSIENT, repo: "foo/bar", number: 1, title: "t" },
+          recommendation: "skip",
+          reasonsToSkip: ["Has existing PR"],
+        } as never);
+      }
+      return { quickWins: [], biggerBets: [], anchorRepos: [], message: null };
+    });
+    const scout = new OssScout(
+      "test-token",
+      makeState({
+        preferences: { complexIssues: "warm" } as never,
+        mergedPRs: [
+          {
+            url: "https://github.com/foo/bar/pull/9",
+            title: "merged",
+            mergedAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        skippedIssues: [
+          skip(TRANSIENT, "Has existing PR", false),
+          skip(PERMANENT, "Linked PR already merged", true),
+          // Reads like the vetter's, but is someone's own decision.
+          { ...skip(BY_HOST, "Has existing PR", false), source: "user" },
+        ],
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await scout.features();
+      await scout.features();
+      vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000);
+      await scout.features();
+      await scout.features();
+    } finally {
+      vi.useRealTimers();
+    }
+    const retried = [PERMANENT, BY_HOST];
+    const remembered = [TRANSIENT, PERMANENT, BY_HOST];
+    expect(seen.map((s) => [...s].sort())).toEqual([
+      retried,
+      remembered,
+      retried,
+      remembered,
+    ]);
+  });
+
+  it("does not write CONTRIBUTING.md text to state (#412)", () => {
+    const vettingResult = {
+      contributionGuidelines: { rawContent: "CONTRIBUTING TEXT" },
+    };
+    const candidate = (n: number, recommendation: string) =>
+      ({
+        issue: {
+          url: `https://github.com/foo/bar/issues/${n}`,
+          repo: "foo/bar",
+          number: n,
+          title: "t",
+          labels: [],
+          vettingResult,
+        },
+        vettingResult,
+        recommendation,
+        reasonsToSkip: [],
+        viabilityScore: 80,
+        searchPriority: "normal",
+      }) as never;
+    const scout = new OssScout("test-token", makeState());
+    scout.saveResults([candidate(1, "approve"), candidate(2, "skip")]);
+    expect(scout.getSavedResults()).toHaveLength(1);
+    expect(scout.getSkippedIssues()).toHaveLength(1);
+    expect(JSON.stringify(scout.getState())).not.toContain("CONTRIBUTING TEXT");
+  });
+
   it("per-call overrides take precedence over preferences", async () => {
     vi.mocked(discoverFeatures).mockResolvedValue({
       quickWins: [],
@@ -1020,6 +1682,32 @@ describe("createScout gist mode (#162)", () => {
     expect(scout.getState().gistId).toBe("boot-gist");
   });
 
+  it("never takes persistence from the gist", async () => {
+    localStateStore.current = ScoutStateSchema.parse({
+      version: 1,
+      preferences: { persistence: "gist" },
+    });
+    const at = "2026-06-05T00:00:00.000Z";
+    stubBootstrap({
+      gistId: "g",
+      state: ScoutStateSchema.parse({
+        version: 1,
+        preferences: { minStars: 7 },
+        preferencesUpdatedAt: at,
+        preferenceTimestamps: {
+          asOf: at,
+          keys: { persistence: at, minStars: at },
+        },
+      }),
+      created: false,
+    });
+    const scout = await createScout({ githubToken: "t", persistence: "gist" });
+    expect(scout.getPreferences()).toMatchObject({
+      persistence: "gist",
+      minStars: 7,
+    });
+  });
+
   it("config.gistId overrides the bootstrapped gistId", async () => {
     stubBootstrap({
       gistId: "boot-gist",
@@ -1121,10 +1809,13 @@ describe("toGistOctokit adapter (#162)", () => {
   });
 
   it("create returns the id and throws without one", async () => {
-    const ok = toGistOctokit(
-      fakeOctokit({ create: async () => ({ data: { id: "new" } }) }),
-    );
+    const create = vi.fn(async () => ({ data: { id: "new" } }));
+    const ok = toGistOctokit(fakeOctokit({ create }));
     expect((await ok.gists.create({ files: {} })).data.id).toBe("new");
+    // A resend after a lost reply would leave a second gist (#450).
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ request: { retries: 0 } }),
+    );
 
     const bad = toGistOctokit(
       fakeOctokit({ create: async () => ({ data: { id: undefined } }) }),
@@ -1592,6 +2283,30 @@ describe("OssScout.search language rotation cursor (#249 follow-up)", () => {
     expect(rotation.maintainedOffset).toBe(1);
     expect(rotation.languageOffset).toBe(2);
     expect(rotation.lastRotatedAt).toBeDefined();
+  });
+
+  it("keeps the maintained cursors when that phase could not read its windows (#414)", async () => {
+    const scout = makeRotationScout({ languageOffset: 0 });
+    let read = { starred: false, seedOrgs: false };
+    vi.spyOn(IssueDiscovery.prototype, "searchIssues").mockImplementation(
+      async function (this: IssueDiscovery) {
+        this.maintainedWindowsRead = read;
+        return { candidates: [], strategiesUsed: ["maintained"] };
+      },
+    );
+
+    await scout.search();
+    expect(scout.getState().searchRotation).toMatchObject({
+      maintainedOffset: 0,
+      seedOrgOffset: 0,
+    });
+
+    read = { starred: true, seedOrgs: true };
+    await scout.search();
+    expect(scout.getState().searchRotation).toMatchObject({
+      maintainedOffset: 1,
+      seedOrgOffset: 1,
+    });
   });
 
   it("passes the round-robin strategy cursor to searchIssues (#336)", async () => {
