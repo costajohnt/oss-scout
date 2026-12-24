@@ -30,8 +30,10 @@ jobs:
           manifest-file: .release-please-manifest.json
 
       # A push made with GITHUB_TOKEN starts no workflows, so the release PR
-      # would never get its required checks (#423). workflow_dispatch is the
-      # documented exception, and needs no long-lived token.
+      # shows no CI result (#423). workflow_dispatch is the documented exception,
+      # and needs no long-lived token. It is an early signal only: GitHub still
+      # listed the 1.15.0 release PR as blocked after it passed. Before merging,
+      # approve the held "CI" run of the PR (conclusion action_required).
       - name: Run CI on the release PR
         if: steps.release.outputs.prs_created == 'true'
         # The publish jobs need this job, and a release is not repeated.
