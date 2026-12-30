@@ -102,13 +102,13 @@ Plugin (repo root):
 ```bash
 pnpm install              # Install all workspace dependencies
 pnpm -r build             # Build both packages (required before mcp-server tests)
-pnpm test                 # Run all tests (~1,100 tests across ~58 files)
+pnpm test                 # Run all tests
 pnpm run bundle           # Rebuild CLI bundle
 pnpm run lint             # ESLint
 pnpm run format:check     # Prettier check
 pnpm run eval:vet         # Score the vetter against historical outcomes
-pnpm start -- search 5    # Run CLI via tsx (dev mode)
-pnpm start -- search 5 --json --strategy starred  # Test specific strategy
+pnpm start search 5    # Run CLI via tsx (dev mode)
+pnpm start search 5 --json --strategy starred  # Test specific strategy
 ```
 
 ## Git Workflow
