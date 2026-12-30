@@ -117,6 +117,19 @@ function pickFrom<T extends string, C extends T[] | undefined>(
 /** Answer that empties a list or text preference; Enter keeps it (#406). */
 const CLEAR_WORD = "none";
 
+/** Parse a whole-number minimum-stars answer; keep `current` on empty or invalid input. */
+function parseMinStars(input: string, current: number): number {
+  const trimmed = input.trim();
+  if (!trimmed) return current;
+  if (!/^-?\d+$/.test(trimmed)) {
+    console.error(
+      `  (ignoring invalid minimum stars "${trimmed}" — expected a whole number)`,
+    );
+    return current;
+  }
+  return Math.max(0, Number(trimmed));
+}
+
 /** What the prompts offer when nothing is configured yet. */
 function firstRunPreferences(): ScoutPreferences {
   return ScoutPreferencesSchema.parse({ scope: [...ALL_SCOPES] });
@@ -236,10 +249,7 @@ export async function runSetup(
       rl,
       `Minimum repo stars [${current.minStars}]: `,
     );
-    const minStarsParsed = parseInt(minStarsInput, 10);
-    const minStars = Number.isNaN(minStarsParsed)
-      ? current.minStars
-      : Math.max(0, minStarsParsed);
+    const minStars = parseMinStars(minStarsInput, current.minStars);
 
     // Project categories
     const categoriesInput = await ask(

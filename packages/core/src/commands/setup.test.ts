@@ -155,6 +155,39 @@ describe("runSetup", () => {
 
     expect(prefs.projectCategories).toEqual(["devtools"]);
   });
+
+  it("accepts whole numbers for minStars, floors -5 to 0, and ignores non-numeric input with a warning (#465)", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const current = ScoutPreferencesSchema.parse({ minStars: 50 });
+    try {
+      const runWith = (val: string) =>
+        runSetup({
+          rl: mockReadline(["", "", "", "", val]),
+          detectUsername: async () => "alice",
+          current,
+        });
+
+      expect((await runWith("")).minStars).toBe(50);
+      expect((await runWith("100")).minStars).toBe(100);
+      expect((await runWith("-5")).minStars).toBe(0);
+      expect(
+        errSpy.mock.calls.some((c) => String(c[0]).includes("ignoring")),
+      ).toBe(false);
+
+      expect((await runWith("1,000")).minStars).toBe(50);
+      expect(
+        errSpy.mock.calls.some((c) => String(c[0]).includes("ignoring")),
+      ).toBe(true);
+
+      errSpy.mockClear();
+      expect((await runWith("100abc")).minStars).toBe(50);
+      expect(
+        errSpy.mock.calls.some((c) => String(c[0]).includes("ignoring")),
+      ).toBe(true);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
 });
 
 describe("non-interactive safety (#131)", () => {
