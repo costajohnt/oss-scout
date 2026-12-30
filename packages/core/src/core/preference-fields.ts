@@ -246,5 +246,12 @@ export function applyPreferenceField(
     }
   }
 
-  return ScoutPreferencesSchema.parse(prefs);
+  const parsed = ScoutPreferencesSchema.safeParse(prefs);
+  if (!parsed.success) {
+    const first = parsed.error.issues[0];
+    throw new ValidationError(
+      `Invalid value for "${key}": "${value}"${first ? ` (${first.message})` : ""}`,
+    );
+  }
+  return parsed.data;
 }
