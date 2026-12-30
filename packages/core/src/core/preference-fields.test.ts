@@ -6,6 +6,7 @@ import {
   PREFERENCE_KEYS,
 } from "./preference-fields.js";
 import { ScoutPreferencesSchema } from "./schemas.js";
+import { ValidationError } from "./errors.js";
 
 const defaults = ScoutPreferencesSchema.parse({});
 
@@ -167,6 +168,24 @@ describe("preference-fields", () => {
           applyPreferenceField(defaults, "diversityRatio", "0.75")
             .diversityRatio,
         ).toBe(0.75);
+      });
+
+      it("throws ValidationError without raw JSON for out-of-range numbers (#463)", () => {
+        for (const [key, val] of [
+          ["diversityRatio", "5"],
+          ["featuresAnchorThreshold", "0"],
+        ] as const) {
+          let caught: unknown;
+          try {
+            applyPreferenceField(defaults, key, val);
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(ValidationError);
+          const msg = (caught as Error).message;
+          expect(msg).toContain(key);
+          expect(msg).not.toContain("{");
+        }
       });
     });
   });
