@@ -2,26 +2,38 @@
 
 Thanks for considering a contribution! This document covers the basics.
 
+## Finding something to work on
+
+- [`good first issue`](https://github.com/costajohnt/oss-scout/labels/good%20first%20issue): small, with the
+  file, the cause and the expected result written down.
+- [`help wanted`](https://github.com/costajohnt/oss-scout/labels/help%20wanted): larger, or needs some digging.
+
+Comment on the issue before you start, so two people don't do the same work. If part of it is unclear, ask
+there. For something larger that has no issue yet, open one first.
+
 ## Prerequisites
 
-- Node.js 20+
-- pnpm 10+
+- Node.js 22.13+ (the published package also runs on 20; the linter needs a newer version)
+- pnpm 10+ (`corepack enable`, or `npm install -g pnpm@10.27.0`)
 - GitHub CLI (`gh auth login`)
 
 ## Setup
 
+Fork the repository, then:
+
 ```bash
-git clone https://github.com/costajohnt/oss-scout.git
+git clone https://github.com/YOUR_USERNAME/oss-scout.git
 cd oss-scout
 pnpm install
+pnpm run build    # the MCP server's tests and the type check need it
 pnpm test
 ```
 
 ## Development
 
 ```bash
-pnpm start -- search 5          # Run CLI via tsx (dev mode)
-pnpm start -- search 5 --json   # Test JSON output
+pnpm start search 5             # Run CLI via tsx (dev mode)
+pnpm start search 5 --json      # Test JSON output
 pnpm run typecheck               # Type check
 pnpm run lint                    # ESLint
 pnpm run format                  # Prettier
@@ -35,11 +47,15 @@ pnpm run bundle                  # Build CLI bundle
 git checkout main && git pull
 git checkout -b feature/your-description   # or fix/, chore/
 # make changes
-pnpm test && pnpm run lint && pnpm run format:check
+pnpm test && pnpm run lint && pnpm run format:check && pnpm run typecheck
 git commit -m "feat: description"          # conventional commits
 git push -u origin feature/your-description
 gh pr create
 ```
+
+The title of the pull request has to be a conventional commit too, such as `fix(search): keep partial results`.
+CI checks it, and the release notes are built from it. On your first pull request CI waits until a maintainer
+approves the run.
 
 ## Commit Messages
 
