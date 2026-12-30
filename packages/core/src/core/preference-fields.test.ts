@@ -51,6 +51,29 @@ describe("preference-fields", () => {
       expect(removed.excludeRepos).toEqual(["c/d"]);
     });
 
+    it("compares array entries case-insensitively while keeping stored spelling", () => {
+      const removed = applyPreferenceField(
+        { ...defaults, excludeRepos: ["Foo/Bar"] },
+        "excludeRepos",
+        "-foo/bar",
+      );
+      expect(removed.excludeRepos).toEqual([]);
+
+      const unchanged = applyPreferenceField(
+        { ...defaults, excludeRepos: ["Foo/Bar"] },
+        "excludeRepos",
+        "+foo/bar",
+      );
+      expect(unchanged.excludeRepos).toEqual(["Foo/Bar"]);
+
+      const added = applyPreferenceField(
+        { ...defaults, excludeRepos: ["Foo/Bar"] },
+        "excludeRepos",
+        "+Baz/Qux,foo/bar",
+      );
+      expect(added.excludeRepos).toEqual(["Foo/Bar", "Baz/Qux"]);
+    });
+
     it("keeps the scope empty-array-means-all special case", () => {
       const cleared = applyPreferenceField(
         { ...defaults, scope: ["beginner"] },

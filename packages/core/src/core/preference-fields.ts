@@ -146,14 +146,21 @@ export function updateArray(current: string[], value: string): string[] {
   if (value.startsWith("+")) {
     const toAdd = parseArrayValue(value.slice(1));
     const merged = [...current];
+    const seen = new Set(merged.map((item) => item.toLowerCase()));
     for (const item of toAdd) {
-      if (!merged.includes(item)) merged.push(item);
+      const key = item.toLowerCase();
+      if (!seen.has(key)) {
+        merged.push(item);
+        seen.add(key);
+      }
     }
     return merged;
   }
   if (value.startsWith("-")) {
-    const toRemove = new Set(parseArrayValue(value.slice(1)));
-    return current.filter((item) => !toRemove.has(item));
+    const toRemove = new Set(
+      parseArrayValue(value.slice(1)).map((item) => item.toLowerCase()),
+    );
+    return current.filter((item) => !toRemove.has(item.toLowerCase()));
   }
   return parseArrayValue(value);
 }
