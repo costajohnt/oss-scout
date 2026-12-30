@@ -85,6 +85,27 @@ describe("config command", () => {
       expect(output).toMatch(/complexIssues: +warm/);
       expect(output).toMatch(/scope: +\(all\)/);
     });
+
+    it("formats millisecond delays as exact seconds without rounding (#464)", () => {
+      const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        writeState(
+          makeState({ interPhaseDelayMs: 400, broadPhaseDelayMs: 1500 }),
+        );
+        runConfigShow();
+        let output = consoleSpy.mock.calls.map((c) => c[0]).join("\n");
+        expect(output).toContain("400ms (0.4s)");
+        expect(output).toContain("1500ms (1.5s)");
+
+        consoleSpy.mockClear();
+        writeState(makeState({ interPhaseDelayMs: 15000 }));
+        runConfigShow();
+        output = consoleSpy.mock.calls.map((c) => c[0]).join("\n");
+        expect(output).toContain("15000ms (15s)");
+      } finally {
+        consoleSpy.mockRestore();
+      }
+    });
   });
 
   describe("getConfigData", () => {

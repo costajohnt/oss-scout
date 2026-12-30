@@ -34,7 +34,7 @@ function formatPreference(key: string, value: unknown): string {
     return UNSET_LABELS[key] ?? "(not set)";
   }
   if (key.endsWith("Ms") && typeof value === "number") {
-    return `${value}ms (${(value / 1000).toFixed(0)}s)`;
+    return `${value}ms (${value / 1000}s)`;
   }
   return String(value);
 }
