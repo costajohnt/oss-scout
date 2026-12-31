@@ -61,6 +61,16 @@ export const FIELD_CONFIGS: Record<string, FieldConfig> = {
   featuresSplitRatio: { type: "float" },
 };
 
+/** Array preferences whose entries are GitHub repositories. */
+const REPO_LIST_KEYS: ReadonlySet<string> = new Set([
+  "excludeRepos",
+  "avoidRepos",
+  "preferRepos",
+  "aiPolicyBlocklist",
+]);
+
+const REPO_NAME_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
 /**
  * Every configurable preference key, derived from the schema so a new
  * preference can't be silently left unconfigurable. `assertFieldConfigsCover`
@@ -166,6 +176,19 @@ export function updateArray(current: string[], value: string): string[] {
 }
 
 /**
+ * Reject repo-list entries that aren't `owner/repo`, since they would never
+ * match a repo (#473).
+ */
+export function assertRepoNames(key: string, entries: string[]): void {
+  const invalid = entries.filter((entry) => !REPO_NAME_PATTERN.test(entry));
+  if (invalid.length > 0) {
+    throw new ValidationError(
+      `Invalid value(s) for "${key}": ${invalid.map((entry) => `"${entry}"`).join(", ")}. Expected format: owner/repo (e.g. facebook/react)`,
+    );
+  }
+}
+
+/**
  * Apply a single key/value update to a preferences object and return the
  * fully validated result. The raw string `value` is the form both the CLI and
  * the MCP tool receive; arrays accept comma-separated values and the +add /
@@ -210,6 +233,10 @@ export function applyPreferenceField(
       break;
 
     case "array": {
+      // Removals are not checked, so a bad entry saved earlier can be taken out.
+      if (REPO_LIST_KEYS.has(key) && !value.startsWith("-")) {
+        assertRepoNames(key, parseArrayValue(value.replace(/^\+/, "")));
+      }
       const current = (prefs[key] as string[] | undefined) ?? [];
       prefs[key] = updateArray(current, value);
       break;
