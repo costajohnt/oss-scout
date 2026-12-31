@@ -136,10 +136,15 @@ export function renderFeatures(
 export const RESULTS_EMPTY_MESSAGE =
   "\nNo saved results. Run `oss-scout search` to find issues.\n";
 
+/** Printed instead when `--since` or `--new-only` left nothing to show. */
+export const RESULTS_NO_MATCH_MESSAGE =
+  "\nNo saved results match the filter.\n";
+
 /**
  * Render the human-readable `results` table: the "Saved results" header and a
  * Score / Repo / Issue / Recommendation / Title row per saved candidate.
- * Callers handle the empty state (RESULTS_EMPTY_MESSAGE) separately.
+ * Callers handle the empty state (RESULTS_EMPTY_MESSAGE or
+ * RESULTS_NO_MATCH_MESSAGE) separately.
  */
 export function renderResults(results: SavedCandidate[]): string {
   const lines: string[] = [];

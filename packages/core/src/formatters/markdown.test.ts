@@ -24,6 +24,12 @@ describe("formatResultsMarkdown (#170)", () => {
     expect(formatResultsMarkdown([])).toBe("_No saved results._");
   });
 
+  it("says nothing matched when a filter left the list empty (#474)", () => {
+    expect(formatResultsMarkdown([], { filtered: true })).toBe(
+      "_No saved results match the filter._",
+    );
+  });
+
   it("renders a header, divider, and one row per result, sorted by score", () => {
     const md = formatResultsMarkdown([
       candidate({ number: 1, viabilityScore: 40 }),
