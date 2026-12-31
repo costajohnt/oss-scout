@@ -85,6 +85,17 @@ export const SORTED_PREFERENCE_KEYS: readonly string[] = [
   ...PREFERENCE_KEYS,
 ].sort();
 
+/** The field config of a preference. Throws ValidationError on an unknown key. */
+export function getFieldConfig(key: string): FieldConfig {
+  // hasOwn: "__proto__" and "toString" are not preferences (#453).
+  if (!Object.hasOwn(FIELD_CONFIGS, key)) {
+    throw new ValidationError(
+      `Unknown config key: "${key}". Valid keys: ${SORTED_PREFERENCE_KEYS.join(", ")}`,
+    );
+  }
+  return FIELD_CONFIGS[key];
+}
+
 /**
  * Throw if any schema preference lacks a FIELD_CONFIG entry. Called from a
  * test so adding a preference to the schema without teaching config-set how to
@@ -199,16 +210,7 @@ export function applyPreferenceField(
   key: string,
   value: string,
 ): ScoutPreferences {
-  // hasOwn: "__proto__" and "toString" are not preferences (#453).
-  const field = Object.hasOwn(FIELD_CONFIGS, key)
-    ? FIELD_CONFIGS[key]
-    : undefined;
-  if (!field) {
-    throw new ValidationError(
-      `Unknown config key: "${key}". Valid keys: ${SORTED_PREFERENCE_KEYS.join(", ")}`,
-    );
-  }
-
+  const field = getFieldConfig(key);
   const prefs = { ...preferences } as Record<string, unknown>;
 
   switch (field.type) {

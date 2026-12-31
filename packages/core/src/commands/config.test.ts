@@ -4,9 +4,11 @@ import * as path from "path";
 import * as os from "os";
 import {
   runConfigShow,
+  runConfigShowKey,
   runConfigSet,
   runConfigReset,
   getConfigData,
+  getConfigValue,
 } from "./config.js";
 import { PREFERENCE_KEYS } from "../core/preference-fields.js";
 import { ScoutPreferencesSchema, ScoutStateSchema } from "../core/schemas.js";
@@ -106,6 +108,53 @@ describe("config command", () => {
         consoleSpy.mockRestore();
       }
     });
+  });
+
+  describe("a single preference (#475)", () => {
+    const show = (key: string): string => {
+      const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        runConfigShowKey(key);
+        return consoleSpy.mock.calls.map((c) => c[0]).join("\n");
+      } finally {
+        consoleSpy.mockRestore();
+      }
+    };
+
+    it("shows only that preference, formatted as in the full list", () => {
+      writeState(
+        makeState({
+          minStars: 100,
+          languages: ["typescript", "rust"],
+          interPhaseDelayMs: 2500,
+        }),
+      );
+      expect(show("minStars")).toBe("100");
+      expect(show("languages")).toBe("typescript, rust");
+      expect(show("interPhaseDelayMs")).toBe("2500ms (2.5s)");
+    });
+
+    it("shows what an unset preference means", () => {
+      expect(show("scope")).toBe("(all)");
+      expect(show("excludeRepos")).toBe("(none)");
+      expect(show("githubUsername")).toBe("(not set)");
+    });
+
+    it("returns only that preference for --json, null when unset", () => {
+      writeState(makeState({ minStars: 100 }));
+      expect(getConfigValue("minStars")).toEqual({ minStars: 100 });
+      expect(getConfigValue("scope")).toEqual({ scope: null });
+    });
+
+    it.each(["nope", "toString", "__proto__"])(
+      "rejects the unknown key %j as config set does",
+      (key) => {
+        const unknown = `Unknown config key: "${key}". Valid keys: `;
+        expect(() => show(key)).toThrow(unknown);
+        expect(() => getConfigValue(key)).toThrow(unknown);
+        expect(() => runConfigSet(key, "1")).toThrow(unknown);
+      },
+    );
   });
 
   describe("getConfigData", () => {
