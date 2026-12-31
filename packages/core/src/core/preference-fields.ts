@@ -176,14 +176,11 @@ export function updateArray(current: string[], value: string): string[] {
 }
 
 /**
- * Reject new repo-list entries that aren't `owner/repo`, since they would never
- * match a repo (#473). Removals are not checked, so a bad entry saved before
- * this rule can still be taken out.
+ * Reject repo-list entries that aren't `owner/repo`, since they would never
+ * match a repo (#473).
  */
-function assertNewReposValid(key: string, value: string): void {
-  if (value.startsWith("-")) return;
-  const added = parseArrayValue(value.replace(/^\+/, ""));
-  const invalid = added.filter((entry) => !REPO_NAME_PATTERN.test(entry));
+export function assertRepoNames(key: string, entries: string[]): void {
+  const invalid = entries.filter((entry) => !REPO_NAME_PATTERN.test(entry));
   if (invalid.length > 0) {
     throw new ValidationError(
       `Invalid value(s) for "${key}": ${invalid.map((entry) => `"${entry}"`).join(", ")}. Expected format: owner/repo (e.g. facebook/react)`,
@@ -236,7 +233,10 @@ export function applyPreferenceField(
       break;
 
     case "array": {
-      if (REPO_LIST_KEYS.has(key)) assertNewReposValid(key, value);
+      // Removals are not checked, so a bad entry saved earlier can be taken out.
+      if (REPO_LIST_KEYS.has(key) && !value.startsWith("-")) {
+        assertRepoNames(key, parseArrayValue(value.replace(/^\+/, "")));
+      }
       const current = (prefs[key] as string[] | undefined) ?? [];
       prefs[key] = updateArray(current, value);
       break;
