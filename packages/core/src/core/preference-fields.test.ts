@@ -75,6 +75,54 @@ describe("preference-fields", () => {
       expect(added.excludeRepos).toEqual(["Foo/Bar", "Baz/Qux"]);
     });
 
+    describe.each([
+      "excludeRepos",
+      "avoidRepos",
+      "preferRepos",
+      "aiPolicyBlocklist",
+    ] as const)("%s entries must be owner/repo (#473)", (key) => {
+      it("accepts owner/repo entries", () => {
+        const updated = applyPreferenceField(
+          defaults,
+          key,
+          "facebook/react, some-org/repo_1.js",
+        );
+        expect(updated[key]).toEqual(["facebook/react", "some-org/repo_1.js"]);
+      });
+
+      it.each(["react", "not a repo", "facebook/", "/react", "a/b/c"])(
+        "rejects %j and names it",
+        (entry) => {
+          expect(() => applyPreferenceField(defaults, key, entry)).toThrow(
+            ValidationError,
+          );
+          expect(() =>
+            applyPreferenceField(defaults, key, `facebook/react,${entry}`),
+          ).toThrow(
+            `Invalid value(s) for "${key}": "${entry}". Expected format: owner/repo`,
+          );
+        },
+      );
+
+      it("rejects a bad entry added with +", () => {
+        expect(() =>
+          applyPreferenceField({ ...defaults, [key]: ["a/b"] }, key, "+react"),
+        ).toThrow(`Invalid value(s) for "${key}": "react"`);
+      });
+
+      it("still removes a bad entry saved earlier, and adds next to one", () => {
+        const saved = { ...defaults, [key]: ["react", "a/b"] };
+        expect(applyPreferenceField(saved, key, "-react")[key]).toEqual([
+          "a/b",
+        ]);
+        expect(applyPreferenceField(saved, key, "+c/d")[key]).toEqual([
+          "react",
+          "a/b",
+          "c/d",
+        ]);
+      });
+    });
+
     it("keeps the scope empty-array-means-all special case", () => {
       const cleared = applyPreferenceField(
         { ...defaults, scope: ["beginner"] },

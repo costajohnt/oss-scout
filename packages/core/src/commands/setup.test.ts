@@ -190,6 +190,36 @@ describe("runSetup", () => {
   });
 });
 
+describe("repos to exclude must be owner/repo (#473)", () => {
+  const run = (answers: string[], excludeRepos: string[] = []) =>
+    runSetup({
+      rl: mockReadline(["", "", "", "", "", "", ...answers]),
+      detectUsername: async () => "alice",
+      current: ScoutPreferencesSchema.parse({ excludeRepos }),
+    });
+
+  it("names the bad entry and asks again", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const prefs = await run(["a/b, react", "facebook/react", "gemma4:e4b"]);
+
+      expect(prefs.excludeRepos).toEqual(["facebook/react"]);
+      expect(prefs.slmTriageModel).toBe("gemma4:e4b");
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Invalid value(s) for "excludeRepos": "react". Expected format: owner/repo',
+        ),
+      );
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("keeps the current list when the second answer is Enter", async () => {
+    expect((await run(["react", ""], ["a/b"])).excludeRepos).toEqual(["a/b"]);
+  });
+});
+
 describe("non-interactive safety (#131)", () => {
   it("fails fast without an injected rl when stdin is not a TTY", async () => {
     // Under vitest, process.stdin.isTTY is falsy, which is exactly the

@@ -15,13 +15,14 @@ import {
   ProjectCategorySchema,
   IssueScopeSchema,
 } from "../core/schemas.js";
-import { ConfigurationError } from "../core/errors.js";
+import { ConfigurationError, ValidationError } from "../core/errors.js";
 import {
   hasLocalState,
   loadLocalState,
   saveLocalState,
   withStateLock,
 } from "../core/local-state.js";
+import { assertRepoNames } from "../core/preference-fields.js";
 import { applyPreferences } from "../core/state-merge.js";
 
 const ALL_CATEGORIES =
@@ -128,6 +129,29 @@ function parseMinStars(input: string, current: number): number {
     return current;
   }
   return Math.max(0, Number(trimmed));
+}
+
+/** Ask for the repos to exclude, again while an entry isn't `owner/repo` (#473). */
+async function askExcludeRepos(
+  rl: ReadlineInterface,
+  current: string[],
+): Promise<string[]> {
+  for (;;) {
+    const input = await ask(
+      rl,
+      `Repos to exclude (owner/repo, comma-separated, or "${CLEAR_WORD}") [${current.join(", ") || CLEAR_WORD}]: `,
+    );
+    if (!input) return current;
+    if (input.toLowerCase() === CLEAR_WORD) return [];
+    const repos = parseCSV(input);
+    try {
+      assertRepoNames("excludeRepos", repos);
+      return repos;
+    } catch (err) {
+      if (!(err instanceof ValidationError)) throw err;
+      console.error(`  (${err.message})`);
+    }
+  }
 }
 
 /** What the prompts offer when nothing is configured yet. */
@@ -262,16 +286,7 @@ export async function runSetup(
         : pickFrom(categoriesInput, ALL_CATEGORIES, current.projectCategories);
 
     // Repos to exclude
-    const excludeInput = await ask(
-      rl,
-      `Repos to exclude (owner/repo, comma-separated, or "${CLEAR_WORD}") [${current.excludeRepos.join(", ") || CLEAR_WORD}]: `,
-    );
-    const excludeRepos =
-      excludeInput.toLowerCase() === CLEAR_WORD
-        ? []
-        : excludeInput
-          ? parseCSV(excludeInput)
-          : current.excludeRepos;
+    const excludeRepos = await askExcludeRepos(rl, current.excludeRepos);
 
     // Optional local SLM pre-triage (Ollama). Empty leaves it disabled.
     const slmInput = await ask(
