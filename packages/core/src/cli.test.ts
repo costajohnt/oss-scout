@@ -63,6 +63,24 @@ describe("oss-scout CLI", () => {
     expect(stdout).toContain("config");
   }, 30000);
 
+  it("config <key> shows one preference (#475)", () => {
+    expect(runCli(["config", "minStars"])).toMatchObject({
+      status: 0,
+      stdout: "50\n",
+    });
+    const json = runCli(["config", "minStars", "--json"]);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      success: true,
+      data: { minStars: 50 },
+    });
+    const unknown = runCli(["config", "nope", "--json"]);
+    expect(unknown.status).toBe(1);
+    expect(JSON.parse(unknown.stdout)).toMatchObject({
+      success: false,
+      error: expect.stringContaining('Unknown config key: "nope"'),
+    });
+  }, 30000);
+
   it("prints a version for --version and exits 0", () => {
     const { status, stdout } = runCli(["--version"]);
     expect(status).toBe(0);

@@ -11,6 +11,7 @@ import { ScoutPreferencesSchema } from "../core/schemas.js";
 import type { ScoutPreferences } from "../core/schemas.js";
 import {
   applyPreferenceField,
+  getFieldConfig,
   PREFERENCE_KEYS,
 } from "../core/preference-fields.js";
 import { applyPreferences } from "../core/state-merge.js";
@@ -56,12 +57,28 @@ export function runConfigShow(): void {
   console.log();
 }
 
+/** Display one preference, formatted as in the full list (#475). */
+export function runConfigShowKey(key: string): void {
+  const value = getConfigValue(key)[key];
+  console.log(formatPreference(key, value ?? undefined));
+}
+
 /**
  * Get current preferences for JSON output.
  */
 export function getConfigData(): ScoutPreferences {
   const state = loadLocalState();
   return state.preferences;
+}
+
+/**
+ * Get one preference for JSON output, null when it is not set. Throws
+ * ValidationError on an unknown key, as `config set` does.
+ */
+export function getConfigValue(key: string): Record<string, unknown> {
+  getFieldConfig(key);
+  const prefs = getConfigData() as Record<string, unknown>;
+  return { [key]: prefs[key] ?? null };
 }
 
 /**

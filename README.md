@@ -230,6 +230,7 @@ Safe to run again: each prompt shows the current value, Enter keeps it, and pref
 ```bash
 oss-scout config                                    # show all preferences
 oss-scout config --json                             # JSON output
+oss-scout config minStars                           # show one preference
 oss-scout config set languages "typescript,rust"    # set languages
 oss-scout config set minStars 100                   # minimum repo stars
 oss-scout config set includeDocIssues false          # exclude doc-only issues
@@ -442,7 +443,7 @@ Skip:
   skip clear                    Clear all skipped issues
 
 Config:
-  config                        Show current preferences
+  config [key]                  Show current preferences, or only one
   config set <key> <value>      Update a preference
   config reset                  Reset to defaults
 

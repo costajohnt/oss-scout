@@ -413,12 +413,19 @@ resultsCmd
 const configCmd = program
   .command("config")
   .description("View and update preferences")
+  .argument("[key]", "Show only this preference (e.g. config minStars)")
   .option("--json", "Output as JSON")
-  .action(async (options: { json?: boolean }) =>
+  .action(async (key: string | undefined, options: { json?: boolean }) =>
     runAction(options, async () => {
-      const { runConfigShow, getConfigData } =
+      const { runConfigShow, runConfigShowKey, getConfigData, getConfigValue } =
         await import("./commands/config.js");
-      if (options.json) {
+      if (key !== undefined) {
+        if (options.json) {
+          console.log(formatJsonSuccess(getConfigValue(key)));
+        } else {
+          runConfigShowKey(key);
+        }
+      } else if (options.json) {
         console.log(formatJsonSuccess(getConfigData()));
       } else {
         runConfigShow();
