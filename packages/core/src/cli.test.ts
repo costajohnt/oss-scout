@@ -119,6 +119,58 @@ describe("oss-scout CLI", () => {
     }
   }, 30000);
 
+  it("results says when a filter matched nothing (#474)", () => {
+    const empty = "No saved results. Run `oss-scout search` to find issues.";
+    expect(runCli(["results"]).stdout).toContain(empty);
+    expect(runCli(["results", "--markdown"]).stdout.trim()).toBe(
+      "_No saved results._",
+    );
+
+    const dir = path.join(homeDir, ".oss-scout");
+    const file = path.join(dir, "state.json");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        lastSearchAt: "2026-06-02T00:00:00Z",
+        savedResults: [
+          {
+            issueUrl: "https://github.com/o/r/issues/1",
+            repo: "o/r",
+            number: 1,
+            title: "Fix the bug",
+            labels: [],
+            recommendation: "approve",
+            viabilityScore: 75,
+            searchPriority: "normal",
+            firstSeenAt: "2026-06-01T00:00:00Z",
+            lastSeenAt: "2026-06-01T00:00:00Z",
+            lastScore: 75,
+          },
+        ],
+      }),
+    );
+    try {
+      expect(runCli(["results"]).stdout).toContain("Saved results (1):");
+      for (const filter of [["--since", "2026-06-02"], ["--new-only"]]) {
+        const text = runCli(["results", ...filter]).stdout;
+        expect(text).toContain("No saved results match the filter.");
+        expect(text).not.toContain(empty);
+        expect(runCli(["results", "--markdown", ...filter]).stdout.trim()).toBe(
+          "_No saved results match the filter._",
+        );
+      }
+      const json = runCli(["results", "--json", "--since", "2026-06-02"]);
+      expect(JSON.parse(json.stdout)).toMatchObject({
+        success: true,
+        data: [],
+      });
+    } finally {
+      fs.rmSync(file);
+    }
+  }, 60000);
+
   it("surfaces a ValidationError as a --json error envelope with exit 1", () => {
     const { status, stdout } = runCli(["search", "abc", "--json"]);
     expect(status).toBe(1);
