@@ -35,11 +35,18 @@ function noBacklinkUrl(url: string): string {
 
 /**
  * Render saved results as a GitHub-flavored markdown table, sorted by
- * viability score descending. Returns a friendly message when empty.
+ * viability score descending. Returns a friendly message when empty; pass
+ * `filtered` when a filter left out everything that is saved, so the message
+ * doesn't claim that nothing is.
  */
-export function formatResultsMarkdown(results: SavedCandidate[]): string {
+export function formatResultsMarkdown(
+  results: SavedCandidate[],
+  { filtered = false }: { filtered?: boolean } = {},
+): string {
   if (results.length === 0) {
-    return "_No saved results._";
+    return filtered
+      ? "_No saved results match the filter._"
+      : "_No saved results._";
   }
 
   const sorted = [...results].sort(

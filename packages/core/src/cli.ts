@@ -16,6 +16,7 @@ import {
   renderVet,
   safeTitle,
   RESULTS_EMPTY_MESSAGE,
+  RESULTS_NO_MATCH_MESSAGE,
   VET_LIST_EMPTY_MESSAGE,
 } from "./formatters/human.js";
 import {
@@ -378,14 +379,19 @@ resultsCmd
           console.log(formatJsonSuccess(results));
           return;
         }
+        // Nothing to show although something is saved: the filter left it out.
+        const filtered =
+          results.length === 0 && (await runResults()).length > 0;
         if (options.markdown) {
           const { formatResultsMarkdown } =
             await import("./formatters/markdown.js");
-          console.log(formatResultsMarkdown(results));
+          console.log(formatResultsMarkdown(results, { filtered }));
           return;
         }
         if (results.length === 0) {
-          console.log(RESULTS_EMPTY_MESSAGE);
+          console.log(
+            filtered ? RESULTS_NO_MATCH_MESSAGE : RESULTS_EMPTY_MESSAGE,
+          );
           return;
         }
         console.log(renderResults(results));
