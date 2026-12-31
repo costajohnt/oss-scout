@@ -121,10 +121,13 @@ describe("oss-scout CLI", () => {
 
   it("results says when a filter matched nothing (#474)", () => {
     const empty = "No saved results. Run `oss-scout search` to find issues.";
-    expect(runCli(["results"]).stdout).toContain(empty);
-    expect(runCli(["results", "--markdown"]).stdout.trim()).toBe(
-      "_No saved results._",
-    );
+    const filters = [["--since", "2026-06-02"], ["--new-only"]];
+    for (const filter of [[], ...filters]) {
+      expect(runCli(["results", ...filter]).stdout).toContain(empty);
+      expect(runCli(["results", "--markdown", ...filter]).stdout.trim()).toBe(
+        "_No saved results._",
+      );
+    }
 
     const dir = path.join(homeDir, ".oss-scout");
     const file = path.join(dir, "state.json");
@@ -153,7 +156,7 @@ describe("oss-scout CLI", () => {
     );
     try {
       expect(runCli(["results"]).stdout).toContain("Saved results (1):");
-      for (const filter of [["--since", "2026-06-02"], ["--new-only"]]) {
+      for (const filter of filters) {
         const text = runCli(["results", ...filter]).stdout;
         expect(text).toContain("No saved results match the filter.");
         expect(text).not.toContain(empty);

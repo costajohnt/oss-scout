@@ -379,8 +379,9 @@ resultsCmd
           console.log(formatJsonSuccess(results));
           return;
         }
+        // Nothing to show although something is saved: the filter left it out.
         const filtered =
-          options.since !== undefined || options.newOnly === true;
+          results.length === 0 && (await runResults()).length > 0;
         if (options.markdown) {
           const { formatResultsMarkdown } =
             await import("./formatters/markdown.js");
