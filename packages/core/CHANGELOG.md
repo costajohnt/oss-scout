@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.16.0](https://github.com/costajohnt/oss-scout/compare/core-v1.15.0...core-v1.16.0) (2026-12-31)
+
+
+### Features
+
+* **config:** show a single preference ([#480](https://github.com/costajohnt/oss-scout/issues/480)) ([87658b1](https://github.com/costajohnt/oss-scout/commit/87658b19b09f0bb396cdd575208b99fb8d9f4a0e))
+
+
+### Bug Fixes
+
+* **config:** compare array entries case-insensitively ([#467](https://github.com/costajohnt/oss-scout/issues/467)) ([ace8154](https://github.com/costajohnt/oss-scout/commit/ace8154ef2768ce416edc15970ca37b1b225904c))
+* **config:** reject repo entries that aren't owner/repo ([#478](https://github.com/costajohnt/oss-scout/issues/478)) ([4dafc70](https://github.com/costajohnt/oss-scout/commit/4dafc70728220fbf9ff95fb9d9f09b35c04025bb))
+* **config:** show millisecond delays as exact seconds ([#464](https://github.com/costajohnt/oss-scout/issues/464)) ([404e6b7](https://github.com/costajohnt/oss-scout/commit/404e6b77ac62de3e7324c7a4416b065ce5fb6d1c))
+* **config:** show millisecond delays as exact seconds ([#470](https://github.com/costajohnt/oss-scout/issues/470)) ([404e6b7](https://github.com/costajohnt/oss-scout/commit/404e6b77ac62de3e7324c7a4416b065ce5fb6d1c))
+* **config:** throw ValidationError instead of raw Zod JSON for out-of-range numbers ([#463](https://github.com/costajohnt/oss-scout/issues/463)) ([7a3b504](https://github.com/costajohnt/oss-scout/commit/7a3b504baac14598fa8c3fbd0352b7b939a976db))
+* **config:** throw ValidationError instead of raw Zod JSON for out-of-range numbers ([#471](https://github.com/costajohnt/oss-scout/issues/471)) ([7a3b504](https://github.com/costajohnt/oss-scout/commit/7a3b504baac14598fa8c3fbd0352b7b939a976db))
+* **results:** say when a filter matched nothing ([#479](https://github.com/costajohnt/oss-scout/issues/479)) ([2f2d7ed](https://github.com/costajohnt/oss-scout/commit/2f2d7ed3fe86d92c0c7e7fc53d2ef039a8724838))
+* **setup:** accept only whole numbers for minimum stars ([#465](https://github.com/costajohnt/oss-scout/issues/465)) ([8cc6526](https://github.com/costajohnt/oss-scout/commit/8cc65265d4823a060116610497b9312b34881b9d))
+* **setup:** accept only whole numbers for minimum stars ([#468](https://github.com/costajohnt/oss-scout/issues/468)) ([8cc6526](https://github.com/costajohnt/oss-scout/commit/8cc65265d4823a060116610497b9312b34881b9d))
+
 ## [1.15.0](https://github.com/costajohnt/oss-scout/compare/core-v1.14.2...core-v1.15.0) (2026-12-22)
 
 

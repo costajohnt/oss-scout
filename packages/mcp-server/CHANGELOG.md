@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.14.1](https://github.com/costajohnt/oss-scout/compare/mcp-server-v0.14.0...mcp-server-v0.14.1) (2026-12-31)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @oss-scout/core bumped to 1.16.0
+
 ## [0.14.0](https://github.com/costajohnt/oss-scout/compare/mcp-server-v0.13.2...mcp-server-v0.14.0) (2026-12-22)
 
 
