@@ -153,27 +153,27 @@ program
   )
   .option(
     "--starred-sweep",
-    "Also sweep every starred repo for unlabeled issues created since its last sweep (#378).",
+    "Also sweep every starred repo for unlabeled issues created since its last sweep.",
   )
   .option(
     "--prefer-languages <list>",
-    "Comma-separated languages to soft-boost in ranking (#1244). Candidates whose repo language matches sort above equally-recommended non-matches. Does not filter results.",
+    "Comma-separated languages to soft-boost in ranking. Candidates whose repo language matches sort above equally-recommended non-matches. Does not filter results.",
   )
   .option(
     "--prefer-repos <list>",
-    "Comma-separated `owner/repo` slugs to soft-boost in ranking (#1244). Stronger weight than language match. Does not filter results.",
+    "Comma-separated `owner/repo` slugs to soft-boost in ranking. Stronger weight than language match. Does not filter results.",
   )
   .option(
     "--avoid-repos <list>",
-    "Comma-separated `owner/repo` slugs to soft-penalize in ranking (#168). Milder than excludeRepos: pushes them down but does not filter them out.",
+    "Comma-separated `owner/repo` slugs to soft-penalize in ranking. Milder than excludeRepos: pushes them down but does not filter them out.",
   )
   .option(
     "--boost-issue-types <list>",
-    "Comma-separated issue label types to soft-boost in ranking (#168), case-insensitive (e.g. `bug,good first issue`). Does not filter results.",
+    "Comma-separated issue label types to soft-boost in ranking, case-insensitive (e.g. `bug,good first issue`). Does not filter results.",
   )
   .option(
     "--diversity-ratio <n>",
-    "Fraction of result slots (0-1) reserved for candidates that matched NEITHER preference list (#1244). Counterweights echo-chamber bias as boosts accumulate. Default 0 (disabled).",
+    "Fraction of result slots (0-1) reserved for candidates that matched NEITHER preference list. Counterweights echo-chamber bias as boosts accumulate. Default 0 (disabled).",
   )
   .action(
     async (

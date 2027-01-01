@@ -269,3 +269,14 @@ describe("commands running at the same time (#409)", () => {
     120000,
   );
 });
+
+it("search help does not show internal issue numbers", () => {
+  const { status, stdout } = runCli(["search", "--help"]);
+  expect(status).toBe(0);
+  expect(stdout).not.toMatch(/\(#\d+\)/);
+}, 30000);
+
+
+
+
+
