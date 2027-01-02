@@ -193,6 +193,34 @@ describe("triageWithSLM", () => {
     );
   });
 
+  it("uses the default host when host is an empty string", async () => {
+    const fetchImpl = mockFetchOk({
+      message: {
+        content: JSON.stringify({
+          decision: "pursue",
+          confidence: "high",
+          reasons: ["clear scope"],
+        }),
+      },
+    });
+
+    const result = await triageWithSLM(
+      { issue: ISSUE, linkedPRExists: false },
+      { model: "gemma4:e4b", host: "", fetchImpl },
+    );
+
+    expect(result).toEqual({
+      decision: "pursue",
+      confidence: "high",
+      reasons: ["clear scope"],
+      modelVersion: "gemma4:e4b",
+    });
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "http://127.0.0.1:11434/api/chat",
+      expect.anything(),
+    );
+  });
+
   it.each(["http://127.0.0.1:11434/", "http://127.0.0.1:11434//"])(
     "drops trailing slashes from the host %s (#440)",
     async (host) => {
