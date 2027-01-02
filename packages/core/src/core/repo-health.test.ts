@@ -549,6 +549,22 @@ describe("parseContributionGuidelines branches (#162)", () => {
     expect(g?.[field as keyof typeof g]).toBe(expected);
   });
 
+  it("detects Prettier formatter alongside a linter", async () => {
+    const eslintAndPrettier = await parse(
+      "# Contributing\n\nRun eslint and prettier before opening a PR.",
+      "eslint-and-prettier",
+    );
+    expect(eslintAndPrettier?.linter).toBe("ESLint");
+    expect(eslintAndPrettier?.formatter).toBe("Prettier");
+
+    const rubocopAndPrettier = await parse(
+      "# Contributing\n\nRun rubocop and prettier before opening a PR.",
+      "rubocop-and-prettier",
+    );
+    expect(rubocopAndPrettier?.linter).toBe("RuboCop");
+    expect(rubocopAndPrettier?.formatter).toBe("Prettier");
+  });
+
   it.each([
     ["Try to see it from the user's perspective.", "perspective"],
     ["No jesting in the issue tracker.", "jesting"],

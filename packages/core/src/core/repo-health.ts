@@ -359,7 +359,9 @@ function parseContributionGuidelines(content: string): ContributionGuidelines {
   // Detect linter
   if (mentions("eslint")) guidelines.linter = "ESLint";
   else if (mentions("rubocop")) guidelines.linter = "RuboCop";
-  else if (mentions("prettier")) guidelines.formatter = "Prettier";
+
+  // Detect formatter
+  if (mentions("prettier")) guidelines.formatter = "Prettier";
 
   if (requiresCla(lowerContent)) {
     guidelines.claRequired = true;
