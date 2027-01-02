@@ -183,7 +183,7 @@ export async function triageWithSLM(
 ): Promise<SLMTriageResult | null> {
   if (!options.model) return null;
 
-  let host = options.host ?? DEFAULT_OLLAMA_HOST;
+  let host = options.host || DEFAULT_OLLAMA_HOST;
   while (host.endsWith("/")) host = host.slice(0, -1);
   // Enforced at use time too, covering hosts written straight into
   // state.json without going through config-set (#300). Fail open like
